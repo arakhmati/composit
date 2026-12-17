@@ -42,13 +42,15 @@ def _example(value, *, device="cpu", distinct=False):
     return value
 
 
-def _snapshot(value, name):
+def _snapshot(value, name, *, shared=False):
     if not isinstance(value, torch.Tensor):
         return value
     try:
         snapshot = value.detach().cpu().numpy().copy()
     except TypeError as error:
         raise UnsupportedOperation(f"Cannot convert {name} ({value.dtype}, {value.layout})") from error
+    if shared:
+        snapshot.setflags(write=False)
     return cnp.asarray(snapshot, name=name)
 
 
@@ -132,7 +134,9 @@ class _ForwardGraph:
             return value
 
         with self.arrays.set(tuple(map(as_array, flat))):
-            arrays = iter(_evaluate_tensors(self.tensors))
+            results = _evaluate_tensors(self.tensors)
+        # A result can be a view of a shared weight or buffer.
+        arrays = (array if array.flags.writeable else array.copy() for array in results)
         return self.spec.unflatten([next(arrays) if isinstance(leaf, LazyTensor) else leaf for leaf in self.leaves])
 
 
@@ -154,7 +158,7 @@ class _Trace:
                 self.inputs.append(node)
             elif spec.kind in (InputKind.PARAMETER, InputKind.BUFFER, InputKind.CONSTANT_TENSOR):
                 state = program.state_dict if spec.target in program.state_dict else program.constants
-                self.constants[node] = _snapshot(state[spec.target], f"{scope}.{node.name}")
+                self.constants[node] = _snapshot(state[spec.target], f"{scope}.{node.name}", shared=True)
             else:
                 raise UnsupportedOperation(f"Unsupported exported input {spec.kind}")
 

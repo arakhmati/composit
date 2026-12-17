@@ -261,10 +261,11 @@ def lower(node, args, kwargs):
     elif target == aten.cat.default:
         tensors = [_cast(t, numpy_dtype(meta.dtype)) for t in args[0]]
         result = cnp.concatenate(tensors, axis=args[1] if len(args) > 1 else 0)
-    elif target in (aten.clone.default, aten.detach.default):
+    elif target == aten.detach.default:
         result = args[0]
-    elif target == aten._to_copy.default:
-        result = _cast(args[0], numpy_dtype(meta.dtype))
+    elif target in (aten.clone.default, aten._to_copy.default):
+        # NumPy astype makes a copy even when the dtype stays the same.
+        result = cnp.astype(args[0], dtype=numpy_dtype(meta.dtype))
     elif target in _MAPPINGS:
         result = _MAPPINGS[target](*args, **kwargs)
     else:

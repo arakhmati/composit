@@ -33,6 +33,28 @@ def test_reuse_export_and_snapshot_weights(monkeypatch):
         np.testing.assert_allclose(result, reference, atol=1e-6, rtol=1e-5, strict=True)
 
 
+def test_output_mutation_cannot_change_shared_weights_or_cloned_inputs():
+    class Scale(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.tensor([3.0]))
+            self.register_buffer("bias", torch.tensor([2.0]))
+
+        def forward(self, x):
+            return x * self.weight + self.bias, self.weight.clone(), self.bias, x.clone()
+
+    run = flashlight.trace(Scale(), torch.ones(8, 1), dynamic_shapes=({0: Dim("batch", min=1)},))
+    x = torch.ones(2, 1)
+    _, weight, bias, cloned = run.forward(x)
+    for output in (weight, bias, cloned):
+        output.fill(0)
+    torch.testing.assert_close(x, torch.ones_like(x))
+    _, lazy_weight, lazy_bias, _ = run(x)
+    cnp.evaluate(lazy_weight).fill(0)
+    assert not cnp.evaluate(lazy_bias).flags.writeable
+    np.testing.assert_array_equal(run.forward(x, exact_shape=True)[0], np.full((2, 1), 5.0))
+
+
 def test_dimension_arithmetic_reshape_and_broadcast():
     def function(x):
         batch, length, width = x.shape
