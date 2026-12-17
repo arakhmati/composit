@@ -1,10 +1,12 @@
 #pragma once
 
+#include "fusion.hpp"
 #include "projection.hpp"
 
 #include <array>
 #include <cstdint>
 #include <new>
+#include <numeric>
 #include <type_traits>
 
 namespace sonic::graph {
@@ -13,7 +15,8 @@ namespace detail {
 
 // Specialize on geometry rather than node identity so repeated encoder layers
 // share both their projection kernel and its parallel dispatch.
-template <auto Left, auto Right, int Threads, bool Packed, bool Bias, projection::activation Act>
+template <auto Left, auto Right, int Threads, bool Packed, bool Bias, projection::activation Act,
+          projection::output_layout Layout>
 struct projection_kernel {
   static constexpr int64_t columns = 32;
   static constexpr int64_t K = Left.back(), N = Right.back();
@@ -23,7 +26,9 @@ struct projection_kernel {
     return result;
   }();
 
-  static constexpr bool parallel = Threads > 1 && total > 1 && total * K * N >= 1'048'576;
+  // Valid input and output sizes can still have an overflowing operation count.
+  static constexpr auto work = std::mul_sat(std::mul_sat(total, K), N);
+  static constexpr bool parallel = Threads > 1 && total > 1 && work >= 1'048'576;
   // Share a single packed panel across all rows of short, wide projections.
   static constexpr bool split_columns =
       parallel && Right.size() == 2 && total >= 8 && total <= 256 && N >= 256 && N % columns == 0;
@@ -65,13 +70,13 @@ struct projection_kernel {
       panel* local = nullptr;
       if constexpr (pack) local = new (scratch) panel;
       if constexpr (split_columns) {
-        projection::project<rows, K, N, Bias, Act, pack, Packed ? columns : 0>(
+        projection::project<rows, K, N, Bias, Act, pack, Packed ? columns : 0, Layout>(
             input, weights, bias, output, local, begin * columns, end * columns);
       } else {
         for (auto block = begin; block < end; ++block) {
           const auto batch = weight_batch(block / (batch_rows / rows));
-          projection::project<rows, K, N, Bias, Act, pack, Packed ? columns : 0>(
-              input + block * rows * K, weights + batch * K * N, bias, output + block * rows * N, local);
+          projection::project<rows, K, N, Bias, Act, pack, Packed ? columns : 0, Layout>(
+              input + block * rows * K, weights + batch * K * N, bias, output, local, 0, panel::full, block * rows);
         }
       }
     });
@@ -88,11 +93,17 @@ consteval auto select_projection() {
     for (int d = 0; d < Rank; ++d) shape[d] = node.dim(d);
     return shape;
   };
-  constexpr auto act = step.activation == "relu" ? projection::activation::relu :
-                       step.activation == "gelu" ? projection::activation::gelu : projection::activation::none;
+  constexpr auto act = step.activation == Op::relu ? projection::activation::relu :
+                       step.activation == Op::gelu ? projection::activation::gelu : projection::activation::none;
+  constexpr auto layout = [] {
+    constexpr auto& node = Model.nodes[I];
+    if constexpr (node.kind == Op::transpose)
+      return projection::output_layout{std::size_t(node.dim(2)), std::size_t(node.dim(1)), std::size_t(node.dim(3))};
+    return projection::output_layout{};
+  }();
   return projection_kernel<dimensions.template operator()<left.rank()>(left),
                            dimensions.template operator()<right.rank()>(right),
-                           Model.threads, right.packed, step.count == 3, act>{};
+                           Model.threads, right.packing == Packing::projection, step.count == 3, act, layout>{};
 }
 
 }  // namespace detail

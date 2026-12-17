@@ -25,15 +25,33 @@ void row_norm(const float* input, const float* scale, const float* bias, float e
     for (int64_t row = begin; row < end; ++row) {
       const float* source = input + row * Width;
       float* dest = output + row * Width;
-      double sum = 0;
-      for (int64_t i = 0; i < Width; ++i) sum += source[i];
-      const float mean = static_cast<float>(sum / Width);
-      double squares = 0;
-      for (int64_t i = 0; i < Width; ++i) {
-        const float centered = source[i] - mean;
-        squares += centered * centered;
-      }
-      const float deviation = std::sqrt(static_cast<float>(squares / Width) + epsilon);
+      // Accumulate independent FP64 lanes. Subtract the rounded FP32 mean
+      // before squaring, just as in the unfused variance expression.
+      const auto average = [&]<bool Variance>(float mean) {
+        constexpr int64_t full = Width - Width % 8;
+        double sum = 0;
+        if constexpr (full) {
+          auto low = _mm256_setzero_pd(), high = _mm256_setzero_pd();
+          for (int64_t i = 0; i < full; i += 8) {
+            auto values = _mm256_loadu_ps(source + i);
+            if constexpr (Variance) {
+              values -= _mm256_set1_ps(mean);
+              values *= values;
+            }
+            low += _mm256_cvtps_pd(_mm256_castps256_ps128(values));
+            high += _mm256_cvtps_pd(_mm256_extractf128_ps(values, 1));
+          }
+          const auto partials = low + high;
+          for (int lane = 0; lane < 4; ++lane) sum += partials[lane];
+        }
+        for (int64_t i = full; i < Width; ++i) {
+          const float centered = source[i] - mean;
+          sum += Variance ? centered * centered : source[i];
+        }
+        return static_cast<float>(sum / Width);
+      };
+      const float mean = average.template operator()<false>(0.0f);
+      const float deviation = std::sqrt(average.template operator()<true>(mean) + epsilon);
       for (int64_t i = 0; i < Width; ++i) {
         const auto c = (row % Groups) * Channels + i / Spatial;
         dest[i] = affine<Silu>(source[i], mean, deviation, scale[c], bias[c]);

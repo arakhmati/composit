@@ -1,4 +1,3 @@
-from functools import cache
 import os
 import subprocess
 
@@ -9,7 +8,6 @@ import composit as cnp
 from extensions.sonic import INCLUDE_DIR
 import mosaic
 from mosaic.aligned_array import create_aligned_array
-from mosaic.backends.sonic import runtime
 
 
 def test_arena_limit_and_first_fit(tmp_path):
@@ -25,11 +23,10 @@ def test_arena_limit_and_first_fit(tmp_path):
         mosaic.compile(output, memory_limit_bytes=0, **options)
     with pytest.raises(MemoryError) as candidates:
         mosaic.compile(output, arena_sizes=(0, sizes[0]), **options)
-    if runtime._standard(os.environ.get("CXX", "g++")) == "c++26":
-        # 16,385 floats occupy 65,600 bytes after cache line alignment.
-        assert "65600 bytes, but the limit is 65536 bytes" in str(small.value)
-        assert "65600 bytes, but the limit is 0 bytes" in str(zero.value)
-        assert "65600 bytes, but no candidate fits" in str(candidates.value)
+    # 16,385 floats occupy 65,600 bytes after cache line alignment.
+    assert "65600 bytes, but the limit is 65536 bytes" in str(small.value)
+    assert "65600 bytes, but the limit is 0 bytes" in str(zero.value)
+    assert "65600 bytes, but no candidate fits" in str(candidates.value)
 
     run = mosaic.compile(output, arena_sizes=sizes, **options)
     assert sizes[0] < run.required_bytes <= sizes[1]
@@ -38,33 +35,6 @@ def test_arena_limit_and_first_fit(tmp_path):
     out = np.empty_like(values)
     assert run(out=out) is out
     np.testing.assert_array_equal(out, 3 * values, strict=True)
-
-
-def test_cpp20_fallback(tmp_path, monkeypatch):
-    # Simulate an older toolchain for the feature probe, then build real
-    # models with the selected language mode. Keep the test cache private.
-    compiler = subprocess.run
-    probes, compilations = [], []
-
-    def run(command, **kwargs):
-        if "-E" in command and "-std=c++26" in command:
-            probes.append(command)
-            return subprocess.CompletedProcess(command, 1)
-        if "-c" in command:
-            compilations.append([arg for arg in command if str(arg).startswith("-std=")])
-        return compiler(command, **kwargs)
-
-    monkeypatch.setattr(runtime, "_standard", cache(runtime._standard.__wrapped__))
-    monkeypatch.setattr(subprocess, "run", run)
-    data = np.arange(17, dtype=np.float32)
-    x = cnp.asarray(data)
-    result = (x + x) - x
-    with pytest.raises(MemoryError, match="does not fit"):
-        mosaic.compile_graph(result, output_path=tmp_path, fuse_kernels=False, memory_limit_bytes=0)
-    graph = mosaic.compile_graph(result, output_path=tmp_path, fuse_kernels=False)
-    np.testing.assert_array_equal(graph.bind()(), data)
-    assert len(probes) == 1
-    assert compilations == [["-std=c++20"], ["-std=c++20"]]
 
 
 def test_compile_graph_bind_exact_storage(tmp_path):
@@ -161,7 +131,7 @@ def test_zero_arena_for_external_views(tmp_path):
 
 
 def test_compile_time_range_placement():
-    # The two graphs favor different placement orders. Check the budget and
+    # The graphs favor different placement orders. Check the budget and
     # prove that every pair of overlapping lifetimes has disjoint addresses.
     source = """
 #include <sonic/arena.hpp>
@@ -180,6 +150,9 @@ consteval bool fits(std::array<sonic::arena::node, 7> nodes) {
 
 static_assert(fits<11>({{{1,4}, {4,5}, {4,3}, {2,5}, {3,5}}}));
 static_assert(fits<6>({{{3,1}, {2,2}, {2,4}, {3,4}, {1,6}}}));
+// Two disjoint lifetimes start at address zero. Keep their successors
+// sorted even when a scan passes a range that does not block placement.
+static_assert(fits<8>({{{4,1}, {3,3}, {1,4}, {3,4}, {2,5}}}));
 
 constexpr auto chain = [] {
     std::array<sonic::arena::node, 1000> nodes{};
@@ -189,7 +162,7 @@ constexpr auto chain = [] {
 static_assert(sonic::arena::plan<128>(chain, 0).required_bytes == 128);
 """
     subprocess.run(
-        [os.environ.get("CXX", "g++"), "-std=c++20", "-I", INCLUDE_DIR, "-x", "c++", "-fsyntax-only", "-"],
+        [os.environ.get("CXX", "g++"), "-std=c++26", "-I", INCLUDE_DIR, "-x", "c++", "-fsyntax-only", "-"],
         input=source,
         text=True,
         check=True,

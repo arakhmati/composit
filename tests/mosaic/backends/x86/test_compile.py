@@ -13,7 +13,10 @@ def test_compile_and_load_shared_library(tmp_path):
     output = tmp_path / "directory with spaces"
     output.mkdir()
     source = output / "kernel.cpp"
-    source.write_text('extern "C" int add(int a, int b) { return a + b; }\n')
+    source.write_text("""
+static_assert(__cplusplus > 202302L);
+extern "C" int add(int a, int b) { return a + b; }
+""")
     flags = ["-DTEST_BUILD"]
     library_path = compile_shared_library(source, flags=flags, compile_assembly=True)
     assert flags == ["-DTEST_BUILD"]

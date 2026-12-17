@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <initializer_list>
 #include <limits>
+#include <utility>
 
 namespace sonic::arena {
 
@@ -72,8 +73,9 @@ struct range {
 };
 
 template <std::size_t N>
-consteval layout<N> pack(std::array<range, N> ranges, std::size_t count, bool largest_first) {
-  std::sort(ranges.begin(), ranges.begin() + count, [=](const range& a, const range& b) {
+consteval auto pack(std::array<range, N>& storage, std::size_t count, bool largest_first) {
+  auto* ranges = storage.data();
+  std::sort(ranges, ranges + count, [=](const range& a, const range& b) {
     const auto left = largest_first ? a.bytes : a.finish;
     const auto right = largest_first ? b.bytes : b.finish;
     return left != right ? left > right : a.start < b.start;
@@ -82,9 +84,13 @@ consteval layout<N> pack(std::array<range, N> ranges, std::size_t count, bool la
   layout<N> result;
   // The placed ranges form a list sorted by address. A range remains live
   // through its final read, including when that read produces a new tensor.
-  std::size_t head = count;
+  std::size_t head = count, lower_bound = 0;
   for (std::size_t i = 0; i < count; ++i) {
     auto& r = ranges[i];
+    r.offset = 0;
+    // Remember the insertion point while scanning for a gap.
+    auto* insertion = &head;
+    auto live = r.bytes;
     for (auto* link = &head; *link != count;) {
       auto& other = ranges[*link];
       // In reverse order a range that starts after this one finishes
@@ -94,18 +100,22 @@ consteval layout<N> pack(std::array<range, N> ranges, std::size_t count, bool la
         continue;
       }
       if (other.offset >= r.offset && other.offset - r.offset >= r.bytes) break;
-      if (other.finish >= r.start && r.finish >= other.start)
+      if (other.finish >= r.start && r.finish >= other.start) {
+        // In reverse order every intersecting range is live at r.finish.
+        // Counting just the ones we visit proves a lower bound on memory.
+        if (!largest_first) live += other.bytes;
         r.offset = std::max(r.offset, other.offset + other.bytes);
+      }
       link = &other.next;
+      if (other.offset < r.offset) insertion = link;
     }
-    auto* link = &head;
-    while (*link != count && ranges[*link].offset < r.offset) link = &ranges[*link].next;
-    r.next = *link;
-    *link = i;
+    r.next = *insertion;
+    *insertion = i;
+    lower_bound = std::max(lower_bound, live);
     result.offsets[r.start] = r.offset;
     result.scratch_offset = std::max(result.scratch_offset, add(r.offset, r.bytes));
   }
-  return result;
+  return std::pair{result, lower_bound};
 }
 
 // A graph needs the computed size even on failure for its static_assert.
@@ -126,11 +136,12 @@ consteval layout<N> try_plan(const std::array<node, N>& nodes, std::size_t extra
     }
   }
   if (count) {
-    result = detail::pack(ranges, count, false);
-    // Largest-first can compare every pair of ranges. Bound this optional
-    // search so long graphs fit the compiler's constant evaluation budget.
-    if (count <= 256) {
-      const auto largest = detail::pack(ranges, count, true);
+    auto [reverse, lower_bound] = detail::pack(ranges, count, false);
+    result = reverse;
+    // Skip the quadratic search when the reverse placement is provably
+    // optimal or the graph could exhaust the compiler's constexpr budget.
+    if (count <= 256 && result.scratch_offset > lower_bound) {
+      const auto largest = detail::pack(ranges, count, true).first;
       if (largest.scratch_offset < result.scratch_offset) result = largest;
     }
     for (std::size_t i = 0; i < N; ++i)

@@ -120,3 +120,45 @@ def test_frozen_weight_with_other_uses_keeps_its_layout(tmp_path):
     actual, transposed = mosaic.compile(product, cnp.transpose(weight), **options)()
     np.testing.assert_allclose(actual, x @ w, atol=2e-6, rtol=1e-5)
     np.testing.assert_array_equal(transposed, w.T)
+
+
+@pytest.mark.parametrize("threads", [1, 3])
+def test_attention_projection_layouts(tmp_path, threads):
+    rng = np.random.default_rng(23)
+    x = rng.normal(0, 0.1, (2, 32, 192)).astype(np.float32)
+    w = rng.normal(0, 0.1, (192, 256)).astype(np.float32)
+    b = rng.normal(0, 0.1, 256).astype(np.float32)
+    weight = cnp.asarray(w)
+    projected = cnp.asarray(x) @ weight + cnp.asarray(b)
+    split = cnp.reshape(projected, (2, 32, 8, 32))
+    query = cnp.transpose(split, (0, 2, 1, 3))
+
+    # The reverse transform follows a batched product split across row blocks.
+    p = rng.normal(0, 0.1, (2, 8, 32, 64)).astype(np.float32)
+    v = rng.normal(0, 0.1, (2, 8, 64, 32)).astype(np.float32)
+    product = cnp.asarray(p) @ cnp.asarray(v)
+    context = cnp.transpose(product, (0, 2, 1, 3))
+    run = mosaic.compile(query, context, constants=[weight], output_path=tmp_path, backend="sonic", num_threads=threads)
+    assert run.plan[projected.node] == run.plan[split.node] == run.plan[product.node] == "inline"
+    assert run.plan[query.node] == run.plan[context.node] == "projection"
+    assert run.arena_bytes == 0
+    actual_query, actual_context = run()
+    expected = (x @ w + b).reshape(2, 32, 8, 32).transpose(0, 2, 1, 3)
+    np.testing.assert_allclose(actual_query, expected, atol=2e-6, rtol=1e-5)
+    np.testing.assert_allclose(actual_context, (p @ v).transpose(0, 2, 1, 3), atol=2e-6, rtol=1e-5)
+
+
+@pytest.mark.parametrize("return_view", [True, False])
+def test_attention_projection_keeps_requested_or_shared_view(tmp_path, return_view):
+    x = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+    w = np.arange(128, dtype=np.float32).reshape(4, 32)
+    split = cnp.reshape(cnp.asarray(x) @ cnp.asarray(w), (2, 3, 2, 16))
+    query = cnp.transpose(split, (0, 2, 1, 3))
+    first = split if return_view else cnp.sqrt(split)
+    run = mosaic.compile(first, query, output_path=tmp_path, backend="sonic")
+    assert run.plan[split.node] == "view"
+    assert run.plan[query.node] == "kernel"
+    actual, transposed = run()
+    expected = (x @ w).reshape(2, 3, 2, 16)
+    np.testing.assert_array_equal(actual, expected if return_view else np.sqrt(expected))
+    np.testing.assert_array_equal(transposed, expected.transpose(0, 2, 1, 3))

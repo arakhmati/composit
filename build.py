@@ -5,7 +5,6 @@ from setuptools.command.build_ext import build_ext
 from setuptools.dist import Distribution
 from setuptools import Extension
 
-
 pyimmer = Extension(
     name="pyimmer",
     define_macros=[],
@@ -13,7 +12,7 @@ pyimmer = Extension(
     include_dirs=["vendor/immer/"],
     libraries=[],
     library_dirs=[],
-    extra_compile_args=["/O2", "/std:c++20"] if os.name == "nt" else ["-O3", "-std=c++2a"],
+    extra_compile_args=["/O2", "/std:c++latest", "/Zc:__cplusplus"] if os.name == "nt" else ["-O3", "-std=c++26"],
 )
 
 ext_modules = [pyimmer]

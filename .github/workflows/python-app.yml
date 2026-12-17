@@ -16,6 +16,8 @@ jobs:
   python315:
 
     runs-on: ubuntu-latest
+    env:
+      CXX: g++-14
 
     steps:
     - uses: actions/checkout@v4

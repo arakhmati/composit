@@ -24,7 +24,9 @@ def mark_frozen_panels(graph, frozen, outputs):
         consumers = graph.succ[node]
         if consumers and all(projection_only(node, consumer) for consumer in consumers):
             k, n = shape
-            graph = graph.add_node(node, packed_columns=PANEL_WIDTH, initializer=f"sonic_pack_{k}_{n}")
+            graph = graph.add_node(
+                node, packing="projection", packed_columns=PANEL_WIDTH, initializer=f"sonic_pack_{k}_{n}"
+            )
     return graph
 
 

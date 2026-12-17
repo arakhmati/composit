@@ -29,15 +29,27 @@ void nearest_2x(const float* input, float* output) {
   }
 }
 
+template <int64_t OC>
+inline constexpr int64_t block = OC % 32 == 0 ? 2 * simd::max_lanes :
+                                 OC % 16 == 0 ? 16 : OC % 8 == 0 ? 8 : 1;
+
+// Each worker can stream the same immutable K x Block panels. Dynamic
+// filters instead transpose one block at a time into private scratch.
+template <int64_t OC, int64_t K>
+void prepare(const float* weights, float* output) {
+  using namespace lazy_computation;
+  constexpr int64_t Block = block<OC>;
+  for (int64_t oc = 0; oc < OC; oc += Block) {
+    auto filters = as_lazy_computation<float, shape::shape_t<Block, K>>(weights + oc * K);
+    evaluate_to(transpose<order_t<1, 0>>(filters), output + oc * K);
+  }
+}
+
 template <int64_t N, int64_t H, int64_t W, int64_t C,
           int64_t KH, int64_t KW, int64_t SH, int64_t SW, int64_t PH, int64_t PW>
 struct window {
   static constexpr int64_t OH = (H + 2 * PH - KH) / SH + 1;
   static constexpr int64_t OW = (W + 2 * PW - KW) / SW + 1;
-
-  template <int64_t OC>
-  static constexpr int64_t block = OC % 32 == 0 ? 2 * simd::max_lanes :
-                                   OC % 16 == 0 ? 16 : OC % 8 == 0 ? 8 : 1;
 
   template <int64_t OC>
   static constexpr bool tiled = simd::max_lanes == 16 && OH * OW >= 4096 && KH == 3 && KW == 3 &&
@@ -166,18 +178,18 @@ struct window {
   }
 
   // Each worker owns [begin, end) rows of the flattened (batch, output height) axis.
-  template <int64_t OC, bool WithBias = false>
+  template <int64_t OC, bool WithBias, bool Packed>
   static void convolution(const float* input,
                           const float* weights,
                           float* output,
                           int64_t begin,
                           int64_t end,
-                          filter_panel<OC>& scratch,
+                          filter_panel<OC>* scratch,
                           const float* bias = nullptr) {
     if constexpr (tiled<OC>) {
-      return tiled_convolution<OC, WithBias>(input, weights, output, begin, end, scratch, bias);
+      static_assert(!Packed);
+      return tiled_convolution<OC, WithBias>(input, weights, output, begin, end, *scratch, bias);
     }
-    using namespace lazy_computation;
     constexpr int64_t K = KH * KW * C;
     constexpr int64_t Block = block<OC>;
     constexpr int64_t Lanes = Block == 32 ? 16 : Block == 1 ? 1 : 8;
@@ -191,11 +203,12 @@ struct window {
 
     // Transpose a block of OHWI filters so adjacent lanes compute different
     // output channels. The dot products retain the original HWC summation order.
-    auto panel = view<K, Block>(scratch.data());
-    auto load = [&](int64_t i) { return Compute::load(&panel[i]); };
     for (int64_t oc = 0; oc < OC; oc += Block) {
-      auto filters = as_lazy_computation<float, shape::shape_t<Block, K>>(weights + oc * K);
-      evaluate_to(transpose<order_t<1, 0>>(filters), scratch.data());
+      const float* panel = weights + oc * K;
+      if constexpr (!Packed) {
+        prepare<Block, K>(panel, scratch->data());
+        panel = scratch->data();
+      }
       Value offsets[Vectors];
       if constexpr (WithBias) {
         auto channels = view<OC>(bias);
@@ -217,7 +230,7 @@ struct window {
               }
               for (int64_t ic = 0; ic < C; ++ic) {
                 for (int64_t j = 0; j < Vectors; ++j) {
-                  const auto filter = load(((ky * KW + kx) * C + ic) * Block + j * Lanes);
+                  const auto filter = Compute::load(panel + ((ky * KW + kx) * C + ic) * Block + j * Lanes);
                   for (int64_t p = 0; p < Pixels; ++p) {
                     sums[p][j] = Compute::fmadd(pixels[p][ic], filter, sums[p][j]);
                   }

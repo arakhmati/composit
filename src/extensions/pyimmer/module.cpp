@@ -1,3 +1,5 @@
+static_assert(__cplusplus > 202302L, "pyimmer requires C++26");
+
 #include "map.hpp"
 #include "map_item_iterator.hpp"
 #include "map_key_iterator.hpp"

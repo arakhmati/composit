@@ -163,7 +163,7 @@ def _generate_kernels(graph, num_threads):
 
 
 @lru_cache(maxsize=16)
-def _compile(source, output_path, threaded=False, backend="x86", standard="c++20"):
+def _compile(source, output_path, threaded=False, backend="x86"):
     include_paths = []
     if backend == "sonic":
         from extensions.sonic import INCLUDE_DIR
@@ -172,8 +172,7 @@ def _compile(source, output_path, threaded=False, backend="x86", standard="c++20
     # Concurrent cache misses and still-loaded libraries must never share files.
     path = output_path / f"mosaic_{uuid4().hex}.cpp"
     path.write_text(source)
-    library = compile_shared_library(path, threaded=threaded, include_paths=include_paths, standard=standard)
-    return cdll.LoadLibrary(library)
+    return cdll.LoadLibrary(compile_shared_library(path, threaded=threaded, include_paths=include_paths))
 
 
 class _WorkerPool:

@@ -8,6 +8,7 @@ from pathlib import Path
 from loguru import logger
 
 FLAGS = [
+    "-std=c++26",
     "-O3",
     "-march=native",
     "-fno-exceptions",
@@ -98,7 +99,6 @@ def compile_shared_library(
     enable_tracy=False,
     compile_assembly=False,
     threaded=False,
-    standard="c++20",
 ):
     source_file = source_file.resolve()
     output_path = source_file.parent
@@ -114,7 +114,7 @@ def compile_shared_library(
     for include_path in include_paths:
         assert pathlib.Path(include_path).exists(), f"{include_path} doesn't exist"
 
-    flags = [f"-std={standard}", *(flags or []), *FLAGS]
+    flags = list(flags or []) + FLAGS
     if threaded:
         # Worker startup can fail. The native factory translates this into
         # a null handle instead of letting exceptions cross the C ABI.

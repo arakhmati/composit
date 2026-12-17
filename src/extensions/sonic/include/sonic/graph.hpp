@@ -12,6 +12,8 @@
 #include <string>
 #include <utility>
 
+static_assert(__cplusplus > 202302L, "Sonic requires C++26. Use GCC 14 or newer with -std=c++26.");
+
 namespace sonic::graph {
 
 namespace detail {
@@ -30,9 +32,9 @@ consteval requirements workspace() {
 template <const auto& Model, int I>
 consteval requirements resources() {
   constexpr auto method = Model.steps[I].method;
-  if constexpr (method == "projection") return workspace<projection_op<Model, I>>();
-  if constexpr (method == "convolution") return workspace<image_op<Model, I>>();
-  if constexpr (method == "softmax" || method == "normalization") {
+  if constexpr (method == Method::projection) return workspace<projection_op<Model, I>>();
+  if constexpr (method == Method::convolution) return workspace<image_op<Model, I>>();
+  if constexpr (method == Method::softmax || method == Method::normalization) {
     constexpr auto& node = Model.nodes[I];
     return {0, Model.threads > 1 && node.volume() >= 65'536 && node.volume() > node.dim(node.rank() - 1)};
   }
@@ -58,10 +60,7 @@ consteval auto lifetimes() {
     const auto& step = Model.steps[i];
     auto& slot = slots[i];
     if (step.materialized() && step.output < 0) {
-      auto n = Model.nodes[i].volume();
-      if (n > (std::numeric_limits<std::size_t>::max)() / sizeof(float))
-        arena::detail::SONIC_ARENA_SIZE_OVERFLOW();
-      slot.bytes = n * sizeof(float);
+      slot.bytes = Model.nodes[i].volume() * sizeof(float);
     }
     const std::size_t read = step.materialized() ? i : slot.last_use;
     for (int j = 0; j < step.count; ++j) {
@@ -70,18 +69,19 @@ consteval auto lifetimes() {
     }
   }
   if constexpr (Reuse && Model.fused) {
-    // A pointwise kernel and a softmax row read each element before writing it.
-    // They may overwrite a same-shaped temporary at its last use. Never steal
-    // a broadcast input, an external buffer or storage behind a live view.
+    // Elementwise kernels, softmax and normalization finish reading each
+    // element before replacing it. Only the data input of normalization can
+    // be reused. Its scale, bias and epsilon may be shared across rows.
     for (int i = 0; i < Model.size; ++i) {
       const auto& step = Model.steps[i];
       if (!step.count) continue;
-      const int sink = step.method == "inline" ? static_cast<int>(slots[i].last_use) : i;
+      const int sink = step.method == Method::inlined ? static_cast<int>(slots[i].last_use) : i;
       const auto method = Model.steps[sink].method;
       auto& result = slots[sink];
-      if ((method != "pointwise" && method != "softmax") || !result.bytes || result.reuse_from >= 0)
-        continue;
-      for (int j = 0; j < step.count; ++j) {
+      if (!result.bytes || result.reuse_from >= 0) continue;
+      if (method != Method::pointwise && method != Method::softmax && method != Method::normalization) continue;
+      const int candidates = method == Method::normalization ? 1 : step.count;
+      for (int j = 0; j < candidates; ++j) {
         const int id = step.inputs[j];
         if (slots[id].bytes && slots[id].last_use == static_cast<std::size_t>(sink) &&
             Model.nodes[id].same_shape(Model.nodes[sink])) {
@@ -120,9 +120,9 @@ struct program {
   static constexpr auto memory =
       arena::detail::try_plan<Limit, Sizes...>(detail::lifetimes<Model, Reuse>(), extra, Reuse);
 
-#if __cpp_static_assert >= 202306L && __cpp_lib_constexpr_charconv >= 202207L
   // C++26 can include values from the completed layout in a diagnostic.
   static consteval std::string budget_error() {
+    if constexpr (memory.fits) return {};
     auto number = [](std::size_t value) {
       char digits[std::numeric_limits<std::size_t>::digits10 + 1]{};
       const auto end = std::to_chars(digits, digits + sizeof(digits), value).ptr;
@@ -133,9 +133,6 @@ struct program {
     return message + " no_matching_candidate";
   }
   static_assert(memory.fits, budget_error());
-#else
-  static_assert(memory.fits, "SONIC_MEMORY_BUDGET_EXCEEDED");
-#endif
 };
 
 namespace detail {
@@ -153,17 +150,17 @@ consteval auto shape_of() {
 template <const auto& Model, int I>
 consteval auto operation() {
   constexpr auto op = Model.nodes[I].kind;
-  if constexpr (op == "add") return pointwise::add;
-  else if constexpr (op == "subtract") return pointwise::subtract;
-  else if constexpr (op == "multiply") return pointwise::multiply;
-  else if constexpr (op == "divide") return pointwise::divide;
-  else if constexpr (op == "sqrt") return pointwise::sqrt;
-  else if constexpr (op == "abs") return pointwise::abs;
-  else if constexpr (op == "relu") return pointwise::relu;
-  else if constexpr (op == "exp") return [](auto x) { return pointwise::exp(x); };
-  else if constexpr (op == "gelu") return [](auto x) { return pointwise::gelu(x); };
-  else if constexpr (op == "silu") return [](auto x) { return pointwise::silu(x); };
-  else static_assert(op.empty(), "Unknown pointwise operation");
+  if constexpr (op == Op::add) return pointwise::add;
+  else if constexpr (op == Op::subtract) return pointwise::subtract;
+  else if constexpr (op == Op::multiply) return pointwise::multiply;
+  else if constexpr (op == Op::divide) return pointwise::divide;
+  else if constexpr (op == Op::sqrt) return pointwise::sqrt;
+  else if constexpr (op == Op::abs) return pointwise::abs;
+  else if constexpr (op == Op::relu) return pointwise::relu;
+  else if constexpr (op == Op::exp) return [](auto x) { return pointwise::exp(x); };
+  else if constexpr (op == Op::gelu) return [](auto x) { return pointwise::gelu(x); };
+  else if constexpr (op == Op::silu) return [](auto x) { return pointwise::silu(x); };
+  else static_assert(op == Op::none, "Unknown pointwise operation");
 }
 
 template <const auto& Model, int I, bool Inner, int... D>
@@ -206,7 +203,7 @@ struct runtime {
 
   template <int I>
   static consteval int root() {
-    if constexpr (Model.steps[I].method == "view") return Model.steps[I].source;
+    if constexpr (Model.steps[I].method == Method::view) return Model.steps[I].source;
     else return I;
   }
 
@@ -230,7 +227,7 @@ struct runtime {
 
   template <int I, int Rank>
   auto operand() const {
-    if constexpr (Model.steps[I].method == "inline") return expression<I, Rank>();
+    if constexpr (Model.steps[I].method == Method::inlined) return expression<I, Rank>();
     else return lazy_computation::as_lazy_computation<float, decltype(detail::shape_of<Model, I, Rank>())>(read<I>());
   }
 
@@ -251,7 +248,7 @@ struct runtime {
 
   template <int I>
   auto source() const {
-    if constexpr (Model.steps[I].method == "inline")
+    if constexpr (Model.steps[I].method == Method::inlined)
       return expression<I, std::max(1, Model.nodes[I].rank())>();
     else return read<I>();
   }
@@ -266,7 +263,7 @@ struct runtime {
     using Outer = decltype(detail::reduction_shape<Model, I, false>(indices{}));
     using Inner = decltype(detail::reduction_shape<Model, I, true>(indices{}));
     using op = reduction::operation;
-    constexpr auto kind = n.kind == "max" ? op::max : n.kind == "mean" ? op::mean : op::sum;
+    constexpr auto kind = n.kind == Op::max ? op::max : n.kind == Op::mean ? op::mean : op::sum;
     reduction::reduce<kind, Input, Outer, Inner>(source<id>(), out);
   }
 
@@ -300,46 +297,46 @@ struct runtime {
     constexpr int first = s.inputs[0];
     constexpr int rank = std::max(1, n.rank());
     auto* out = destination<I>();
-    if constexpr (s.method == "pointwise") {
+    if constexpr (s.method == Method::pointwise) {
       auto expr = expression<I, rank>();
       if constexpr (n.rank() && n.dim(rank - 1) % 8 == 0)
         lazy_computation::evaluate_to<tensor::vector8_float32>(expr, out);
       else lazy_computation::evaluate_to(expr, out);
-    } else if constexpr (s.method == "projection" || s.method == "convolution" ||
-                         n.kind == "pool" || n.kind == "interpolate") {
-      using Op = std::conditional_t<s.method == "projection", projection_op<Model, I>, image_op<Model, I>>;
+    } else if constexpr (s.method == Method::projection || s.method == Method::convolution ||
+                         n.kind == Op::pool || n.kind == Op::interpolate) {
+      using Kernel = std::conditional_t<s.method == Method::projection, projection_op<Model, I>, image_op<Model, I>>;
       const float *other = nullptr, *bias = nullptr;
       if constexpr (s.count >= 2) other = read<s.inputs[1]>();
       if constexpr (s.count == 3) bias = read<s.inputs[2]>();
-      Op::run(*this, read<first>(), other, bias, out);
-    } else if constexpr (s.method == "normalization") {
+      Kernel::run(*this, read<first>(), other, bias, out);
+    } else if constexpr (s.method == Method::normalization) {
       normalize<I>(out);
-    } else if constexpr (s.method == "softmax") {
+    } else if constexpr (s.method == Method::softmax) {
       constexpr auto width = n.dim(rank - 1);
       constexpr auto rows = n.volume() / width;
       const auto x = source<first>();
       dispatch<detail::resources<Model, I>().parallel>(rows, [&](auto begin, auto end, auto*) {
         softmax::compute<rows, width>(x, out, begin, end);
       });
-    } else if constexpr (s.method == "reduction") {
+    } else if constexpr (s.method == Method::reduction) {
       reduce<I>(out);
-    } else if constexpr (n.kind == "embedding") {
+    } else if constexpr (n.kind == Op::embedding) {
       constexpr auto& table = Model.nodes[s.inputs[1]];
       using Ids = decltype(detail::shape_of<Model, first, std::max(1, Model.nodes[first].rank())>());
       reduction::embedding<Ids, table.dim(0), table.dim(1)>(read<first>(), read<s.inputs[1]>(), out);
-    } else if constexpr (n.kind == "transpose") {
+    } else if constexpr (n.kind == Op::transpose) {
       [&]<int... D>(std::integer_sequence<int, D...>) {
         using Order = lazy_computation::order_t<n.axes.begin()[D]...>;
         auto a = operand<first, rank>();
         lazy_computation::evaluate_to(lazy_computation::transpose<Order>(a), out);
       }(std::make_integer_sequence<int, rank>{});
-    } else static_assert(n.kind.empty(), "Unsupported Sonic kernel");
+    } else static_assert(n.kind == Op::none, "Unsupported Sonic kernel");
   }
 
   template <int I, std::size_t Output>
   void copy_result() const {
     constexpr auto& node = Model.nodes[I];
-    if constexpr (Model.steps[root<I>()].output != Output || Model.steps[root<I>()].method == "input")
+    if constexpr (Model.steps[root<I>()].output != Output || Model.steps[root<I>()].method == Method::input)
       std::memcpy(outputs[Output], read<I>(), node.volume() * (node.integer ? sizeof(int64_t) : sizeof(float)));
   }
 
