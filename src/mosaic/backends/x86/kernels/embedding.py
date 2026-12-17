@@ -5,8 +5,9 @@ import codegen as c
 
 from mosaic.backends.x86.constants import MEMORY_ALIGNMENT
 from mosaic.backends.x86.kernel_name import create_kernel_name
+from mosaic.tilelab.tile import AtomicTileConfig
 
-InputType = c.Type("uint64_t").const().pointer().restrict().aligned(MEMORY_ALIGNMENT)
+InputType = c.Type("int64_t").const().pointer().restrict().aligned(MEMORY_ALIGNMENT)
 WeightsType = c.Type("float").const().pointer().restrict().aligned(MEMORY_ALIGNMENT)
 OutputType = c.Type("float").pointer().restrict().aligned(MEMORY_ALIGNMENT)
 
@@ -22,7 +23,7 @@ def generate_module(input_tile_configs, output_tile_config, input_dtypes, output
     output_var = c.variable(OutputType, "output_var")
 
     module = c.Module(
-        includes=[c.Include("math.h"), c.Include("stdint.h")],
+        includes=[c.Include("stdint.h"), c.Include("string.h")],
         members=[
             c.void_function(
                 name=c.Identifier(kernel_name),
@@ -41,6 +42,12 @@ def generate_body(
 ):
     input_var, weights, output_var = arguments
     batch_size, sequence_size, hidden_size = output_tile_config.shape
+
+    if isinstance(output_tile_config, AtomicTileConfig):
+        return c.block(c.Text(f"""
+    constexpr int64_t width = {hidden_size};
+    for (int64_t row = 0; row < {batch_size * sequence_size}; ++row)
+        memcpy(output_var + row * width, weights + input_var[row] * width, width * sizeof(float));"""))
 
     batch_size_index = c.variable(c.Type("uint32_t"), "batch_size_index")
     sequence_size_index = c.variable(c.Type("uint32_t"), "sequence_size_index")

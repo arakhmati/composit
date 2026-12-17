@@ -72,17 +72,11 @@ class ScalarTileConfig:
     pass
 
 
-def run_cnp_kernel(
-    num_iterations,
-    test_output_path,
-    input_shape,
-    l1_cache_shape,
-    operation,
-):
+def compile_unary_kernel(test_output_path, input_shape, l1_cache_shape, operation):
     test_output_path.mkdir(parents=True, exist_ok=True)
 
     logger.info("Creating composit graph")
-    input_var = cnp.ndarray(name="input_var", shape=input_shape)
+    input_var = cnp.ndarray(name="input_var", shape=input_shape, dtype=np.float32)
     output_shape = input_var.shape
 
     logger.info("Create tile views")
@@ -125,9 +119,50 @@ def run_cnp_kernel(
         )
         return from_tilized_array(output_flat_array, output_tile_config)
 
+    return run
+
+
+@pytest.mark.parametrize("operation", ["relu", "silu"])
+def test_image_activation(tmp_path, operation):
+    shape = (2, 3, 4, 5)
+    run = compile_unary_kernel(tmp_path, shape, shape, operation)
+    values = np.linspace(-12.0, 12.0, math.prod(shape), dtype=np.float32).reshape(shape)
+    values[0, 0, 0] = [-64.0, -0.0, 0.0, 64.0, np.nan]
+    expected = np.maximum(values, 0) if operation == "relu" else values * cnp.nn.numpy_functions.sigmoid(values)
+    np.testing.assert_allclose(run(values), expected, atol=1e-7, rtol=1e-6, strict=True)
+
+
+@pytest.mark.parametrize("force_scalar", [False, True])
+def test_gelu_extremes_and_tail(tmp_path, monkeypatch, force_scalar):
+    if force_scalar:
+        monkeypatch.setattr(unary_operation, "_has_vector_erff", lambda: False)
+    values = np.linspace(-12, 12, 4099, dtype=np.float32)
+    limit = np.finfo(np.float32).max
+    values[:8] = [-np.inf, np.inf, np.nan, -limit, limit, -0.0, 0.0, -100.0]
+    values[-3:] = [-2.5, 0.5, 5.0]
+    run = compile_unary_kernel(tmp_path, values.shape, values.shape, "gelu")
+    result = run(values)
+    with np.errstate(invalid="ignore"):
+        expected = cnp.nn.numpy_functions.gelu(values)
+    np.testing.assert_allclose(result, expected, atol=5e-7, rtol=1e-6, strict=True)
+    assert np.signbit(result[5]) and not np.signbit(result[6])
+
+
+def test_sqrt_special_values(tmp_path):
+    values = np.linspace(-2.0, 2.0, 129, dtype=np.float32)
+    values[0:5] = [-0.0, 0.0, np.inf, -np.inf, np.nan]
+    run = compile_unary_kernel(tmp_path, values.shape, values.shape, "sqrt")
+    result = run(values)
+    with np.errstate(invalid="ignore"):
+        np.testing.assert_array_equal(result, np.sqrt(values), strict=True)
+    assert np.signbit(result[0]) and not np.signbit(result[1])
+
+
+def run_cnp_kernel(num_iterations, test_output_path, input_shape, l1_cache_shape, operation):
+    run = compile_unary_kernel(test_output_path, input_shape, l1_cache_shape, operation)
     logger.info("Run Comparison")
     np_function = operation_to_np_function[operation]
-    np_input = np.random.uniform(0.0, 0.5, input_var.shape).astype(np.float32)
+    np_input = np.random.uniform(0.0, 0.5, input_shape).astype(np.float32)
     assert np.allclose(run(np_input), np_function(np_input), atol=1e-5, rtol=1e-6)
 
     logger.info(f"Run Kernel for {num_iterations} iterations")
@@ -135,7 +170,7 @@ def run_cnp_kernel(
     for _ in range(num_iterations):
         start = time.time_ns()
 
-        np_input = np.random.uniform(0.0, 0.5, input_var.shape).astype(np.float32)
+        np_input = np.random.uniform(0.0, 0.5, input_shape).astype(np.float32)
         run(np_input)
 
         end = time.time_ns()

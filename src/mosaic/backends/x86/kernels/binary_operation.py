@@ -4,7 +4,7 @@ import pathlib
 
 import codegen as c
 
-from mosaic.tilelab.tile import TileConfig
+from mosaic.tilelab.tile import AtomicTileConfig, TileConfig
 from mosaic.backends.x86.constants import MEMORY_ALIGNMENT
 from mosaic.backends.x86.kernel_name import create_kernel_name
 
@@ -69,10 +69,13 @@ def compute_offset(sequence, axis, offset):
 def generate_loops(arguments, *, input_tile_config, broadcasted_input_tile_config, operation, offsets):
     level_name = input_tile_config.level_name
 
-    num_tiles_per_axis = tuple(num_tiles for num_tiles in input_tile_config.num_tiles_per_axis())
-    broadcasted_num_tiles_per_axis = tuple(
-        num_tiles for num_tiles in broadcasted_input_tile_config.num_tiles_per_axis()
-    )
+    num_tiles_per_axis = input_tile_config.num_tiles_per_axis()
+    broadcasted_num_tiles_per_axis = broadcasted_input_tile_config.num_tiles_per_axis()
+    if isinstance(input_tile_config, AtomicTileConfig) and isinstance(broadcasted_input_tile_config, AtomicTileConfig):
+        # Short innermost axes in group normalization can otherwise prevent vectorization.
+        if num_tiles_per_axis == broadcasted_num_tiles_per_axis or math.prod(broadcasted_num_tiles_per_axis) == 1:
+            num_tiles_per_axis = (math.prod(num_tiles_per_axis),)
+            broadcasted_num_tiles_per_axis = (math.prod(broadcasted_num_tiles_per_axis),)
 
     indices = [
         c.variable(c.Type("uint32_t"), f"{level_name}_index_{axis}") for axis, _ in enumerate(num_tiles_per_axis)
@@ -102,15 +105,10 @@ def generate_loops(arguments, *, input_tile_config, broadcasted_input_tile_confi
         )
     else:
         input_var, broadcasted_input_var, output_var = arguments
-        if operation == "divide":
-            computation = c.assign(
-                output_var[index], input_var[index] * (c.literal(1.0) / broadcasted_input_var[broadcasted_index])
-            )
-        else:
-            computation = c.assign(
-                output_var[index],
-                operation_to_python_operator[operation](input_var[index], broadcasted_input_var[broadcasted_index]),
-            )
+        computation = c.assign(
+            output_var[index],
+            operation_to_python_operator[operation](input_var[index], broadcasted_input_var[broadcasted_index]),
+        )
         loop_body += c.block(computation)
 
     for reversed_axis, (index, num_iterations) in enumerate(zip(reversed(indices), reversed(num_tiles_per_axis))):

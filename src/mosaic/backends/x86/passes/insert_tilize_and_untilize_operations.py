@@ -15,7 +15,9 @@ class Untilize(PClass):
         return input_tensor
 
 
-def insert_tilize_and_untilize_operations(graph):
+def insert_tilize_and_untilize_operations(graph, outputs=None):
+    if outputs is None:
+        outputs = {node for node in graph if graph.out_degree(node) == 0}
     new_graph = MultiDiGraph()
     operand_to_new_operand = {}
     for node in topological_traversal(graph):
@@ -35,7 +37,7 @@ def insert_tilize_and_untilize_operations(graph):
             )
             new_graph = new_graph.add_edge(node, tilize_node, source_output_index=0, sink_input_index=0)
             operand_to_new_operand[(node, 0)] = (tilize_node, 0)
-        elif graph.out_degree(node) == 0:
+        elif node in outputs:
             untilize_node = Node(name=f"untilize_{node.name}")
             new_graph = new_graph.add_node(
                 untilize_node,

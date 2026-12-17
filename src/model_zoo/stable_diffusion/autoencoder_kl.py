@@ -4,7 +4,16 @@ import composit as cnp
 from composit.nn.layers import group_norm, multi_head_attention
 
 
-@cnp.wrap_as_operation()
+def _interpolate_output(input_tensor, channels_last):
+    shape, dtype = input_tensor
+    if channels_last:
+        n, h, w, c = shape
+        return (n, 2 * h, 2 * w, c), dtype
+    n, c, h, w = shape
+    return (n, c, 2 * h, 2 * w), dtype
+
+
+@cnp.wrap_as_operation(infer_output=_interpolate_output)
 def interpolate(input_tensor, channels_last):
     if channels_last:
         input_tensor = input_tensor.transpose((0, 3, 1, 2))

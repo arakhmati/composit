@@ -377,19 +377,119 @@ Data-dependent output sizes and control flow that cannot be exported remain
 unsupported.
 
 ## `mosaic`
-`mosaic` is a module to write backends for `composit`.
-`mosaic` is still in an early stage of development and idea exploration.
 
-Currently, it has support only for `x86` backend and is only tested using BERT.
+Mosaic compiles fixed-shape Composit graphs to native x86 kernels. It needs
+an AVX2/FMA CPU and a C++20 compiler (`g++` by default, configurable with
+`CXX`). The model zoo uses float32 tensors and int64 embedding indices.
+On CPUs with AVX-512, Mosaic uses wider vectors for suitable convolutions
+and matrix products. Contiguous GELU uses the vector error function from
+glibc when available and a scalar implementation elsewhere.
 
-`mosaic` does the following currently when running BERT:
-1. Tilizes every tensor in the graph using user-provided schema
-2. Generates and compiles a C kernel for every operation in the graph
-3. Allocates buffers and optionally re-uses them
-4. Evaluates the model by running one kernel at a time. (There is also initial implementation for running the whole model from C at once but it doesn't work for large graphs)
+Use `mosaic.evaluate(output, output_path=...)` for a single forward. For
+repeated calls, compile once and list the inputs that should stay fixed.
+Mosaic copies those inputs once and reads the others on each call.
 
-There is a lot of future work planned that will be focused on adding more functionality such as kernel fusion, adding other backends, mapping a model to multiplt heterogeneous devices, etc.
+```python
+from pathlib import Path
+import numpy as np
+import composit as cnp
+import mosaic
+from model_zoo.bert import bert_for_question_answering, create_parameters
 
+ids = np.array([[1, 2, 3]], dtype=np.int64)
+arrays = create_parameters(num_encoders=1, hidden_size=16, vocab_size=32,
+                           num_question_answering_labels=2)
+weights = {name: cnp.asarray(array, name=name) for name, array in arrays.items()}
+logits = bert_for_question_answering(
+    cnp.asarray(ids), cnp.asarray(np.zeros_like(ids)), None, weights,
+    num_encoders=1, head_size=8,
+)
+run = mosaic.compile(logits, output_path=Path("build/mosaic"), constants=weights.values())
+assert run().shape == (1, 3, 2)
+ids[0, 1] = 4
+np.testing.assert_allclose(run(), cnp.nn.evaluate(logits), atol=1e-5)
+```
 
+### How Mosaic compiles a graph
 
+For an expression such as `cnp.nn.relu(x @ weight)`, Composit records the
+matrix product and ReLU in a graph. Passing the result to `mosaic.compile`
+produces a callable in four steps.
 
+1. [Plan layouts](src/mosaic/backends/x86/passes/compile_to_mosaic_model.py).
+   Mosaic follows the dependencies of the requested outputs and determines
+   how each fixed-shape tensor is stored. The default layout is contiguous.
+   Explicit tiling schemes can add conversions at the graph boundaries.
+2. [Assign buffers](src/mosaic/backends/x86/passes/create_buffers.py).
+   Mosaic allocates aligned storage and tracks the last use of each value.
+   ReLU reads the product before another operation can reuse its buffer.
+   Reshapes share storage with their inputs. Set `reuse_buffers=False` to
+   keep separate temporaries.
+3. [Generate C++](src/mosaic/backends/x86/passes/generate_and_compile.py).
+   Mosaic specializes kernels for the shapes, layouts and data types.
+   By default it emits a `run_model` function that calls the matrix product
+   and then ReLU. This gives Python one native call while keeping the two
+   kernels distinct. With `fuse_kernels=False`, Python calls each kernel
+   separately. Unsupported operations fail during compilation.
+4. [Build and load](src/mosaic/backends/x86/compile.py). Mosaic writes a
+   `mosaic_*.cpp` file under `output_path`, invokes the C++ compiler, links a
+   shared library (`.so` or `.dll`) and loads it through `ctypes`. Builds with
+   identical source, output path and threading mode can reuse a loaded
+   library within the same process.
+
+The [returned callable](src/mosaic/backends/x86/passes/evaluate.py) owns
+its buffers. If you pass `constants=[weight]`, Mosaic copies the weight once
+at compile time. Each `run()` reads the current values of `x`, checks the
+shape and data type, runs the native code and returns an independent NumPy
+array. Changing values needs no rebuild. Compile a new graph for new shapes.
+
+### CPU threads
+
+Both `mosaic.compile` and `mosaic.evaluate` accept `num_threads`, which
+defaults to one and includes the calling thread. For example,
+`mosaic.compile(output, output_path=path, num_threads=3)` uses the caller
+and two persistent workers. Large matrix products split across batches,
+column panels or row blocks. Large convolutions split across image rows or
+output channels. Each worker computes complete output elements, preserving
+the order of accumulation. Small kernels stay on the calling thread.
+
+Each compiled callable starts its own workers on the first forward and
+reuses them across calls. Graphs with no eligible kernels create no workers.
+Calls to the same model run one at a time to protect its scratch buffers.
+When running several models concurrently, budget threads across all of them.
+Multithreaded builds require a C++ toolchain with `-pthread` support.
+
+### Model zoo coverage and benchmarks
+
+The [native integration tests](tests/mosaic/backends/x86/test_model_zoo.py)
+compare each Composit model with PyTorch and disable Python computation
+inside the compiled graph. Run them with
+`poetry run pytest tests/mosaic/backends/x86/test_model_zoo.py` to measure
+forward passes with fixed weights after three warmups. Timings exclude
+graph construction and compilation.
+
+Compare Mosaic and eager PyTorch at matching CPU thread counts with the same
+FP32 inputs and weights. The benchmark reports median forward latency after
+warmup and checks every measured output against PyTorch. Include one thread
+to also compare each parallel run with serial Mosaic.
+
+```bash
+poetry run python -m tests.mosaic.backends.x86.benchmark_model_zoo --threads 1 2 3 4
+```
+
+Use `--models bert qa resnet50 vae` to select models or `--small` for the
+offline test shapes. The full benchmark uses 12-layer BERT with 128 tokens,
+a 224×224 ResNet-50 with torchvision ImageNet weights (downloaded on first
+use), and a 512×512 VAE decoder. BERT and the VAE use seeded random weights.
+The BERT model in this repo uses a precomputed additive mask in Composit.
+Transformers expands its binary mask during the forward pass.
+
+| Model | Native coverage |
+| --- | --- |
+| BERT encoder | Embeddings, masked attention, normalization, feed-forward layers |
+| BERT question answering | Encoder and start/end logits |
+| ResNet-50 | Channels-last convolution, max pooling, residual blocks, spatial mean and classifier |
+| Stable Diffusion VAE | Four-stage decoder with group normalization, SiLU, attention and nearest-neighbor upsampling |
+
+The complete Stable Diffusion pipeline in `tests/model_zoo/test_stable_diffusion.py`
+is a separate PyTorch integration test. Only its decoder has a Composit model.

@@ -169,3 +169,20 @@ def test_pool(composit_and_torch_functions, kernel_size, strides, padding, chann
 
     assert result.shape == torch_result.shape
     assert np.allclose(result, torch_result)
+
+
+def test_image_metadata_without_placeholder_computation(monkeypatch):
+    from composit.nn import operations
+
+    def unexpected_computation(*args, **kwargs):
+        pytest.fail("Building an image graph should only need input metadata")
+
+    monkeypatch.setattr(operations, "convolution_2d_channels_last", unexpected_computation)
+    monkeypatch.setattr(operations, "pool_channels_last", unexpected_computation)
+    image = cnp.asarray(np.zeros((2, 15, 11, 3), dtype=np.float32))
+    filters = cnp.asarray(np.zeros((7, 3, 2, 3), dtype=np.float32))
+    features = cnp.nn.convolution(image, filters, channels_last=True, strides=(2, 1), padding=(1, 0))
+    assert features.shape == (2, 8, 10, 7)
+    pooled = cnp.nn.max_pool(features, channels_last=True, kernel_size=(2, 3), strides=(2, 2))
+    assert pooled.shape == (2, 4, 4, 7)
+    assert pooled.dtype == np.float32

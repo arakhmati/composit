@@ -42,6 +42,10 @@ def _shape_cache_key(args, kwargs):
 
 @memoize(key=_shape_cache_key)
 def operation_shape_and_dtype(operation, input_shapes_and_dtypes):
+    if hasattr(operation, "infer_output"):
+        shape, dtype = operation.infer_output(*input_shapes_and_dtypes)
+        return (shape,), (np.dtype(dtype),)
+
     dummy_input_arrays = [np.zeros(input_shape, dtype=dtype) for input_shape, dtype in input_shapes_and_dtypes]
     # Zero placeholders can be outside the operation's domain. Only the shape and dtype matter here.
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -238,12 +242,20 @@ def create_numpy_concatenate_function():
     return function
 
 
-def wrap_as_operation():
+def wrap_as_operation(*, infer_output=None):
+    """Wrap an array operation, optionally inferring a single output without executing it.
+
+    infer_output receives a (shape, dtype) pair per operand and the operation's
+    keyword arguments. It returns the output (shape, dtype).
+    """
+
     def outer_wrapper(compute_function):
         def wrapper(*operands, **klass_kwargs):
             klass_attributes = list(klass_kwargs.keys())
             klass = immutable(klass_attributes, name=compute_function.__name__)
             klass.__call__ = staticmethod(partial(compute_function, **klass_kwargs))
+            if infer_output is not None:
+                klass.infer_output = staticmethod(partial(infer_output, **klass_kwargs))
             operation = klass(**klass_kwargs)
             return create_from_numpy_compute_operation(*operands, operation=operation)
 

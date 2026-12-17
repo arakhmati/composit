@@ -4,12 +4,107 @@ import pathlib
 
 import codegen as c
 
-from mosaic.tilelab.tile import TileConfig
+from mosaic.tilelab.layout import DefaultLayout
+from mosaic.tilelab.tile import AtomicTileConfig, TileConfig
 from mosaic.backends.x86.constants import MEMORY_ALIGNMENT
 from mosaic.backends.x86.kernel_name import create_kernel_name
 
 InputType = c.Type("float").const().pointer().restrict().aligned(MEMORY_ALIGNMENT)
 OutputType = c.Type("float").pointer().restrict().aligned(MEMORY_ALIGNMENT)
+
+
+def _row_max(rows, width):
+    # MAXPS can discard a NaN. Record unordered lanes while scanning each row.
+    return c.block(c.Text(f"""
+    constexpr int64_t width = {width};
+    for (int64_t row = 0; row < {rows}; ++row) {{
+        const float* src = input_var + row * width;
+        __m256 maxima = _mm256_set1_ps(-INFINITY);
+        __m256 unordered = _mm256_setzero_ps();
+        int64_t i = 0;
+        for (; i + 8 <= width; i += 8) {{
+            const __m256 values = _mm256_loadu_ps(src + i);
+            maxima = _mm256_max_ps(maxima, values);
+            unordered = _mm256_or_ps(unordered, _mm256_cmp_ps(values, values, _CMP_UNORD_Q));
+        }}
+        float lanes[8];
+        _mm256_storeu_ps(lanes, maxima);
+        float result = lanes[0];
+        for (int j = 1; j < 8; ++j)
+            result = result > lanes[j] ? result : lanes[j];
+        for (; i < width; ++i)
+            if (isnan(src[i]) || src[i] >= result) result = src[i];
+        output_var[row] = _mm256_movemask_ps(unordered) ? NAN : result;
+    }}"""))
+
+
+def _row_sum(rows, width, operation):
+    # Independent lanes let the compiler vectorize without changing the
+    # floating-point rules. Scale once after accumulating means in double.
+    scale = " / width" if operation == "mean" else ""
+    return c.block(c.Text(f"""
+    constexpr int64_t width = {width};
+    constexpr int64_t lanes = width >= 32 ? 16 : 1;
+    for (int64_t row = 0; row < {rows}; ++row) {{
+        const float* src = input_var + row * width;
+        double partial[lanes] = {{}};
+        int64_t i = 0;
+        for (; i + lanes <= width; i += lanes)
+            for (int64_t j = 0; j < lanes; ++j)
+                partial[j] += src[i + j];
+        double total = 0;
+        for (double sum : partial)
+            total += sum;
+        for (; i < width; ++i)
+            total += src[i];
+        output_var[row] = total{scale};
+    }}"""))
+
+
+def _group_mean(batch, pixels, groups, width):
+    # NHWC GroupNorm. First accumulate each channel across pixels, then reduce
+    # the channels within each group. All loads are contiguous.
+    return c.block(c.Text(f"""
+    constexpr int64_t channels = {groups * width}, pixels = {pixels};
+    for (int64_t n = 0; n < {batch}; ++n) {{
+        double totals[channels] = {{}};
+        for (int64_t p = 0; p < pixels; ++p) {{
+            const float* src = input_var + (n * pixels + p) * channels;
+            for (int64_t c = 0; c < channels; ++c)
+                totals[c] += src[c];
+        }}
+        for (int64_t g = 0; g < {groups}; ++g) {{
+            double total = 0;
+            for (int64_t c = 0; c < {width}; ++c)
+                total += totals[g * {width} + c];
+            output_var[n * {groups} + g] = total / {pixels * width};
+        }}
+    }}"""))
+
+
+def _contiguous_body(source, target, operation):
+    if not all(
+        isinstance(config, AtomicTileConfig) and isinstance(config.layout, DefaultLayout) for config in (source, target)
+    ):
+        return None
+    shape, output = source.shape, target.shape
+    if len(shape) != len(output) or not all(shape):
+        return None
+    first = next((i for i, (a, b) in enumerate(zip(shape, output)) if a != b), len(shape))
+    if all(dim == 1 for dim in output[first:]):
+        rows, width = math.prod(shape[:first]), math.prod(shape[first:])
+        if width == 1 and operation in {"sum", "mean", "max"}:
+            return c.block(c.Text(f"for (int64_t i = 0; i < {rows}; ++i) output_var[i] = input_var[i];"))
+        if operation == "max":
+            return _row_max(rows, width)
+        if operation in ("sum", "mean"):
+            return _row_sum(rows, width, operation)
+    if operation == "mean" and len(shape) == 5:
+        batch, h, w, groups, width = shape
+        # Bound per-channel scratch space to 8 KiB.
+        if output == (batch, 1, 1, groups, 1) and groups * width <= 1024:
+            return _group_mean(batch, h * w, groups, width)
+    return None
 
 
 def generate_module(input_tile_configs, output_tile_config, input_dtypes, output_dtype, operation):
@@ -26,19 +121,24 @@ def generate_module(input_tile_configs, output_tile_config, input_dtypes, output
     input_var = c.variable(InputType, "input_var")
     output_var = c.variable(OutputType, "output_var")
 
-    body = initialize_output(output_tile_config, operation=operation, arguments=[input_var, output_var])
+    body = _contiguous_body(input_tile_config, output_tile_config, operation)
+    if body is None:
+        body = initialize_output(output_tile_config, operation=operation, arguments=[input_var, output_var])
 
-    body += generate_body(
-        arguments=[input_var, output_var],
-        input_tile_config=input_tile_config,
-        output_tile_config=output_tile_config,
-        operation=operation,
-        offsets=dict(input=c.literal(0), output=c.literal(0)),
-        **kwargs,
-    )
+        body += generate_body(
+            arguments=[input_var, output_var],
+            input_tile_config=input_tile_config,
+            output_tile_config=output_tile_config,
+            operation=operation,
+            offsets=dict(input=c.literal(0), output=c.literal(0)),
+            **kwargs,
+        )
 
+    includes = [c.Include("math.h"), c.Include("stdint.h")]
+    if operation == "max":
+        includes.append(c.Include("immintrin.h"))
     module = c.Module(
-        includes=[c.Include("math.h"), c.Include("stdint.h")],
+        includes=includes,
         members=[
             c.Function(
                 return_type=c.Type("void"),

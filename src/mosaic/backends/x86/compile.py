@@ -25,7 +25,11 @@ FLAGS = [
 ]
 
 
-if os.name != "nt":
+if os.name == "nt":
+    # Windows guarantees only 16-byte incoming stack alignment. Native workers
+    # also use wider AVX spill slots when invoked through the MinGW runtime.
+    FLAGS.append("-mstackrealign")
+else:
     FLAGS.append("-fPIC")
 
 
@@ -79,6 +83,7 @@ def compile_shared_library(
     flags=None,
     enable_tracy=False,
     compile_assembly=False,
+    threaded=False,
 ):
     source_file = source_file.resolve()
     output_path = source_file.parent
@@ -95,6 +100,11 @@ def compile_shared_library(
         assert pathlib.Path(include_path).exists(), f"{include_path} doesn't exist"
 
     flags = list(flags or []) + FLAGS
+    if threaded:
+        # Worker startup can fail. The native factory translates this into
+        # a null handle instead of letting exceptions cross the C ABI.
+        flags.remove("-fno-exceptions")
+        flags.append("-pthread")
 
     if enable_tracy:
         flags += ["-DTRACY_ENABLE"]
@@ -116,6 +126,8 @@ def compile_shared_library(
     shared_library = str(shared_library)
     # MinGW exports the C entry points and bundles its runtime into the DLL.
     link_flags = ["-static", "-Wl,--export-all-symbols"] if os.name == "nt" else ["-fPIC", "-rdynamic"]
+    if threaded:
+        link_flags.append("-pthread")
     command = [os.environ.get("CXX", "g++"), "-shared", *link_flags, *object_files, "-o", shared_library]
     logger.info(f"Compile Object Files to Shared Library: \"{' '.join(command)}\"")
     subprocess.run(command, check=True)

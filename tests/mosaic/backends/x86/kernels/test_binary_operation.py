@@ -96,7 +96,7 @@ def run_cnp_kernel(
 
     logger.info("Creating composit graph")
     input_a_var = cnp.ndarray(input_a_shape, dtype=np.float32, name="input_a_var")
-    input_b_var = cnp.ndarray(input_b_shape, dtype=np.float32, name="input_b_var")
+    input_b_var = cnp.asarray(np.zeros(input_b_shape, dtype=np.float32), name="input_b_var")
     output_var = operation_to_python_operator[operation](input_a_var, input_b_var)
 
     logger.info("Propagate tile views and create tile metadatas")
@@ -204,6 +204,15 @@ def run_binary_operation(
     center_y_axis(ax)
     fig.savefig(test_output_path / "execution_times.png")
     fig.clf()
+
+
+@pytest.mark.parametrize(
+    "operation,shape_b",
+    [("divide", ()), ("divide", (2, 1, 1, 3, 1)), ("multiply", (2, 3, 5, 3, 4))],
+)
+def test_group_norm_pointwise(tmp_path, operation, shape_b):
+    shape_a = (2, 3, 5, 3, 4)
+    run_cnp_kernel(1, tmp_path, shape_a, shape_b, shape_a, operation)
 
 
 @pytest.mark.parametrize("num_iterations", [1000])

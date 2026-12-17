@@ -41,6 +41,13 @@ class TileView(PClass):
         return f"{class_name(self)}(shape={self.shape}, hierarchy={self.hierarchy})"
 
 
+def _contiguous_view(shape):
+    return create_tile_view(
+        shape,
+        [TileLevel(level_name="tile", tile_shape=shape), ScalarTileLevel(level_name="scalar", rank=len(shape))],
+    )
+
+
 def _embedding(view_a: TileView, view_b: TileView) -> TileView:
     batch_size, sequence_size = view_a.shape
     _, hidden_size = view_b.shape
@@ -168,31 +175,29 @@ def propagate_tile_views(
         operation_class_name = class_name(operation)
         input_tile_views = [cache[operand] for operand in get_operands(graph, node)]
 
-        if operation_class_name == "Input":
-            shape = graph.nodes[node]["shapes"][0]
-            tile_view = create_tile_view(
-                shape,
-                [
-                    TileLevel(level_name="tile", tile_shape=shape),
-                    ScalarTileLevel(level_name="scalar", rank=len(shape)),
-                ],
-            )
+        shape = graph.nodes[node]["shapes"][0]
+        if operation_class_name in {"Input", "convolution", "pool", "interpolate"}:
+            tile_view = _contiguous_view(shape)
         elif operation_class_name == "embedding":
             tile_view = _embedding(input_tile_views[0], input_tile_views[1])
         elif operation_class_name == "matmul":
             tile_view = _matmul(input_tile_views[0], input_tile_views[1])
         elif operation_class_name in {"sum", "mean", "max"}:
-            tile_view = _reduce(input_tile_views[0], axis=operation.axis)
+            if len(shape) == len(input_tile_views[0].shape) and operation.axis is not None:
+                tile_view = _reduce(input_tile_views[0], axis=operation.axis)
+            else:
+                tile_view = _contiguous_view(shape)
         elif operation_class_name in {"add", "subtract", "multiply", "divide"}:
             if input_tile_views[0].hierarchy != input_tile_views[1].hierarchy and math.prod(
                 input_tile_views[0].shape
             ) == math.prod(input_tile_views[1].shape):
                 input_tile_views[1], _ = retilize_view(input_tile_views[1], input_tile_views[0].hierarchy)
             tile_view = _binary_operation(input_tile_views[0], input_tile_views[1])
-        elif operation_class_name in {"sqrt", "exp", "gelu"}:
+        elif operation_class_name in {"sqrt", "exp", "gelu", "relu", "silu"}:
             (tile_view,) = input_tile_views
         elif operation_class_name == "reshape":
-            tile_view = _reshape(input_tile_views[0], graph.nodes[node]["shapes"][0])
+            view = input_tile_views[0]
+            tile_view = _contiguous_view(shape) if view.num_levels <= 2 else _reshape(view, shape)
         elif operation_class_name == "transpose":
             tile_view = _transpose(input_tile_views[0], operation.axes)
         else:

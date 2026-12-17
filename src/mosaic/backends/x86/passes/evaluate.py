@@ -1,75 +1,163 @@
-from typing import Union
-
+from ctypes import c_void_p
+from functools import lru_cache
 import math
+import os
+from operator import index
+from pathlib import Path
+from threading import Lock
 
 import numpy as np
 from pyrsistent import pmap
 from toolz import first
 
-from composit.numpy.core import Input
+from composit.introspection import class_name
 from composit.multidigraph import topological_traversal
-from composit.numpy.core import get_operands
-
-from mosaic.backends.x86.types import ModelWithoutKernelFusion, ModelWithKernelFusion
+from composit.numpy.core import Input, get_operands
+from composit.types import Node
+from mosaic.backends.x86.types import ModelWithKernelFusion
 from mosaic.backends.x86.passes.compile_to_mosaic_model import compile_to_mosaic_model
 
 
-def initialize_input_buffers(graph, buffer_descriptor_to_buffer):
-    for node in graph:
-        operation = graph.nodes[node]["operation"]
-        if not isinstance(operation, Input):
+def _embedding_limits(graph):
+    """Validate dynamic token IDs before letting native code index a table."""
+    limits = {}
+    for node, data in graph.nodes(data=True):
+        if class_name(data["operation"]) != "embedding":
             continue
-
-        array = operation()
-        buffer = buffer_descriptor_to_buffer[first(graph.nodes[node]["buffer_descriptors"])]
-        buffer.array[:] = array.flatten()
-
-
-def evaluate_without_kernel_fusion(model: ModelWithoutKernelFusion):
-    nodes_to_evaluate = filter(lambda node: model.graph.in_degree(node) > 0, topological_traversal(model.graph))
-
-    for node in nodes_to_evaluate:
-        input_buffers = [
-            model.buffer_descriptor_to_buffer[first(model.graph.nodes[input_node]["buffer_descriptors"])]
-            for input_node, _ in get_operands(model.graph, node)
-        ]
-        output_buffer = model.buffer_descriptor_to_buffer[first(model.graph.nodes[node]["buffer_descriptors"])]
-
-        input_pointers = [input_buffer.data() for input_buffer in input_buffers]
-        output_pointer = output_buffer.data()
-
-        run_kernel = model.node_to_run_kernel[node]
-        run_kernel(*input_pointers, output_pointer)
+        (indices, _), (weights, _) = get_operands(graph, node)
+        while class_name(graph.nodes[indices]["operation"]) in {"Tilize", "reshape"}:
+            indices = first(graph.predecessors(indices))
+        if not isinstance(graph.nodes[indices]["operation"], Input):
+            raise NotImplementedError("Native embedding indices must come from an input")
+        rows = first(graph.nodes[weights]["shapes"])[0]
+        limits[indices] = min(rows, limits.get(indices, rows))
+    return limits
 
 
-def evaluate_with_kernel_fusion(model: ModelWithKernelFusion):
-    buffers = [model.buffer_descriptor_to_buffer[key] for key in sorted(model.buffer_descriptor_to_buffer)]
-    pointers = [buffer.data() for buffer in buffers]
-    model.run_model(*pointers)
+def _thread_count(value):
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError("num_threads must be an integer")
+    count = index(value)
+    if not 1 <= count <= 2**31 - 1:
+        raise ValueError("num_threads must be a positive 32-bit integer")
+    return count
 
 
-def evaluate(*output_vars, input_var_to_scheme, **kwargs):
-    model: Union[ModelWithoutKernelFusion, ModelWithKernelFusion]
-    input_var_to_scheme = pmap(input_var_to_scheme)
-    model = compile_to_mosaic_model(*output_vars, input_var_to_scheme=input_var_to_scheme, **kwargs)
+def compile(
+    *output_vars,
+    output_path,
+    input_var_to_scheme=None,
+    reuse_buffers=True,
+    fuse_kernels=True,
+    constants=(),
+    num_threads=1,
+):
+    """Compile fixed-shape Composit outputs to a callable x86 model.
 
-    initialize_input_buffers(model.graph, model.buffer_descriptor_to_buffer)
+    Calling the returned function reads the current input arrays and returns
+    independent NumPy results. Pass input tensors in constants to copy them
+    once during compilation. Each callable owns its scratch buffers and
+    worker pool. num_threads includes the caller and defaults to one.
+    """
+    if not output_vars:
+        raise ValueError("Expected at least one output")
+    model = compile_to_mosaic_model(
+        *output_vars,
+        input_var_to_scheme=pmap(input_var_to_scheme or {}),
+        output_path=Path(output_path),
+        reuse_buffers=reuse_buffers,
+        fuse_kernels=fuse_kernels,
+        num_threads=_thread_count(num_threads),
+    )
+    graph = model.graph
+    buffers = model.buffer_descriptor_to_buffer
+
+    def buffer(node):
+        return buffers[first(graph.nodes[node]["buffer_descriptors"])]
+
+    limits = _embedding_limits(graph)
+    frozen = {var.node for var in constants}
+    for node in frozen:
+        if node in graph and not isinstance(graph.nodes[node]["operation"], Input):
+            raise ValueError(f"Expected an input tensor for constant {node.name}")
+    inputs = []
+    for node, data in graph.nodes(data=True):
+        if not isinstance(data["operation"], Input):
+            continue
+        shape = first(data["shapes"])
+        storage = buffer(node).array[: math.prod(shape)].reshape(shape)
+        binding = (node.name, data["operation"], storage, limits.get(node))
+        if node in frozen:
+            _copy_input(*binding)
+        else:
+            inputs.append(binding)
+
+    outputs = []
+    for var in output_vars:
+        node = var.node
+        if input_var_to_scheme and not isinstance(graph.nodes[node]["operation"], Input):
+            node = Node(name=f"untilize_{var.name}")
+        outputs.append(buffer(node).array[: math.prod(var.shape)].reshape(var.shape))
 
     if isinstance(model, ModelWithKernelFusion):
-        evaluate_with_kernel_fusion(model)
+        pointers = (c_void_p * len(buffers))(*(buffers[key].array.ctypes.data for key in sorted(buffers)))
+
+        def execute():
+            model.run_model(pointers)
+
     else:
-        evaluate_without_kernel_fusion(model)
+        calls = []
+        for node in topological_traversal(graph):
+            if node in model.node_to_run_kernel:
+                operands = [buffer(pred).data() for pred, _ in get_operands(graph, node)]
+                calls.append((model.node_to_run_kernel[node], (*operands, buffer(node).data())))
 
-    result = []
-    for output_var in output_vars:
-        output_node = first(model.graph.successors(output_var.node))
-        buffer_descriptor = first(model.graph.nodes[output_node]["buffer_descriptors"])
-        buffer = model.buffer_descriptor_to_buffer[buffer_descriptor]
-        shape = first(model.graph.nodes[output_node]["shapes"])
-        dtype = first(model.graph.nodes[output_node]["dtypes"])
-        output_array = np.frombuffer(memoryview(buffer.array), count=math.prod(shape), dtype=dtype).reshape(shape)
-        result.append(output_array)
+        def execute():
+            for kernel, arguments in calls:
+                kernel(*arguments)
 
-    if len(result) == 1:
-        (result,) = result
-    return result
+    locks = {os.getpid(): Lock()}
+
+    def run():
+        # ctypes releases the GIL while the model uses its scratch buffers.
+        # A fork can copy a locked model without the thread holding it.
+        pid = os.getpid()
+        if pid not in locks:
+            locks.setdefault(pid, Lock())
+        with locks[pid]:
+            for binding in inputs:
+                _copy_input(*binding)
+            execute()
+            results = [output.copy() for output in outputs]
+        return results[0] if len(results) == 1 else results
+
+    return run
+
+
+def _copy_input(name, operation, storage, limit):
+    array = np.asarray(operation())
+    if array.shape != storage.shape or array.dtype != storage.dtype:
+        raise ValueError(f"Expected {name} with {storage.shape} {storage.dtype}, got {array.shape} {array.dtype}")
+    storage[...] = array
+    # Validate the actual snapshot passed to C++, even if the caller mutates its input.
+    if limit is not None and (np.any(storage < 0) or np.any(storage >= limit)):
+        raise IndexError(f"Embedding index outside [0, {limit}) in {name}")
+
+
+# Repeated evaluate calls can reuse the last build. An explicit compile always
+# produces independent storage and owns the lifetime of its frozen inputs.
+_cached_compile = lru_cache(maxsize=1)(compile)
+
+
+def evaluate(*output_vars, output_path, input_var_to_scheme=None, reuse_buffers=True, fuse_kernels=True, num_threads=1):
+    """Run a native graph with current inputs. Use compile to freeze inputs."""
+    scheme = pmap({var: tuple(levels) for var, levels in (input_var_to_scheme or {}).items()})
+    run = _cached_compile(
+        *output_vars,
+        output_path=Path(output_path),
+        input_var_to_scheme=scheme,
+        reuse_buffers=reuse_buffers,
+        fuse_kernels=fuse_kernels,
+        num_threads=_thread_count(num_threads),
+    )
+    return run()

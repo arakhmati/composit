@@ -50,7 +50,24 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install torch==2.15.0+cpu --extra-index-url https://download.pytorch.org/whl/cpu
           python -m pip install . pytest==9.2.0 scipy==1.18.1 networkx==3.4.2
-      - name: Test core and native library loading
+      - name: Test core
         run: >-
           python -m pytest tests/composit tests/flashlight tests/networkx_compatibility_tests
-          tests/mosaic/test_aligned_array.py tests/mosaic/backends/x86/test_compile.py
+          tests/mosaic/test_aligned_array.py
+      - name: Test native compilation and execution
+        shell: python
+        run: |
+          import subprocess
+          import sys
+
+          # A crash in a loaded library can prevent pytest from writing a report.
+          result = subprocess.run(
+              [sys.executable, "-u", "-m", "pytest", "-vv", "--tb=short",
+               "tests/mosaic/backends/x86/test_compile.py", "tests/mosaic/backends/x86/test_native_model.py"],
+              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+          )
+          print(result.stdout)
+          if result.returncode:
+              tail = result.stdout[-3500:].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::error::Native tests exited with code {result.returncode}%0A{tail}")
+              sys.exit(1)

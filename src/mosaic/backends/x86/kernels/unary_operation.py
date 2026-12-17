@@ -1,9 +1,12 @@
+import ctypes
+from functools import cache
 import math
 import pathlib
+import sys
 
 import codegen as c
 
-from mosaic.tilelab.tile import TileConfig
+from mosaic.tilelab.tile import AtomicTileConfig, TileConfig
 from mosaic.backends.x86.constants import MEMORY_ALIGNMENT
 from mosaic.backends.x86.kernel_name import create_kernel_name
 
@@ -12,9 +15,42 @@ OutputType = c.Type("float").pointer().restrict().aligned(MEMORY_ALIGNMENT)
 
 operation_to_c_function = {
     "exp": "expf",
-    "sqrt": "sqrtf",
+    "sqrt": "checked_sqrt",
     "gelu": "geluf",
+    "relu": "reluf",
+    "silu": "siluf",
 }
+
+
+@cache
+def _has_vector_erff():
+    # glibc 2.35+ exports this x86-64 AVX2 entry point through libm.
+    # Check the symbol because some builds omit the optional vector library.
+    if sys.platform != "linux":
+        return False
+    try:
+        return hasattr(ctypes.CDLL("libmvec.so.1"), "_ZGVdN8v_erff")
+    except OSError:
+        return False
+
+
+def _vector_gelu(count):
+    return c.block(c.Text(f"""
+    constexpr uint64_t count = {count};
+    const __m256 inv_sqrt2 = _mm256_set1_ps(1.0f / sqrtf(2.0f));
+    const __m256 half = _mm256_set1_ps(0.5f);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    uint64_t i = 0;
+    for (; i + 8 <= count; i += 8) {{
+        const __m256 x = _mm256_loadu_ps(input_var + i);
+        const __m256 erf = _ZGVdN8v_erff(_mm256_mul_ps(x, inv_sqrt2));
+        const __m256 cdf = _mm256_mul_ps(half, _mm256_add_ps(one, erf));
+        _mm256_storeu_ps(output_var + i, _mm256_mul_ps(x, cdf));
+    }}
+    for (; i < count; ++i) {{
+        const float x = input_var[i];
+        output_var[i] = x * (0.5f * (1.0f + erff(x / sqrtf(2.0f))));
+    }}"""))
 
 
 def generate_module(input_tile_configs, output_tile_config, input_dtypes, output_dtype, operation):
@@ -28,18 +64,16 @@ def generate_module(input_tile_configs, output_tile_config, input_dtypes, output
     input_var = c.variable(InputType, "input_var")
     output_var = c.variable(OutputType, "output_var")
 
-    module = c.Module(
-        includes=[c.Include("math.h"), c.Include("stdint.h")],
-        members=[
-            c.void_function(
-                name=c.Identifier(kernel_name),
-                arguments=[input_var, output_var],
-                body_function=generate_body,
-                input_tile_config=input_tile_config,
-                operation=operation,
-            ).extern_c()
-        ],
-    )
+    arguments = [input_var, output_var]
+    module = c.Module(includes=[c.Include("math.h"), c.Include("stdint.h")], members=[])
+    count = math.prod(input_tile_config.shape)
+    if operation == "gelu" and isinstance(input_tile_config, AtomicTileConfig) and count >= 8 and _has_vector_erff():
+        module.includes.append(c.Include("immintrin.h"))
+        module.members.append(c.Text('extern "C" __m256 _ZGVdN8v_erff(__m256);'))
+        body = _vector_gelu(count)
+    else:
+        body = generate_body(arguments, input_tile_config=input_tile_config, operation=operation)
+    module.members.append(c.Function(c.Type("void"), c.Identifier(kernel_name), arguments, body).extern_c())
     return kernel_name, module
 
 
@@ -47,9 +81,16 @@ def generate_body(arguments, *, input_tile_config, operation):
     lambdas = []
     if operation == "gelu":
         lambdas = [
-            c.Lambda("auto cdf = [](float input) { return 0.5 * (1 + erff(input / sqrtf(2))); };"),
+            c.Lambda("auto cdf = [](float input) { return 0.5f * (1.0f + erff(input / sqrtf(2.0f))); };"),
             c.Lambda("auto geluf = [&cdf](float input) { return input * cdf(input); };"),
         ]
+    elif operation == "sqrt":
+        # Keep negative roots as NaN and allow vectorized square roots without fast-math.
+        lambdas = [c.Lambda("auto checked_sqrt = [](float input) { return input >= 0.0f ? sqrtf(input) : NAN; };")]
+    elif operation == "relu":
+        lambdas = [c.Lambda("auto reluf = [](float input) { return input < 0.0f ? 0.0f : input; };")]
+    elif operation == "silu":
+        lambdas = [c.Lambda("auto siluf = [](float input) { return input / (1.0f + expf(-input)); };")]
 
     body = c.block(*lambdas)
     body += generate_loops(
