@@ -67,7 +67,8 @@ def generate(graph, outputs, frozen, threads, reuse, options):
     inputs, weights = [], []
     pointers, modules = {}, {}
     direct = set()
-    workers = scratch = 0
+    workers = 0
+    scratch = set()
 
     for i, node in enumerate(order):
         attributes = graph.nodes[node]
@@ -103,7 +104,8 @@ def generate(graph, outputs, frozen, threads, reuse, options):
                     element_size = f"sizeof({scalar})"
                     pointers[node] = f"reinterpret_cast<{scalar}*>(data + program.memory.offsets[{i}])"
                 arguments = [pointers[p] for p, _ in operands] + [pointers[node]]
-                scratch = max(scratch, space)
+                if space:
+                    scratch.add(space)
                 if parallel:
                     workers = threads
                     arguments.append("static_cast<MosaicPool*>(pool)")
@@ -123,7 +125,8 @@ def generate(graph, outputs, frozen, threads, reuse, options):
 
     module = c.Module(includes=[c.Include(s) for s in ("sonic/arena.hpp", "new", "cstring", "cstdint")], members=[])
     if workers or scratch:
-        module.members.append(c.Text(f"struct alignas(64) MosaicScratch {{ unsigned char data[{max(1, scratch)}]; }};"))
+        workspaces = ",\n    ".join(sorted(scratch))
+        module.members.append(c.Text(f"using MosaicScratch = sonic::arena::scratch<{workspaces}>;"))
     if workers:
         runtime = Path(__file__).parents[1] / "x86" / "thread_pool.hpp"
         module.members.append(c.Text(runtime.read_text()))

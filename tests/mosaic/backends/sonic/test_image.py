@@ -21,6 +21,10 @@ def test_convolution(tmp_path, shape, filters, strides, padding, threads):
     w = rng.integers(-3, 4, size=filters, dtype=np.int8).astype(np.float32)
     result = cnp.nn.convolution(cnp.asarray(x), cnp.asarray(w), channels_last=True, strides=strides, padding=padding)
     run = mosaic.compile(result, output_path=tmp_path, backend="sonic", num_threads=threads)
+    if filters[0] == 5:
+        # With five output channels the compiler selects a scalar panel.
+        elements = np.prod(filters[1:])
+        assert run.arena_bytes == (elements * 4 + 63) // 64 * 64
     expected = cnp.evaluate(result)
     np.testing.assert_array_equal(run(), expected, strict=True)
     x *= -1

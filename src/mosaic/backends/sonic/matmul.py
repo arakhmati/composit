@@ -61,19 +61,6 @@ def _rows(left, right, parallel):
     return rows, total // rows, m // rows
 
 
-def _panel_bytes(rows, k, n):
-    # One register tile's worth of columns. Reserve for the widest ISA variant.
-    if rows < 8 or n < 256 or not 192 <= k <= 4096:
-        return 0
-    return k * PANEL_WIDTH * 4
-
-
-def scratch_bytes(shapes, parallel=True):
-    left, right = shapes[:2]
-    rows, _, _ = _rows(left, right, parallel)
-    return _panel_bytes(rows, left[-1], right[-1])
-
-
 def body(left, right, output, *, parallel=False, bias=False, activation=None, packed=False):
     if len(left) < 2 or len(right) < 2 or left[-1] != right[-2]:
         raise ValueError(f"Incompatible matrix dimensions: {left} @ {right}")
@@ -85,7 +72,8 @@ def body(left, right, output, *, parallel=False, bias=False, activation=None, pa
     batch = c.variable(c.Type("int64_t"), "batch")
     right_batch = right_batch_index(batch, left[:-2], right[:-2])
     rows, blocks, blocks_per_batch = _rows(left, right, parallel)
-    pack = not packed and bool(_panel_bytes(rows, left[-1], right[-1]))
+    pack = not packed and rows >= 8 and right[-1] >= 256 and 192 <= left[-1] <= 4096
+    workspace = f"sonic::projection::weight_panel<{left[-1]}, {right[-1]}>" if pack else None
     setup, panel = "", "nullptr"
     if pack:
         setup = """using Panel = sonic::projection::weight_panel<K, N>;
@@ -97,7 +85,7 @@ def body(left, right, output, *, parallel=False, bias=False, activation=None, pa
         options += f", {PANEL_WIDTH}"
     if parallel and _split_columns(left, right):
         scratch = " scratch" if pack else ""
-        return f"""
+        code = f"""
     constexpr int64_t Rows = {rows}, K = {left[-1]}, N = {right[-1]};
     mosaic_parallel_for(pool, N / {PANEL_WIDTH}, [=](int64_t begin, int64_t end, MosaicScratch&{scratch}) {{
         {setup}
@@ -105,6 +93,7 @@ def body(left, right, output, *, parallel=False, bias=False, activation=None, pa
             input0, input1, {"input2" if bias else "nullptr"}, output, {panel},
             begin * {PANEL_WIDTH}, end * {PANEL_WIDTH});
     }});"""
+        return code, workspace
     begin, end = ("begin", "end") if parallel else (0, blocks)
     loop = f"""
     constexpr int64_t Rows = {rows}, K = {left[-1]}, N = {right[-1]};
@@ -118,8 +107,8 @@ def body(left, right, output, *, parallel=False, bias=False, activation=None, pa
 """
     if parallel:
         scratch = " scratch" if pack else ""
-        return (
+        loop = (
             f"mosaic_parallel_for(pool, {blocks}, "
             f"[=](int64_t begin, int64_t end, MosaicScratch&{scratch}) {{{loop}}});"
         )
-    return loop
+    return loop, workspace

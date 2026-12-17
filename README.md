@@ -23,18 +23,18 @@ python -c "import composit as cnp; print(cnp.evaluate(cnp.ones((2, 3))))"
 ```
 
 Install Graphviz and put its `bin` directory on PATH to render graphs.
-For Mosaic's compiled x86 kernels, install MSYS2's UCRT64 GCC package
+For both Mosaic CPU backends, install MSYS2's UCRT64 GCC package
 (`pacman -S mingw-w64-ucrt-x86_64-gcc` in the UCRT64 shell) and add
 `C:\msys64\ucrt64\bin` to the Windows PATH. Run Python from PowerShell,
 using the standard Windows Python interpreter. `CXX` can select an alternative
 GCC executable. Generated libraries use `.dll` and statically link the MinGW runtime.
 MSVC is not supported by Mosaic's GCC-specific generated code.
 
-The CPU platforms workflow checks Windows and Linux package installation, core
-operations, Flashlight, graph compatibility, buffer alignment, and compilation/loading of a
-small native kernel. Full models, Sonic, OpenCL, Tracy, and the experimental
-`pyimmer` extension are not covered on Windows yet. Mosaic's existing AVX2/FMA
-requirements still apply; this is not Windows ARM support.
+The CPU platforms workflow checks Windows and Linux package installation,
+core operations, Flashlight, graph compatibility, buffer alignment, and
+native compilation and execution for x86 and Sonic. Windows CI excludes
+the full model zoo, OpenCL, Tracy, and the experimental `pyimmer` extension.
+Mosaic requires an x86-64 processor with AVX2 and FMA.
 
 ## Ubuntu/Linux
 
@@ -489,8 +489,10 @@ A Sonic graph has fixed tensor shapes. Its C++20 `consteval` constructors
 [plan storage](src/extensions/sonic/include/sonic/arena.hpp). Python passes
 metadata to the C++ compiler, reads the constant rewrite table from a
 temporary executable and emits one specialized C++ source file for the model.
-The compiler determines last uses, follows reshape aliases, reuses slots
-and fixes every intermediate offset before a forward can run.
+The compiler computes tensor sizes from their dimensions and worker scratch
+from the specialized C++ types. It determines last uses, follows reshape
+aliases, reuses slots and fixes every intermediate offset before a forward
+can run.
 
 `mosaic.compile_graph` returns the loaded code, prepared weights and exact
 arena requirement. `bind()` allocates the arena once. You can instead attach

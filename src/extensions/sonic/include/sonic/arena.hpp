@@ -1,11 +1,19 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <initializer_list>
 #include <limits>
 
 namespace sonic::arena {
+
+// All kernels use the same worker storage. Measure the specialized panel
+// types so that the selected SIMD width and tile sizes determine the budget.
+template <typename... Workspaces>
+struct alignas(64) scratch {
+  unsigned char data[std::max<std::size_t>({1, sizeof(Workspaces)...})];
+};
 
 struct edge {
   std::size_t source;

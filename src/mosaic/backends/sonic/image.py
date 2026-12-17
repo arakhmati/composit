@@ -1,17 +1,8 @@
 """Lower contiguous NHWC images and OHWI filters to Sonic tensor operations."""
 
-from math import prod
 from operator import index
 
 import numpy as np
-
-
-def scratch_bytes(shapes):
-    # AVX-512 spatial tiles reuse a group of up to 256 packed OHWI filters.
-    oc, kh, kw, channels = shapes[1]
-    tiled = kh == kw == 3 and channels % 128 == 0 and oc % 128 == 0
-    filters = min(256, oc) if tiled else 32
-    return filters * prod(shapes[1][1:]) * np.dtype(np.float32).itemsize
 
 
 def _pair(values, minimum):
@@ -34,7 +25,7 @@ def body(kind, operation, shapes, output, *, parallel=False, bias=False):
     if kind == "interpolate":
         if output != (n, 2 * h, 2 * w, channels):
             raise ValueError("Sonic nearest interpolation requires 2x spatial dimensions")
-        return f"sonic::image::nearest_2x<{n}, {h}, {w}, {channels}>(input0, output);"
+        return f"sonic::image::nearest_2x<{n}, {h}, {w}, {channels}>(input0, output);", None
 
     if kind == "convolution":
         out_channels, kh, kw, in_channels = map(index, shapes[1])
@@ -54,23 +45,26 @@ def body(kind, operation, shapes, output, *, parallel=False, bias=False):
         raise ValueError(f"Unexpected Sonic {kind} output shape {output}")
     window = f"sonic::image::window<{n}, {h}, {w}, {channels}, {kh}, {kw}, {sh}, {sw}, {ph}, {pw}>"
     if kind == "pool":
-        return f"{window}::max_pool(input0, output);"
+        return f"{window}::max_pool(input0, output);", None
+    panel = f"{window}::filter_panel<{out_channels}>"
     types = f"""
     using Window = {window};
     using Panel = Window::filter_panel<{out_channels}>;"""
     function = f"Window::convolution<{out_channels}, {'true' if bias else 'false'}>"
     bias_arg = ", input2" if bias else ""
     if parallel:
-        return types + f"""
+        code = types + f"""
     mosaic_parallel_for(pool, {n * oh}, [=](int64_t begin, int64_t end, MosaicScratch& scratch) {{
         static_assert(sizeof(Panel) <= sizeof(scratch.data));
         auto* panel = new (scratch.data) Panel;
         {function}(input0, input1, output, begin, end, *panel{bias_arg});
     }});"""
-    return types + f"""
+        return code, panel
+    code = types + f"""
     static_assert(sizeof(Panel) <= sizeof(scratch.data));
     auto* panel = new (scratch.data) Panel;
     {function}(input0, input1, output, 0, {n * oh}, *panel{bias_arg});"""
+    return code, panel
 
 
 def mark_frozen_filters(graph, frozen, outputs):
@@ -130,12 +124,12 @@ def winograd(shapes, output, *, parallel=False, bias=False):
     oc = shapes[1][0]
     if output != (n, h, w, oc) or channels != shapes[1][-1]:
         raise ValueError(f"Incompatible Winograd shapes {shapes} -> {output}")
+    kernel = f"sonic::winograd::convolution<{n}, {h}, {w}, {channels}, {oc}, {str(bias).lower()}>"
     code = f"""
-    using Kernel = sonic::winograd::convolution<{n}, {h}, {w}, {channels}, {oc}, {str(bias).lower()}>;
+    using Kernel = {kernel};
     using Workspace = Kernel::workspace;"""
     args = f'input0, input1, {"input2" if bias else "nullptr"}, output'
-    # The header verifies this bound for the compiled tile size.
-    size = 16 * 96 * (channels + oc) * np.dtype(np.float32).itemsize
+    workspace = f"{kernel}::workspace"
     if parallel:
         code += f"""
     mosaic_parallel_for(pool, Kernel::count, [=](int64_t begin, int64_t end, MosaicScratch& scratch) {{
@@ -143,11 +137,11 @@ def winograd(shapes, output, *, parallel=False, bias=False):
         auto* work = new (scratch.data) Workspace;
         Kernel::run({args}, *work, begin, end);
     }});"""
-        return code, size
+        return code, workspace
     return (
         code + f"""
     static_assert(sizeof(Workspace) <= sizeof(scratch.data));
     auto* work = new (scratch.data) Workspace;
     Kernel::run({args}, *work, 0, Kernel::count);""",
-        size,
+        workspace,
     )

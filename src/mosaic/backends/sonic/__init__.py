@@ -73,16 +73,16 @@ def generate_kernel(attributes, inputs, num_threads):
     shapes = [tuple(data["shapes"][index]) for data, index in inputs]
     output = tuple(attributes["shapes"][0])
     parallel = False
-    scratch = 0
+    scratch = None
     includes = [c.Include("algorithm"), c.Include("cstdint"), c.Include("sonic/lazy_computation.hpp")]
     if kind == "matmul":
         rows = math.prod(output[:-1])
         parallel = num_threads > 1 and rows > 1 and math.prod(output) * shapes[0][-1] >= 1_048_576
         includes.append(c.Include("sonic/projection.hpp"))
         packed = "packed_columns" in inputs[1][0]
-        body = matmul.body(*shapes[:2], output, parallel=parallel, bias=bias, activation=activation, packed=packed)
-        if not packed:
-            scratch = matmul.scratch_bytes(shapes, parallel=parallel)
+        body, scratch = matmul.body(
+            *shapes[:2], output, parallel=parallel, bias=bias, activation=activation, packed=packed
+        )
     elif isinstance(operation, (Normalization, Softmax)):
         if isinstance(operation, Normalization):
             from . import normalization as emitter
@@ -104,9 +104,7 @@ def generate_kernel(attributes, inputs, num_threads):
             includes.append(c.Include("sonic/winograd.hpp"))
             body, scratch = image.winograd(shapes, output, parallel=parallel, bias=bias)
         else:
-            if kind == "convolution":
-                scratch = image.scratch_bytes(shapes)
-            body = image.body(kind, operation, shapes, output, parallel=parallel, bias=bias)
+            body, scratch = image.body(kind, operation, shapes, output, parallel=parallel, bias=bias)
     elif kind in _REDUCTION:
         includes.append(c.Include("sonic/reduction.hpp"))
         body = reduction.body(kind, operation, shapes, output)
