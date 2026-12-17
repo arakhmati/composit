@@ -6,7 +6,6 @@ import numpy as np
 
 UNARY = {"abs", "exp", "sqrt", "relu", "silu", "gelu"}
 BINARY = {"add", "subtract", "multiply", "divide"}
-_SCALAR_ONLY = {"exp", "silu", "gelu"}
 
 
 def _shape(dimensions):
@@ -34,8 +33,8 @@ def _inputs(shapes, output):
     return lines, shapes, output
 
 
-def _evaluate(lines, expression, output, kinds):
-    vectorize = output[-1] % 8 == 0 and _SCALAR_ONLY.isdisjoint(kinds)
+def _evaluate(lines, expression, output):
+    vectorize = output[-1] % 8 == 0
     vector = "<sonic::tensor::vector8_float32>" if vectorize else ""
     lines.append(f"evaluate_to{vector}({expression}, output);")
     return "\n    ".join(lines)
@@ -44,14 +43,17 @@ def _evaluate(lines, expression, output, kinds):
 def body(kind, shapes, output):
     _validate(kind, shapes, output)
     lines, shapes, output = _inputs(shapes, output)
-    if kind in {"abs", "sqrt", "exp"}:
+    if kind in {"abs", "sqrt"}:
         expression = f"sonic::lazy_computation::{kind}(x0)"
+    elif kind in {"exp", "silu", "gelu"}:
+        op = f"[](auto x) {{ return sonic::pointwise::{kind}(x); }}"
+        expression = f"sonic::pointwise::map<{_shape(output)}>({op}, x0)"
     elif kind == "add" and shapes[0] == shapes[1]:
         expression = "x0 + x1"
     else:
         args = "x0" if kind in UNARY else "x0, x1"
         expression = f"sonic::pointwise::map<{_shape(output)}>(sonic::pointwise::{kind}, {args})"
-    return _evaluate(lines, expression, output, [kind])
+    return _evaluate(lines, expression, output)
 
 
 def fused_body(shapes, output, steps):
@@ -69,4 +71,4 @@ def fused_body(shapes, output, steps):
     lines.append("};")
     inputs = ", ".join(f"x{i}" for i in range(len(shapes)))
     expression = f"sonic::pointwise::map<{_shape(result_shape)}>(fused, {inputs})"
-    return _evaluate(lines, expression, result_shape, (kind for kind, _ in steps))
+    return _evaluate(lines, expression, result_shape)

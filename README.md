@@ -395,18 +395,21 @@ flowchart TD
     G --> R[Composit NumPy reference]
     G --> C{mosaic.compile}
     C -->|x86, default| X[Plan x86 tensor layouts]
-    C -->|sonic| S[Fuse Sonic expressions]
-    X --> B[Plan aligned buffers for the selected backend]
-    S --> B
-    B --> N[Generate one C++ source for the selected backend]
+    C -->|sonic| S[C++ compile-time fusion]
+    X --> B[Assign x86 buffers]
+    S --> P[Compute arena size and offsets in C++]
+    B --> N[Build one specialized C++ model]
+    P --> N
     N --> L[Compile and load a shared library]
-    L --> A[Run with current inputs and reusable workers]
+    L -->|sonic| D[Bind an owned or caller-supplied arena]
+    D --> A[Run with current inputs and reusable workers]
+    L -->|x86| A
 ```
 
 Mosaic selects one backend for the whole graph. `backend="x86"` uses its
 built-in x86 kernel generators. `backend="sonic"` uses Sonic's C++ tensor
-library on the CPU. Both use the same buffer planner, C++ toolchain and
-runtime. An unsupported operation fails at compile time. Sonic never
+library on the CPU. The backends share the C++ toolchain and worker pool
+implementation. An unsupported operation fails at compile time. Sonic never
 delegates individual operations to the x86 kernel generator or to Python.
 
 Use `mosaic.evaluate(output, output_path=...)` for a single forward. For
@@ -444,7 +447,7 @@ run_sonic = mosaic.compile(
 np.testing.assert_allclose(run_sonic(), run(), atol=1e-5)
 ```
 
-### How Mosaic compiles a graph
+### How the default x86 backend compiles a graph
 
 For an expression such as `cnp.nn.relu(x @ weight)`, Composit records the
 matrix product and ReLU in a graph. Passing the result to `mosaic.compile`
@@ -479,6 +482,52 @@ at compile time. Each `run()` reads the current values of `x`, checks the
 shape and data type, runs the native code and returns an independent NumPy
 array. Changing values needs no rebuild. Compile a new graph for new shapes.
 
+### Compile a Sonic graph and reuse its arena
+
+A Sonic graph has fixed tensor shapes. Its C++20 `consteval` constructors
+[select fusions](src/extensions/sonic/include/sonic/fusion.hpp) and
+[plan storage](src/extensions/sonic/include/sonic/arena.hpp). Python passes
+metadata to the C++ compiler, reads the constant rewrite table from a
+temporary executable and emits one specialized C++ source file for the model.
+The compiler determines last uses, follows reshape aliases, reuses slots
+and fixes every intermediate offset before a forward can run.
+
+`mosaic.compile_graph` returns the loaded code, prepared weights and exact
+arena requirement. `bind()` allocates the arena once. You can instead attach
+your own writable, contiguous, 64-byte aligned `uint8` array.
+
+```python
+from mosaic.aligned_array import create_aligned_array
+
+program = mosaic.compile_graph(
+    logits, backend="sonic", output_path=Path("build/sonic"),
+    constants=weights.values(), num_threads=3,
+)
+storage = create_aligned_array((program.arena_bytes,), np.uint8, alignment=64)
+forward = program.bind(arena=storage)
+out = np.empty(logits.shape, dtype=logits.dtype)
+forward(out=out)
+np.testing.assert_allclose(out, run(), atol=1e-5)
+```
+
+Both binding modes use the same offsets. Values whose lifetimes do not
+overlap can occupy the same bytes. Each call reuses the arena, including
+worker scratch. You can share one arena across sequential bindings. Give
+concurrent forwards distinct arenas. A new binding shares the compiled
+graph's frozen weights. Without `out=`, each call returns independent results.
+
+The arena excludes inputs, weights, final outputs, and thread stacks. By
+default `arena_bytes == required_bytes`. Set `memory_limit_bytes` to reject an
+oversized plan during compilation. Optionally supply `arena_sizes` as candidate
+capacities in bytes. The compiler chooses the first fit and rounds it up to
+64-byte alignment within the limit. An exhausted list, a short buffer or a
+failed native allocation raises `MemoryError`. `mosaic.compile` combines
+compilation and binding, so these failures occur before the first forward.
+
+The native `run_model` receives the arena, input, weight and output pointer
+tables, and a worker pool. Python checks live inputs and prepares the caller's
+output buffers. All forward operations run in C++.
+
 ### Sonic fusion
 
 With `backend="sonic"`, the compiler groups compatible operations before it
@@ -495,15 +544,37 @@ outputs and values needed by multiple consumers stay available. The compiler
 keeps operations on smaller intermediate shapes separate to avoid repeating
 their work across a broadcast.
 
-The C++ compiler selects tile dimensions and vector widths from the tensor
-shapes and target CPU. Projections and convolutions use AVX2 or, where
-available, AVX-512 for wide output tiles. Short, wide projections divide
-output columns among workers so each worker packs only its own weights.
+Sonic recognizes the stable last-axis softmax and the affine LayerNorm and
+GroupNorm expressions used by the model zoo. Softmax writes exponentials
+into the output buffer and normalizes them there. The normalization kernels
+compute statistics directly from the input, then apply scale, bias and an
+optional SiLU without storing full tensors for the centered or squared values.
+
+C++ templates specialize the row and channel tiles, loop bounds and activation
+for each shape. Index sequences unroll register operations. Wide projections
+use up to 12 rows and 32 columns on AVX-512. Large 3×3 convolutions reuse
+filter slices across nearby pixels. On AVX2 the same graphs use narrower
+vectors. Vectorized exponential and GELU use FP32 approximations, so small
+rounding differences from scalar functions are expected.
+
+When `constants` includes a wide projection weight used only as the right
+operand of matrix products, Sonic packs it into 32-column panels during
+compilation. The panels replace the original copy in the compiled model.
+Requesting the weight as an output or using it in another operation preserves
+its original layout. Dynamic weights are read afresh on each call.
+
+For large 3×3 convolutions with fixed filters, unit stride and one pixel
+of padding, Sonic can select Winograd F(2×2, 3×3). The generated C++ file
+includes a filter transform that runs once when constructing the callable.
+It stores 16 coefficients per input/output channel pair instead of nine.
+Each 2×2 output tile then takes 16 products per channel pair instead of
+36. The transform changes FP32 summation order. Odd spatial dimensions,
+filters with other uses and dynamic filters keep the direct convolution.
 
 Sonic accepts contiguous FP32 tensors and int64 embedding indices. It
 supports all four model zoo graphs below. Custom tile schemes are specific
-to the x86 backend. Set `fuse_kernels=False` to disable Sonic fusion and
-call each kernel from Python. Either mode emits one C++ source file per
+to the x86 backend. Set `fuse_kernels=False` to disable Sonic fusion.
+Sonic still calls the kernels from a single native entry point. Either mode emits one C++ source file per
 build. The compiler also produces an object file and a shared library.
 
 ### CPU threads
@@ -516,8 +587,8 @@ column panels or row blocks. Large convolutions split across image rows or
 output channels. Each worker computes complete output elements, preserving
 the order of accumulation. Small kernels stay on the calling thread.
 
-Each compiled callable starts its own workers on the first forward and
-reuses them across calls. Graphs with no eligible kernels create no workers.
+Sonic starts its workers when binding the arena. The x86 backend starts
+them on the first forward. Each callable reuses its workers across calls. Graphs with no eligible kernels create no workers.
 Calls to the same model run one at a time to protect its scratch buffers.
 When running several models concurrently, budget threads across all of them.
 Multithreaded builds require a C++ toolchain with `-pthread` support.
@@ -540,13 +611,27 @@ to also compare each parallel run with serial Mosaic.
 poetry run python -m tests.mosaic.backends.x86.benchmark_model_zoo --threads 1 2 3 4
 ```
 
-To compare Sonic with PyTorch and with separate native kernel calls, run
+To compare the Sonic Python wrapper with and without fusion against eager PyTorch, run
 
 ```bash
 poetry run python -m tests.mosaic.backends.x86.benchmark_model_zoo --backend sonic --threads 3 --compare-unfused
 ```
 
-The unfused time includes Python dispatch for each native kernel. Use
+For runtime-only measurements on Linux, run
+
+```bash
+poetry run python -m tests.mosaic.backends.x86.benchmark_runtime --threads 3
+```
+
+A C++ steady clock times Sonic's `run_model` and LibTorch's `forward` on
+frozen TorchScript graphs. Both use preloaded inputs. Tracing, compilation,
+loading, packing, warmups, Python dispatch and validation copies are outside
+the timers. Internal work during each forward is included. Each timed result
+is checked against the other backend and eager PyTorch. This benchmark needs
+the LibTorch headers and libraries from the CPU PyTorch wheel. TorchScript is
+deprecated and may emit compatibility warnings on recent Python releases.
+
+Use
 `--models bert qa resnet50 vae` to select models or `--small` for the
 offline test shapes. The full benchmark uses 12-layer BERT with 128 tokens,
 a 224×224 ResNet-50 with torchvision ImageNet weights (downloaded on first

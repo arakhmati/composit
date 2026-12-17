@@ -138,18 +138,14 @@ def _x86_kernel(attributes, inputs, num_threads):
     return name, module, parallel, scratch_bytes
 
 
-def _generate_kernels(graph, num_threads, backend):
-    if backend == "sonic":
-        from mosaic.backends.sonic import generate_kernel
-    else:
-        generate_kernel = _x86_kernel
+def _generate_kernels(graph, num_threads):
     parallel_nodes = set()
     scratch_bytes = 1
     names = {}
     modules = {}
     for node, attributes in graph.nodes(data=True):
         inputs = [(graph.nodes[pred], index) for pred, index in get_operands(graph, node)]
-        name, module, parallel, scratch = generate_kernel(attributes, inputs, num_threads)
+        name, module, parallel, scratch = _x86_kernel(attributes, inputs, num_threads)
         if parallel:
             parallel_nodes.add(node)
             scratch_bytes = max(scratch_bytes, scratch)
@@ -220,9 +216,9 @@ def _bind_pool(kernel, pool):
     return call
 
 
-def generate_and_compile_kernels(graph, test_output_path, *, num_threads=1, backend="x86"):
-    names, module, parallel_nodes = _generate_kernels(graph, num_threads, backend)
-    library = _compile(str(module), test_output_path, threaded=bool(parallel_nodes), backend=backend)
+def generate_and_compile_kernels(graph, test_output_path, *, num_threads=1):
+    names, module, parallel_nodes = _generate_kernels(graph, num_threads)
+    library = _compile(str(module), test_output_path, threaded=bool(parallel_nodes))
     pool = _WorkerPool(library, num_threads) if parallel_nodes else None
     kernels = {}
     for node, name in names.items():
@@ -233,10 +229,8 @@ def generate_and_compile_kernels(graph, test_output_path, *, num_threads=1, back
     return pmap(kernels)
 
 
-def generate_and_compile_run_model(
-    graph, test_output_path, buffer_descriptor_to_buffer, *, num_threads=1, backend="x86"
-):
-    names, module, parallel_nodes = _generate_kernels(graph, num_threads, backend)
+def generate_and_compile_run_model(graph, test_output_path, buffer_descriptor_to_buffer, *, num_threads=1):
+    names, module, parallel_nodes = _generate_kernels(graph, num_threads)
     pool = c.variable(c.Type("MosaicPool").pointer(), "pool")
 
     # A single pointer table also works for graphs with more buffers than
@@ -268,7 +262,7 @@ def generate_and_compile_run_model(
             body=c.block(*statements),
         ).extern_c()
     )
-    library = _compile(str(module), test_output_path, threaded=bool(parallel_nodes), backend=backend)
+    library = _compile(str(module), test_output_path, threaded=bool(parallel_nodes))
     run_model = library.run_model
     run_model.restype = None
     if parallel_nodes:

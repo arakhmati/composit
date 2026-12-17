@@ -1,8 +1,21 @@
 #pragma once
 
 #include <immintrin.h>
+#include <type_traits>
+#include <utility>
 
 namespace sonic::simd {
+
+// Make register indices compile-time constants, including on a partial tile.
+template <std::size_t... I>
+[[gnu::always_inline]] inline void unroll_impl(auto&& fn, std::index_sequence<I...>) {
+  (fn(std::integral_constant<std::size_t, I>{}), ...);
+}
+
+template <std::size_t Count>
+[[gnu::always_inline]] inline void unroll(auto&& fn) {
+  unroll_impl(fn, std::make_index_sequence<Count>{});
+}
 
 // Tensor rows and batch offsets need not be vector-aligned. Use the same
 // load, accumulate and store operations for projection and filter tiles.

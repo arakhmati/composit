@@ -1,11 +1,19 @@
-"""Identify Sonic expressions before assigning any intermediate buffers."""
+"""Serialize the Composit graph for Sonic's consteval planner and read back its rewrites."""
 
 from dataclasses import dataclass
+from functools import lru_cache
+import json
+from operator import index
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
 
 from composit.introspection import class_name
 from composit.multidigraph import MultiDiGraph, topological_traversal
 from composit.numpy.core import get_operands
-from . import pointwise
+from extensions.sonic import INCLUDE_DIR
+from .softmax import Softmax
 
 
 @dataclass(frozen=True)
@@ -20,87 +28,102 @@ class PointwiseExpression:
     steps: tuple
 
 
+@dataclass(frozen=True)
+class Normalization:
+    groups: int | None  # None means layer normalization over the final axis.
+    channels_first: bool
+    silu: bool
+
+
+def _values(sequence):
+    return "{" + ", ".join(str(index(value)) for value in sequence) + "}"
+
+
+def _metadata(operation, inputs, shape, requested):
+    axes = getattr(operation, "axis", None)
+    if axes is None:
+        axes = ()
+    elif not isinstance(axes, tuple):
+        axes = (axes,)
+    # NumPy's omitted keepdims sentinel is truthy but drops the axis.
+    keepdims = getattr(operation, "keepdims", None) is True
+    channels_last = bool(getattr(operation, "channels_last", False))
+    return (
+        f"{{{json.dumps(class_name(operation))}, {_values(inputs)}, {_values(shape)}, {_values(axes)}, "
+        f"{int(requested)}, {int(channels_last)}, {int(keepdims)}}}"
+    )
+
+
+@lru_cache(maxsize=16)
+def _compile_plan(compiler, metadata):
+    # The transient program prints a table already computed by the compiler.
+    # No pointers, tensor contents or user-provided node names enter the source.
+    source = f"""
+#include <sonic/fusion.hpp>
+constexpr sonic::fusion::Node graph[] = {{
+{metadata}
+}};
+constexpr auto plan = sonic::fusion::Planner(graph).plan;
+int main() {{ plan.print(); }}
+"""
+    with TemporaryDirectory() as directory:
+        executable = Path(directory) / ("plan.exe" if os.name == "nt" else "plan")
+        command = [compiler, "-std=c++20", "-x", "c++", "-I", INCLUDE_DIR]
+        if os.name == "nt":
+            command.append("-static")
+        subprocess.run([*command, "-", "-o", executable], input=source, text=True, check=True)
+        return subprocess.check_output([executable], text=True)
+
+
+def _operation(tag, attributes, original):
+    """Decode a C++ replacement using the original graph's operation objects."""
+    if tag == "softmax":
+        return Softmax()
+    if tag == "norm":
+        groups, channels_first, silu = attributes
+        return Normalization(groups or None, bool(channels_first), bool(silu))
+    if tag == "bias":
+        producer, activation = attributes
+        return WithBias(original[producer], None if activation == -1 else class_name(original[activation]))
+    if tag == "map":
+        steps = []
+        for offset in range(0, len(attributes), 3):
+            node, left, right = attributes[offset : offset + 3]
+            steps.append((class_name(original[node]), (left,) if right == -1 else (left, right)))
+        return PointwiseExpression(tuple(steps))
+    raise ValueError(f"Unknown Sonic plan record {tag!r}")
+
+
 def fuse(graph, outputs):
     order = list(topological_traversal(graph))
     position = {node: i for i, node in enumerate(order)}
-    operations = {n: graph.nodes[n]["operation"] for n in order}
-    inputs = {n: tuple(pred for pred, _ in get_operands(graph, n)) for n in order}
-    removed = set()
-
-    def shape(n):
-        return graph.nodes[n]["shapes"][0]
-
-    def kind(n):
-        return class_name(operations[n])
-
-    def private(n):
-        # Repeated operands of the same consumer can share a local value.
-        return n not in outputs and len(graph.succ[n]) == 1
-
-    # A projection or convolution can add its bias just before storing each
-    # output. Prefer this over including the add in a later pointwise pass.
-    for node in order:
-        if kind(node) != "add":
-            continue
-        for producer, bias in (inputs[node], inputs[node][::-1]):
-            op = kind(producer)
-            if producer == bias or op not in {"matmul", "convolution"} or not private(producer):
-                continue
-            if op == "convolution" and (not operations[producer].channels_last or len(shape(bias)) not in (1, 4)):
-                continue
-            if shape(node) != shape(producer) or not shape(bias):
-                continue
-            if shape(bias)[-1] != shape(node)[-1] or any(d != 1 for d in shape(bias)[:-1]):
-                continue
-            sink, activation = node, None
-            if op == "matmul" and private(node):
-                consumer = next(iter(graph.succ[node]))
-                if kind(consumer) in {"relu", "gelu"}:
-                    sink, activation = consumer, kind(consumer)
-                    removed.add(node)
-            operations[sink] = WithBias(operations[producer], activation)
-            inputs[sink] = (*inputs[producer], bias)
-            removed.add(producer)
-            break
-
-    # Grow each expression backwards. Broadcasting is allowed at the leaves.
-    # Keeping smaller intermediate shapes separate avoids recomputing them
-    # for every broadcast element.
-    pointwise_ops = pointwise.UNARY | pointwise.BINARY
-    for sink in reversed(order):
-        if sink in removed or kind(sink) not in pointwise_ops:
-            continue
-        members = {sink}
-        pending = [sink]
-        leaves = {}
-        while pending:
-            for pred in inputs[pending.pop()]:
-                if pred in members:
-                    continue
-                if kind(pred) in pointwise_ops and private(pred) and shape(pred) == shape(sink):
-                    members.add(pred)
-                    pending.append(pred)
-                else:
-                    leaves.setdefault(pred, len(leaves))
-        if len(members) == 1:
-            continue
-        indices = dict(leaves)
-        steps = []
-        for node in sorted(members, key=position.get):
-            steps.append((kind(node), tuple(indices[p] for p in inputs[node])))
-            indices[node] = len(indices)
-        inputs[sink] = tuple(leaves)
-        operations[sink] = PointwiseExpression(tuple(steps))
-        removed.update(members - {sink})
-
-    if not removed:
+    original = [graph.nodes[node]["operation"] for node in order]
+    inputs = [tuple(position[pred] for pred, _ in get_operands(graph, node)) for node in order]
+    metadata = ",\n".join(
+        _metadata(original[i], inputs[i], graph.nodes[node]["shapes"][0], node in outputs)
+        for i, node in enumerate(order)
+    )
+    plan = _compile_plan(os.environ.get("CXX", "g++"), metadata) if order else ""
+    if not plan:
         return graph
-    result = MultiDiGraph()
-    for node in order:
-        if node in removed:
+
+    operations = original.copy()
+    for record in plan.splitlines():
+        target, tag, *payload = record.split()
+        i = int(target)
+        if tag == "remove":
+            operations[i] = None
             continue
-        data = graph.nodes[node].set("operation", operations[node])
+        count, *values = map(int, payload)
+        inputs[i] = tuple(values[:count])
+        operations[i] = _operation(tag, values[count:], original)
+
+    result = MultiDiGraph()
+    for i, node in enumerate(order):
+        if operations[i] is None:
+            continue
+        data = graph.nodes[node].set("operation", operations[i])
         result = result.add_node(node, **data)
-        for index, pred in enumerate(inputs[node]):
-            result = result.add_edge(pred, node, source_output_index=0, sink_input_index=index)
+        for slot, pred in enumerate(inputs[i]):
+            result = result.add_edge(order[pred], node, source_output_index=0, sink_input_index=slot)
     return result

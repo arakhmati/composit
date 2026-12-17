@@ -13,7 +13,8 @@
 
 class MosaicPool {
     // The generated MosaicScratch fits the largest convolution panel in the graph.
-    std::unique_ptr<MosaicScratch[]> scratch;
+    std::unique_ptr<MosaicScratch[]> storage;
+    MosaicScratch* scratch = nullptr;
     std::vector<std::thread> workers;
     std::mutex mutex;
     std::condition_variable ready, done;
@@ -41,8 +42,9 @@ public:
 
     // Start after construction so a failed thread creation can be unwound
     // by the destructor, including all workers already waiting on ready.
-    void start(int count) {
-        scratch.reset(new MosaicScratch[count]);
+    void start(int count, MosaicScratch* external = nullptr) {
+        if (!external) storage.reset(new MosaicScratch[count]);
+        scratch = external ? external : storage.get();
         for (int i = 1; i < count; ++i)
             workers.emplace_back([this, i] { worker(i); });
     }

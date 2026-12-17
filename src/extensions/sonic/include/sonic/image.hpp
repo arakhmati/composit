@@ -40,7 +40,14 @@ struct window {
                                    OC % 16 == 0 ? 16 : OC % 8 == 0 ? 8 : 1;
 
   template <int64_t OC>
-  using filter_panel = tensor::aligned_array<float, KH * KW * C * block<OC>>;
+  static constexpr bool tiled = simd::max_lanes == 16 && OH * OW >= 4096 && KH == 3 && KW == 3 &&
+                                SH == 1 && SW == 1 && C % 128 == 0 && OC % 128 == 0;
+
+  template <int64_t OC>
+  static constexpr int64_t panels = tiled<OC> ? (OC % 256 == 0 ? 256 : 128) : block<OC>;
+
+  template <int64_t OC>
+  using filter_panel = tensor::aligned_array<float, KH * KW * C * panels<OC>>;
 
   static void max_pool(const float* input, float* output) {
     const auto source = view<N, H, W, C>(input);
@@ -66,6 +73,98 @@ struct window {
     }
   }
 
+  // The six-pixel by four-vector microkernel uses 24 accumulator registers.
+  // Keep a 128-channel slice of the filters (32 KiB) hot across four microtiles.
+  template <int64_t OC, bool WithBias>
+  static void tiled_convolution(const float* input,
+                                const float* weights,
+                                float* output,
+                                int64_t begin,
+                                int64_t end,
+                                filter_panel<OC>& scratch,
+                                const float* bias) {
+    using namespace lazy_computation;
+    using Compute = simd::fp32<simd::max_lanes>;
+    using Value = typename Compute::value;
+    constexpr int64_t Pixels = 6, Vectors = 4, Lanes = simd::max_lanes;
+    constexpr int64_t Block = Vectors * Lanes, Chunk = 128;
+    constexpr int64_t Width = 4 * Pixels, Rows = 4;
+    constexpr int64_t K = KH * KW * C;
+    constexpr int64_t Group = panels<OC>;
+    auto source = view<N, H, W, C>(input);
+    auto dest = view<N, OH, OW, OC>(output);
+    static constexpr float zero[Chunk] = {};
+
+    auto update = [&](const float* panel, int64_t row, int64_t oc, int64_t bx,
+                      int64_t y, int64_t ky, int64_t kx, int64_t start) {
+      const auto* tile = panel + ((ky * KW + kx) * C + start) * Block;
+      const bool initial = ky == 0 && kx == 0 && start == 0;
+      [[maybe_unused]] const bool final = ky + 1 == KH && kx + 1 == KW && start + Chunk == C;
+      for (int64_t ox = bx; ox < std::min(OW, bx + Width); ox += Pixels) {
+        float* out = &dest[(row * OW + ox) * OC + oc];
+        Value sums[Pixels][Vectors] = {};
+        if (!initial) {
+          for (int64_t p = 0; p < Pixels && ox + p < OW; ++p)
+            for (int64_t j = 0; j < Vectors; ++j)
+              sums[p][j] = Compute::load(out + p * OC + j * Lanes);
+        }
+        const float* pixels[Pixels];
+        for (int64_t p = 0; p < Pixels; ++p) {
+          const int64_t x = ox + p + kx - PW;
+          pixels[p] = y < 0 || y >= H || x < 0 || x >= W
+                          ? zero : &source[((row / OH * H + y) * W + x) * C + start];
+        }
+        for (int64_t ic = 0; ic < Chunk; ++ic) {
+          Value filters[Vectors];
+          simd::unroll<Vectors>([&](auto j) {
+            filters[j] = Compute::load(tile + ic * Block + j * Lanes);
+          });
+          simd::unroll<Pixels>([&](auto p) {
+            const float x = pixels[p][ic];
+            simd::unroll<Vectors>([&](auto j) {
+              sums[p][j] = Compute::fmadd(x, filters[j], sums[p][j]);
+            });
+          });
+        }
+        for (int64_t p = 0; p < Pixels && ox + p < OW; ++p) {
+          for (int64_t j = 0; j < Vectors; ++j) {
+            if constexpr (WithBias) {
+              if (final) sums[p][j] += Compute::load(bias + oc + j * Lanes);
+            }
+            Compute::store(out + p * OC + j * Lanes, sums[p][j]);
+          }
+        }
+      }
+    };
+
+    for (int64_t group = 0; group < OC; group += Group) {
+      // Pack dynamic OHWI filters once, then cycle through the channel blocks
+      // while the input stripe is still in cache.
+      for (int64_t first = 0; first < Group; first += Block) {
+        auto filters = as_lazy_computation<float, shape::shape_t<Block, K>>(weights + (group + first) * K);
+        evaluate_to(transpose<order_t<1, 0>>(filters), scratch.data() + first * K);
+      }
+      for (int64_t stripe = begin; stripe < end; stripe += Rows) {
+        for (int64_t first = 0; first < Group; first += Block) {
+          const auto* panel = scratch.data() + first * K;
+          const int64_t oc = group + first;
+          for (int64_t row = stripe; row < std::min(end, stripe + Rows); ++row) {
+            for (int64_t bx = 0; bx < OW; bx += Width) {
+              for (int64_t ky = 0; ky < KH; ++ky) {
+                const int64_t y = row % OH + ky - PH;
+                for (int64_t kx = 0; kx < KW; ++kx) {
+                  for (int64_t start = 0; start < C; start += Chunk) {
+                    update(panel, row, oc, bx, y, ky, kx, start);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   // Each worker owns [begin, end) rows of the flattened (batch, output height) axis.
   template <int64_t OC, bool WithBias = false>
   static void convolution(const float* input,
@@ -75,6 +174,9 @@ struct window {
                           int64_t end,
                           filter_panel<OC>& scratch,
                           const float* bias = nullptr) {
+    if constexpr (tiled<OC>) {
+      return tiled_convolution<OC, WithBias>(input, weights, output, begin, end, scratch, bias);
+    }
     using namespace lazy_computation;
     constexpr int64_t K = KH * KW * C;
     constexpr int64_t Block = block<OC>;

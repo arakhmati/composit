@@ -161,7 +161,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=("x86", "sonic"), default="x86", help="Mosaic kernel backend")
     parser.add_argument(
-        "--compare-unfused", action="store_true", help="Also time separate native kernel calls from Python"
+        "--compare-unfused", action="store_true", help="Also time the selected backend with kernel fusion disabled"
     )
     parser.add_argument("--models", nargs="+", choices=MODELS, default=list(MODELS))
     parser.add_argument("--threads", nargs="+", type=int, default=[1, 2, 4], help="Thread counts for both backends")

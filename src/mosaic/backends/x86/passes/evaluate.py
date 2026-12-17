@@ -52,6 +52,8 @@ def compile(
     constants=(),
     num_threads=1,
     backend="x86",
+    memory_limit_bytes=None,
+    arena_sizes=(),
 ):
     """Compile fixed-shape Composit outputs to a callable CPU model.
 
@@ -61,6 +63,24 @@ def compile(
     worker pool. num_threads includes the caller and defaults to one.
     Choose backend="sonic" to lower supported FP32 graphs to Sonic C++ templates.
     """
+    if backend == "sonic":
+        from mosaic.backends.sonic.runtime import compile_graph
+
+        return compile_graph(
+            *output_vars,
+            output_path=output_path,
+            constants=constants,
+            reuse_buffers=reuse_buffers,
+            fuse_kernels=fuse_kernels,
+            num_threads=num_threads,
+            memory_limit_bytes=memory_limit_bytes,
+            arena_sizes=arena_sizes,
+            input_var_to_scheme=input_var_to_scheme,
+        ).bind()
+    if backend != "x86":
+        raise ValueError(f"Unknown Mosaic backend {backend!r}. Expected 'x86' or 'sonic'.")
+    if memory_limit_bytes is not None or arena_sizes:
+        raise ValueError("Arena options require the Sonic backend")
     if not output_vars:
         raise ValueError("Expected at least one output")
     # Fusion may remove a non-input intermediate from the compiled graph.
@@ -76,7 +96,6 @@ def compile(
         reuse_buffers=reuse_buffers,
         fuse_kernels=fuse_kernels,
         num_threads=_thread_count(num_threads),
-        backend=backend,
     )
     graph = model.graph
     buffers = model.buffer_descriptor_to_buffer
@@ -162,6 +181,8 @@ def evaluate(
     fuse_kernels=True,
     num_threads=1,
     backend="x86",
+    memory_limit_bytes=None,
+    arena_sizes=(),
 ):
     """Run a native graph with current inputs. Use compile to freeze inputs."""
     scheme = pmap({var: tuple(levels) for var, levels in (input_var_to_scheme or {}).items()})
@@ -173,5 +194,7 @@ def evaluate(
         fuse_kernels=fuse_kernels,
         num_threads=_thread_count(num_threads),
         backend=backend,
+        memory_limit_bytes=memory_limit_bytes,
+        arena_sizes=tuple(arena_sizes),
     )
     return run()

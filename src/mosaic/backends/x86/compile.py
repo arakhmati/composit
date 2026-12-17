@@ -73,7 +73,12 @@ def compile_source_file_to_object_file(
 
     command = [os.environ.get("CXX", "g++"), "-c", source_file, *include_paths, *flags, "-o", output_object_file]
     logger.info(f"Compile Source Code to Object File: \"{' '.join(command)}\"")
-    subprocess.run(command, check=True)
+    result = subprocess.run(command, stderr=subprocess.PIPE, text=True, errors="replace")
+    if result.returncode:
+        if "SONIC_MEMORY_BUDGET_EXCEEDED" in result.stderr or "SONIC_ARENA_SIZE_OVERFLOW" in result.stderr:
+            raise MemoryError("Sonic arena does not fit the requested memory budget or sizes")
+        logger.error(result.stderr)
+        result.check_returncode()
 
 
 def compile_shared_library(

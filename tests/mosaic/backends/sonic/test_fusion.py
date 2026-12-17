@@ -85,3 +85,37 @@ def test_parallel_packed_projection(tmp_path):
     for _ in range(2):
         np.testing.assert_allclose(run(), np.maximum(x @ weight + bias, 0), atol=4e-5, rtol=1e-5, strict=True)
         x *= -1
+
+
+@pytest.mark.parametrize("threads", [1, 3])
+def test_frozen_projection_panels(tmp_path, threads):
+    rng = np.random.default_rng(21)
+    x = rng.normal(0, 0.1, (2, 13, 256)).astype(np.float32)
+    w = rng.normal(0, 0.1, (256, 512)).astype(np.float32)
+    a, weight = cnp.asarray(x), cnp.asarray(w)
+    product = a @ weight
+    # Two projections can share one transformed copy of the constant.
+    other = cnp.abs(a) @ weight
+    run = mosaic.compile(product, other, constants=[weight], output_path=tmp_path, backend="sonic", num_threads=threads)
+    original = w.copy()
+    w.fill(0)
+    for _ in range(2):
+        first, second = run()
+        np.testing.assert_allclose(first, x @ original, atol=2e-6, rtol=1e-5)
+        np.testing.assert_allclose(second, np.abs(x) @ original, atol=2e-6, rtol=1e-5)
+        x *= -1
+
+
+def test_frozen_weight_with_other_uses_keeps_its_layout(tmp_path):
+    rng = np.random.default_rng(22)
+    x = rng.normal(0, 0.1, (16, 256)).astype(np.float32)
+    w = rng.normal(0, 0.1, (256, 256)).astype(np.float32)
+    a, weight = cnp.asarray(x), cnp.asarray(w)
+    product = a @ weight
+    options = dict(backend="sonic", output_path=tmp_path, constants=[weight])
+    actual, returned = mosaic.compile(product, weight, **options)()
+    np.testing.assert_allclose(actual, x @ w, atol=2e-6, rtol=1e-5)
+    np.testing.assert_array_equal(returned, w)
+    actual, transposed = mosaic.compile(product, cnp.transpose(weight), **options)()
+    np.testing.assert_allclose(actual, x @ w, atol=2e-6, rtol=1e-5)
+    np.testing.assert_array_equal(transposed, w.T)

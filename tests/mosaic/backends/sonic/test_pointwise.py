@@ -51,3 +51,49 @@ def test_unary(tmp_path, width):
         ]
     for result, reference in zip(results, expected, strict=True):
         np.testing.assert_allclose(result, reference, rtol=1e-6, atol=5e-7, strict=True)
+
+
+def test_vector_transcendentals(tmp_path):
+    # Exercise the normal tail fit, exp range reduction, subnormals and overflow.
+    limits = np.finfo(np.float32)
+    threshold = np.log(limits.max)
+    values = np.concatenate(
+        [
+            np.linspace(-8, 8, 65536, dtype=np.float32),
+            np.linspace(-105, 90, 65536, dtype=np.float32),
+            np.array(
+                [limits.min, limits.max, -np.inf, np.inf, np.nan, -0.0, 0.0, limits.smallest_subnormal],
+                dtype=np.float32,
+            ),
+            np.array(
+                [-104, -103, -89, -88, np.nextafter(threshold, np.float32(0)), threshold, 89, 90],
+                dtype=np.float32,
+            ),
+        ]
+    )
+    x = cnp.asarray(values)
+    actual_exp, actual_silu, actual_gelu = mosaic.evaluate(
+        cnp.exp(x), cnp.nn.silu(x), cnp.nn.gelu(x), backend="sonic", output_path=tmp_path
+    )
+
+    wide = values.astype(np.float64)
+    with np.errstate(invalid="ignore", over="ignore", under="ignore"):
+        expected_exp = np.exp(wide).astype(np.float32)
+        expected_silu = values / (1 + np.exp(-wide).astype(np.float32))
+        expected_gelu = (wide * (0.5 * (1 + erf(wide / np.sqrt(2))))).astype(np.float32)
+    np.testing.assert_array_max_ulp(actual_exp, expected_exp, maxulp=2)
+    np.testing.assert_allclose(actual_silu, expected_silu, rtol=4e-7, atol=limits.smallest_subnormal, strict=True)
+    np.testing.assert_allclose(actual_gelu, expected_gelu, rtol=2e-7, atol=1e-7, strict=True)
+
+
+def test_projection_gelu_vector_and_tail(tmp_path):
+    # The fused projection uses the widest available SIMD for the first 32
+    # columns, followed by three scalar columns.
+    bias = np.linspace(-7, 7, 35, dtype=np.float32)
+    bias[:3] = bias[-3:] = [-np.inf, np.nan, np.inf]
+    x = cnp.asarray(np.zeros((1, 1), dtype=np.float32))
+    weights = cnp.asarray(np.zeros((1, bias.size), dtype=np.float32))
+    result = mosaic.evaluate(cnp.nn.gelu(x @ weights + cnp.asarray(bias)), backend="sonic", output_path=tmp_path)
+    with np.errstate(invalid="ignore"):
+        expected = bias * (0.5 * (1 + erf(bias / np.sqrt(2)))).astype(np.float32)
+    np.testing.assert_allclose(result, expected[None, :], rtol=2e-7, atol=1e-7, strict=True)

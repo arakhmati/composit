@@ -31,3 +31,9 @@ def test_alignment_from_unaligned_buffer(monkeypatch, alignment, dtype):
 def test_already_aligned_array_is_reused():
     source = create_aligned_array((4,), np.float32, 64)
     assert align_array(source, 64) is source
+
+
+def test_aligned_scalar():
+    scalar = create_aligned_array((), np.float32, alignment=64)
+    assert scalar.shape == ()
+    assert scalar.ctypes.data % 64 == 0
