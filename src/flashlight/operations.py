@@ -2,6 +2,7 @@
 
 from functools import cache
 from itertools import accumulate
+import math
 import operator
 
 import numpy as np
@@ -47,16 +48,56 @@ _REDUCTIONS = {
     aten.mean.dim: cnp.mean,
 }
 
-_RESHAPES = {
-    aten.reshape.default,
-    aten.view.default,
-    aten._unsafe_view.default,
-    aten.flatten.using_ints,
-    aten.unflatten.int,
-    aten.unsqueeze.default,
-    aten.squeeze.default,
-    aten.squeeze.dim,
-    aten.squeeze.dims,
+# These mappings read the actual input arrays at evaluation time. In particular,
+# they never bake a batch size into a reshape, a slice boundary or a scalar.
+_BATCH_FLEXIBLE = {
+    *_UNARY,
+    *_BINARY,
+    *_REDUCTIONS,
+    aten.linear.default,
+    aten.embedding.default,
+    aten.abs.default,
+    aten.gelu.default,
+    aten.relu.default,
+    aten.sigmoid.default,
+    aten.silu.default,
+    aten.layer_norm.default,
+    aten.softmax.int,
+    aten.max.default,
+    aten.max.dim,
+    aten.amax.default,
+    aten.var.dim,
+    aten.var.correction,
+    aten.transpose.int,
+    aten.t.default,
+    aten.permute.default,
+    aten.cat.default,
+    aten.clone.default,
+    aten.detach.default,
+    aten._to_copy.default,
+    aten._assert_tensor_metadata.default,
+    operator.getitem,
+}
+
+
+def can_reuse_batch(graph):
+    return all(node.target in _BATCH_FLEXIBLE for node in graph.nodes if node.op == "call_function")
+
+
+_SHAPE_OPERATORS = {
+    operator.add,
+    operator.sub,
+    operator.mul,
+    operator.floordiv,
+    operator.truediv,
+    operator.mod,
+    operator.neg,
+    operator.eq,
+    operator.ne,
+    operator.lt,
+    operator.le,
+    operator.gt,
+    operator.ge,
 }
 
 
@@ -78,6 +119,41 @@ def _transpose(x, dim0, dim1):
     axes = list(range(x.rank))
     axes[dim0], axes[dim1] = axes[dim1], axes[dim0]
     return cnp.transpose(x, axes=tuple(axes))
+
+
+def _reshape(x, shape):
+    return cnp.reshape(x, tuple(shape))
+
+
+def _flatten(x, start_dim=0, end_dim=-1):
+    if not x.rank:
+        return cnp.reshape(x, (1,))
+    start, stop = start_dim % x.rank, end_dim % x.rank + 1
+    return cnp.reshape(x, x.shape[:start] + (math.prod(x.shape[start:stop]),) + x.shape[stop:])
+
+
+def _unflatten(x, dim, sizes):
+    axis = dim % x.rank
+    return cnp.reshape(x, x.shape[:axis] + tuple(sizes) + x.shape[axis + 1 :])
+
+
+def _unsqueeze(x, dim):
+    axis = dim % (x.rank + 1)
+    return cnp.reshape(x, x.shape[:axis] + (1,) + x.shape[axis:])
+
+
+def _squeeze(x, dim=None):
+    if dim is None:
+        dim = range(x.rank)
+    dims = (dim,) if isinstance(dim, int) else dim
+    axes = {d % x.rank for d in dims} if x.rank else set()
+    return cnp.reshape(x, tuple(size for i, size in enumerate(x.shape) if i not in axes or size != 1))
+
+
+def _expand(x, size, *, implicit=False):
+    # -1 preserves the corresponding input dimension, aligned from the right.
+    shape = tuple(x.shape[i] if n == -1 else n for i, n in enumerate(size, start=-len(size)))
+    return cnp.broadcast_to(x, shape)
 
 
 def _index(x, dim, index):
@@ -118,6 +194,16 @@ def _softmax(x, dim, dtype=None):
 _MAPPINGS = {
     **nn.MAPPINGS,
     aten.abs.default: cnp.abs,
+    aten.view.default: _reshape,
+    aten._unsafe_view.default: _reshape,
+    aten.reshape.default: _reshape,
+    aten.flatten.using_ints: _flatten,
+    aten.unflatten.int: _unflatten,
+    aten.unsqueeze.default: _unsqueeze,
+    aten.squeeze.default: _squeeze,
+    aten.squeeze.dim: _squeeze,
+    aten.squeeze.dims: _squeeze,
+    aten.expand.default: _expand,
     aten.transpose.int: _transpose,
     aten.t.default: lambda x: cnp.transpose(x),
     aten.permute.default: lambda x, dims: cnp.transpose(x, axes=tuple(dims)),
@@ -136,6 +222,19 @@ _MAPPINGS = {
 
 def lower(node, args, kwargs):
     target = node.target
+    # Shape arithmetic runs on concrete dimensions, never on tensor data.
+    if target == aten.sym_size.int:
+        return args[0].shape[args[1]]
+    if target == aten.sym_numel.default:
+        return math.prod(args[0].shape)
+    if target in _SHAPE_OPERATORS and all(isinstance(v, (int, float)) for v in args):
+        return target(*args)
+    if target == aten._assert_scalar.default:
+        if not isinstance(args[0], bool):
+            raise NotImplementedError("expected a shape constraint")
+        if not args[0]:
+            raise ValueError(args[1])
+        return None
     if target == operator.getitem:
         # Export uses getitem to unpack multiple operator outputs.
         return operator.getitem(*args)
@@ -162,10 +261,6 @@ def lower(node, args, kwargs):
     elif target == aten.cat.default:
         tensors = [_cast(t, numpy_dtype(meta.dtype)) for t in args[0]]
         result = cnp.concatenate(tensors, axis=args[1] if len(args) > 1 else 0)
-    elif target in _RESHAPES:
-        result = cnp.reshape(args[0], tuple(meta.shape))
-    elif target == aten.expand.default:
-        result = cnp.broadcast_to(args[0], tuple(meta.shape))
     elif target in (aten.clone.default, aten.detach.default):
         result = args[0]
     elif target == aten._to_copy.default:
@@ -175,8 +270,11 @@ def lower(node, args, kwargs):
     else:
         raise NotImplementedError("no Composit mapping")
 
-    if isinstance(result, LazyTensor) and (
-        result.shape != tuple(meta.shape) or result.dtype != numpy_dtype(meta.dtype)
-    ):
-        raise NotImplementedError(f"expected {tuple(meta.shape)} {meta.dtype}, got {result.shape} {result.dtype}")
+    if isinstance(result, LazyTensor):
+        # Comparing a SymInt to a concrete integer would specialize the example shape.
+        shape_matches = result.rank == meta.ndim and all(
+            isinstance(dim, torch.SymInt) or size == dim for size, dim in zip(result.shape, meta.shape)
+        )
+        if not shape_matches or result.dtype != numpy_dtype(meta.dtype):
+            raise NotImplementedError(f"expected {tuple(meta.shape)} {meta.dtype}, got {result.shape} {result.dtype}")
     return result

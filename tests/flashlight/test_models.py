@@ -7,23 +7,38 @@ import flashlight
 from composit.types import LazyTensor
 
 
-def assert_matches_torch(model, inputs):
+def assert_matches_torch(model, inputs, run=None):
     model.eval()
     with torch.no_grad():
         expected = model(inputs).numpy()
 
-    output = flashlight.trace(model, inputs)
+    output = flashlight.trace(model, inputs) if run is None else run(inputs)
     assert isinstance(output, LazyTensor)
     np.testing.assert_allclose(cnp.evaluate(output), expected, rtol=1e-5, atol=1e-6, strict=True)
+
+
+def transformer_encoder_layer():
+    return nn.TransformerEncoderLayer(
+        d_model=8, nhead=2, dim_feedforward=16, dropout=0.0, activation="gelu", batch_first=True
+    ).eval()
 
 
 def test_transformer_encoder_layer():
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(0)
-        model = nn.TransformerEncoderLayer(
-            d_model=8, nhead=2, dim_feedforward=16, dropout=0.0, activation="gelu", batch_first=True
-        )
-        assert_matches_torch(model, torch.randn(2, 5, 8))
+        assert_matches_torch(transformer_encoder_layer(), torch.randn(2, 5, 8))
+
+
+def test_dynamic_transformer_encoder_layer():
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        model = transformer_encoder_layer()
+        # Multi-head attention requires a non-singleton batch for this export.
+        batch = torch.export.Dim("batch", min=2, max=8)
+        length = torch.export.Dim("length", min=2, max=16)
+        run = flashlight.trace(model, torch.randn(2, 5, 8), dynamic_shapes=({0: batch, 1: length},))
+        for shape in ((4, 3, 8), (3, 7, 8)):
+            assert_matches_torch(model, torch.randn(shape), run)
 
 
 class ResidualBlock(nn.Module):

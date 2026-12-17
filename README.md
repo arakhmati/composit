@@ -299,8 +299,8 @@ output = flashlight.trace(model, x)
 np.testing.assert_allclose(cnp.evaluate(output), model(x).detach().numpy(), atol=1e-6)
 ```
 
-Trace in evaluation mode with fixed input shapes. Torch tensors, parameters,
-and buffers are copied into graph inputs. Passing a Composit `LazyTensor`
+Trace in evaluation mode. Torch tensors, parameters, and buffers are
+copied into graph inputs. Passing a Composit `LazyTensor`
 instead connects the existing graph without evaluating it. Tuples, lists,
 and dictionaries of outputs keep their structure. Evaluate the tensor leaves
 with `cnp.evaluate` or pass them to further Composit operations.
@@ -316,6 +316,65 @@ during conversion. Examples include grouped convolutions, attention masks,
 and returning the indices of a maximum. There is no PyTorch fallback during
 evaluation. The model must also be exportable by PyTorch. See the
 [Flashlight tests](tests/flashlight/) for more examples.
+
+### Dynamic input shapes
+
+By default, `trace` returns lazy outputs for the example inputs. Pass
+`dynamic_shapes` to get a callable that reuses one PyTorch export and one
+snapshot of the weights. Each call builds a lazy Composit graph with concrete
+dimensions for the new inputs. For example, a single trace can handle
+different batch sizes and sequence lengths while keeping the feature width at 4.
+
+```python
+import torch
+import composit as cnp
+import flashlight
+
+model = torch.nn.Linear(4, 3).eval()
+batch = torch.export.Dim("batch", min=1, max=8)
+length = torch.export.Dim("length", min=2, max=128)
+run = flashlight.trace(model, torch.randn(8, 5, 4), dynamic_shapes=({0: batch, 1: length},))
+
+assert cnp.evaluate(run(torch.randn(1, 7, 4))).shape == (1, 7, 3)
+assert cnp.evaluate(run(torch.randn(3, 12, 4))).shape == (3, 12, 3)
+
+# Two rows can use the batch-8 graph. A new sequence length needs a new graph.
+x = torch.randn(2, 5, 4)
+assert run.forward(x).shape == (2, 5, 3)
+assert run.forward(torch.randn(4, 9, 4)).shape == (4, 9, 3)
+assert run.forward(torch.randn(1, 9, 4)).shape == (1, 9, 3)
+
+# Build and cache a graph specifically for (2, 5, 4).
+assert run.forward(x, exact_shape=True).shape == (2, 5, 3)
+```
+
+Use `run(x)` to build a lazy graph for further Composit operations.
+`run.forward(x)` evaluates immediately and returns NumPy arrays. It checks
+the input constraints before selecting a cached graph. Each trace keeps
+up to eight concrete graphs, starting with the example shape. All graphs
+from that trace share the same parameters and buffers.
+
+`forward` prefers an exact match. For eligible non-image batches, it next
+looks for the smallest cached graph with enough rows and matching trailing
+dimensions. Only the actual rows are evaluated, so batch reductions stay
+correct. If no graph fits, Flashlight builds one for the input shapes.
+
+Use `exact_shape=True` to require an exact match. Flashlight builds that
+graph only if it is missing and can reuse it on later calls. Image operations,
+inputs of rank four or higher, and operations that capture sizes such as
+reshapes always use exact shapes. For grayscale images shaped `(batch, height,
+width)`, pass `exact_shape=True` because their rank also fits sequence data.
+
+Use one shape specification per input, or a dictionary keyed by argument
+name. For nested inputs, `torch.export.ShapesCollection` can assign shapes by
+tensor. Reuse a `Dim` across inputs to require equal sizes. Start with example
+sizes of at least 2 for dynamic axes. Some models, including the tested
+Transformer encoder, require `min=2` because PyTorch treats a size of 1
+differently when exporting those operations.
+Input structure, ranks, dtypes, and undeclared dimensions stay fixed. A
+call outside the exported ranges or shape constraints raises `ValueError`.
+Data-dependent output sizes and control flow that cannot be exported remain
+unsupported.
 
 ## `mosaic`
 `mosaic` is a module to write backends for `composit`.
