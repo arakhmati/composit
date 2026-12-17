@@ -72,3 +72,16 @@ def test_convolution_bias(tmp_path):
     expected = mosaic.compile(output, fuse_kernels=False, **options)()
     actual = mosaic.compile(output, **options)()
     np.testing.assert_array_equal(actual, expected)
+
+
+def test_parallel_packed_projection(tmp_path):
+    rng = np.random.default_rng(20)
+    x = rng.standard_normal((2, 64, 256), dtype=np.float32)
+    weight = rng.standard_normal((256, 512), dtype=np.float32)
+    bias = rng.standard_normal(512, dtype=np.float32)
+    result = cnp.nn.relu(cnp.asarray(x) @ cnp.asarray(weight) + cnp.asarray(bias))
+    run = mosaic.compile(result, output_path=tmp_path, num_threads=3, backend="sonic")
+    # Sixteen column panels divide unevenly across the three workers.
+    for _ in range(2):
+        np.testing.assert_allclose(run(), np.maximum(x @ weight + bias, 0), atol=4e-5, rtol=1e-5, strict=True)
+        x *= -1

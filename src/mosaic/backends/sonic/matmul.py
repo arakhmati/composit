@@ -4,12 +4,18 @@ import codegen as c
 from mosaic.backends.matmul import right_batch_index
 
 
+def _split_columns(left, right):
+    # Parallelizing over rows replicates the packed weight panel per worker.
+    # Short, wide projections can instead give every column a single owner.
+    return len(right) == 2 and 8 <= math.prod(left[:-1]) <= 256 and right[1] >= 256 and right[1] % 32 == 0
+
+
 def _rows(left, right, parallel):
     total = math.prod(left[:-1])
     # A block may span batches only when all rows share one weight matrix.
     m = total if math.prod(right[:-2]) == 1 else left[-2]
     rows = m
-    if parallel:
+    if parallel and not _split_columns(left, right):
         rows = next(r for r in (32, 16, 8, 4, 2, 1) if m % r == 0 and (r == 1 or total >= 4 * r))
     return rows, total // rows, m // rows
 
@@ -51,6 +57,14 @@ def body(left, right, output, *, parallel=False, bias=False, activation=None):
             setup += "\n    auto panel = std::make_unique_for_overwrite<Panel>();"
             panel = "panel.get()"
     options = f"{str(bias).lower()}, sonic::projection::activation::{activation or 'none'}, {str(pack).lower()}"
+    if parallel and _split_columns(left, right):
+        return f"""
+    constexpr int64_t Rows = {rows}, K = {left[-1]}, N = {right[-1]};
+    mosaic_parallel_for(pool, N / 32, [=](int64_t begin, int64_t end, MosaicScratch& scratch) {{
+        {setup}
+        sonic::projection::project<Rows, K, N, {options}>(
+            input0, input1, {"input2" if bias else "nullptr"}, output, {panel}, begin * 32, end * 32);
+    }});"""
     begin, end = ("begin", "end") if parallel else (0, blocks)
     loop = f"""
     constexpr int64_t Rows = {rows}, K = {left[-1]}, N = {right[-1]};
