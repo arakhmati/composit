@@ -63,7 +63,8 @@ jobs:
           # A crash in a loaded library can prevent pytest from writing a report.
           result = subprocess.run(
               [sys.executable, "-u", "-m", "pytest", "-vv", "--tb=short",
-               "tests/mosaic/backends/x86/test_compile.py", "tests/mosaic/backends/x86/test_native_model.py"],
+               "tests/mosaic/backends/x86/test_compile.py", "tests/mosaic/backends/x86/test_native_model.py",
+               "tests/mosaic/backends/sonic"],
               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
           )
           print(result.stdout)

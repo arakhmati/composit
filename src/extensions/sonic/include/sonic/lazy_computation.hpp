@@ -11,8 +11,6 @@
 //#include <thread>
 #include <tuple>
 
-#include <experimental/array>
-
 namespace sonic {
 
 namespace lazy_computation {
