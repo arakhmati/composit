@@ -14,7 +14,6 @@
 class MosaicPool {
     // The generated MosaicScratch fits the largest convolution panel in the graph.
     std::unique_ptr<MosaicScratch[]> storage;
-    MosaicScratch* scratch = nullptr;
     std::vector<std::thread> workers;
     std::mutex mutex;
     std::condition_variable ready, done;
@@ -42,9 +41,8 @@ public:
 
     // Start after construction so a failed thread creation can be unwound
     // by the destructor, including all workers already waiting on ready.
-    void start(int count, MosaicScratch* external = nullptr) {
-        if (!external) storage.reset(new MosaicScratch[count]);
-        scratch = external ? external : storage.get();
+    void start(int count, bool allocate_scratch = true) {
+        if (allocate_scratch) storage.reset(new MosaicScratch[count]);
         for (int i = 1; i < count; ++i)
             workers.emplace_back([this, i] { worker(i); });
     }
@@ -59,10 +57,10 @@ public:
     }
 
     template <class Function>
-    void dispatch(int64_t count, const Function& fn) {
+    void dispatch_ranges(int64_t count, const Function& fn) {
         const int64_t active = std::min(count, size());
         if (active <= 1) {
-            if (count > 0) fn(0, count, scratch[0]);
+            if (count > 0) fn(0, count, 0);
             return;
         }
         std::unique_lock lock(mutex);
@@ -70,7 +68,7 @@ public:
             if (id >= active) return;
             const int64_t width = count / active, extra = count % active;
             const int64_t begin = id * width + std::min(id, extra);
-            fn(begin, begin + width + (id < extra), scratch[id]);
+            fn(begin, begin + width + (id < extra), id);
         };
         // The completion barrier keeps this stack object alive for every worker.
         job = std::cref(partition);
@@ -82,6 +80,13 @@ public:
         lock.lock();
         done.wait(lock, [&] { return pending == 0; });
         job = nullptr;
+    }
+
+    template <class Function>
+    void dispatch(int64_t count, const Function& fn) {
+        dispatch_ranges(count, [&](int64_t begin, int64_t end, int64_t id) {
+            fn(begin, end, storage[id]);
+        });
     }
 };
 

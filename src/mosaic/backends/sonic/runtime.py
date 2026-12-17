@@ -15,7 +15,6 @@ from mosaic.backends.x86.passes.evaluate import _copy_input, _embedding_limits, 
 from mosaic.backends.x86.passes.generate_and_compile import _compile
 from composit.numpy.core import Input
 from . import image, matmul, validate_graph
-from .fusion import fuse
 from .program import generate
 
 
@@ -56,9 +55,12 @@ def _freeze(graph, node, limits, library):
 class CompiledGraph:
     """Code and read-only weights can be shared by multiple independent bindings."""
 
-    def __init__(self, library, graph, inputs, weights, outputs, threaded):
+    def __init__(self, library, graph, inputs, weights, outputs, order):
         self.library = library
-        self.threaded = threaded
+        self.threaded = bool(library.sonic_workers())
+        library.sonic_plan.restype = ct.POINTER(ct.c_char_p)
+        methods = library.sonic_plan()
+        self.plan = {node: methods[i].decode("ascii") for i, node in enumerate(order)}
         for name in ("arena_bytes", "required_bytes", "arena_attempts"):
             getter = getattr(library, "sonic_" + name)
             getter.restype = ct.c_size_t
@@ -68,8 +70,8 @@ class CompiledGraph:
         library.sonic_allocate.restype = ct.c_void_p
         library.sonic_release.argtypes = [ct.c_void_p]
         library.sonic_release.restype = None
-        if threaded:
-            library.sonic_start.argtypes = [ct.c_void_p]
+        if self.threaded:
+            library.sonic_start.argtypes = []
             library.sonic_start.restype = ct.c_void_p
             library.mosaic_destroy_pool.argtypes = [ct.c_void_p]
             library.mosaic_destroy_pool.restype = None
@@ -94,6 +96,7 @@ class BoundGraph:
 
     def __init__(self, graph, arena):
         self._compiled = graph
+        self.plan = graph.plan
         self.library = graph.library
         self.arena_bytes = graph.arena_bytes
         self.required_bytes = graph.required_bytes
@@ -122,7 +125,7 @@ class BoundGraph:
 
     def _start(self):
         if self._compiled.threaded and self._pid != os.getpid():
-            self._pool = self.library.sonic_start(self._arena)
+            self._pool = self.library.sonic_start()
             if not self._pool:
                 raise RuntimeError("Failed to create Sonic workers")
             self._pid = os.getpid()
@@ -188,12 +191,10 @@ def compile_graph(
     validate_graph(graph, input_var_to_scheme)
     outputs = [var.node for var in output_vars]
     requested = set(outputs)
-    if fuse_kernels:
-        graph = fuse(graph, requested)
     graph = matmul.mark_frozen_panels(graph, frozen, requested)
     graph = image.mark_frozen_filters(graph, frozen, requested)
-    source, inputs, weights, threaded = generate(graph, outputs, frozen, threads, reuse_buffers, options)
+    source, inputs, weights, order = generate(graph, outputs, frozen, threads, reuse_buffers, fuse_kernels, options)
     path = Path(output_path)
     path.mkdir(parents=True, exist_ok=True)
-    library = _compile(source, path, threaded, backend="sonic")
-    return CompiledGraph(library, graph, inputs, weights, output_vars, threaded)
+    library = _compile(source, path, threads > 1, backend="sonic")
+    return CompiledGraph(library, graph, inputs, weights, output_vars, order)

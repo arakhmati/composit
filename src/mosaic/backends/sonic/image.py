@@ -1,4 +1,4 @@
-"""Lower contiguous NHWC images and OHWI filters to Sonic tensor operations."""
+"""Validate NHWC image operations and prepare frozen OHWI filters for Sonic."""
 
 from operator import index
 
@@ -14,18 +14,15 @@ def _pair(values, minimum):
     return pair
 
 
-def body(kind, operation, shapes, output, *, parallel=False, bias=False):
-    if bias:
-        if kind != "convolution" or len(shapes) != 3 or shapes[2] not in ((output[-1],), (1, 1, 1, output[-1])):
-            raise ValueError("Sonic convolution bias must contain one value per output channel")
-        shapes = shapes[:2]
+def metadata(kind, operation, shapes, output):
+    """Return kernel size, strides and padding for the C++ graph node."""
     if not operation.channels_last or any(len(shape) != 4 for shape in shapes):
         raise NotImplementedError("Sonic image operations require rank-4 NHWC inputs")
     n, h, w, channels = map(index, shapes[0])
     if kind == "interpolate":
         if output != (n, 2 * h, 2 * w, channels):
             raise ValueError("Sonic nearest interpolation requires 2x spatial dimensions")
-        return f"sonic::image::nearest_2x<{n}, {h}, {w}, {channels}>(input0, output);", None
+        return ()
 
     if kind == "convolution":
         out_channels, kh, kw, in_channels = map(index, shapes[1])
@@ -43,41 +40,17 @@ def body(kind, operation, shapes, output, *, parallel=False, bias=False):
     ow = (w + 2 * pw - kw) // sw + 1
     if output != (n, oh, ow, out_channels):
         raise ValueError(f"Unexpected Sonic {kind} output shape {output}")
-    window = f"sonic::image::window<{n}, {h}, {w}, {channels}, {kh}, {kw}, {sh}, {sw}, {ph}, {pw}>"
-    if kind == "pool":
-        return f"{window}::max_pool(input0, output);", None
-    panel = f"{window}::filter_panel<{out_channels}>"
-    types = f"""
-    using Window = {window};
-    using Panel = Window::filter_panel<{out_channels}>;"""
-    function = f"Window::convolution<{out_channels}, {'true' if bias else 'false'}>"
-    bias_arg = ", input2" if bias else ""
-    if parallel:
-        code = types + f"""
-    mosaic_parallel_for(pool, {n * oh}, [=](int64_t begin, int64_t end, MosaicScratch& scratch) {{
-        static_assert(sizeof(Panel) <= sizeof(scratch.data));
-        auto* panel = new (scratch.data) Panel;
-        {function}(input0, input1, output, begin, end, *panel{bias_arg});
-    }});"""
-        return code, panel
-    code = types + f"""
-    static_assert(sizeof(Panel) <= sizeof(scratch.data));
-    auto* panel = new (scratch.data) Panel;
-    {function}(input0, input1, output, 0, {n * oh}, *panel{bias_arg});"""
-    return code, panel
+    return kh, kw, sh, sw, ph, pw
 
 
 def mark_frozen_filters(graph, frozen, outputs):
     """Only change layout when every consumer uses the same transform."""
     from composit.introspection import class_name
     from composit.numpy.core import get_operands
-    from .fusion import WithBias
 
     def compatible(weight, node):
         attributes = graph.nodes[node]
         op = attributes["operation"]
-        if isinstance(op, WithBias):
-            op = op.operation
         if class_name(op) != "convolution" or not op.channels_last:
             return False
         operands = tuple(n for n, _ in get_operands(graph, node))
@@ -117,31 +90,3 @@ extern "C" void {name}(const float* input, float* output) {{
     sonic::winograd::prepare<{channels}, {oc}>(input, output);
 }}"""
     return c.Module(includes=[c.Include("sonic/winograd.hpp")], members=[c.Text(code)])
-
-
-def winograd(shapes, output, *, parallel=False, bias=False):
-    n, h, w, channels = shapes[0]
-    oc = shapes[1][0]
-    if output != (n, h, w, oc) or channels != shapes[1][-1]:
-        raise ValueError(f"Incompatible Winograd shapes {shapes} -> {output}")
-    kernel = f"sonic::winograd::convolution<{n}, {h}, {w}, {channels}, {oc}, {str(bias).lower()}>"
-    code = f"""
-    using Kernel = {kernel};
-    using Workspace = Kernel::workspace;"""
-    args = f'input0, input1, {"input2" if bias else "nullptr"}, output'
-    workspace = f"{kernel}::workspace"
-    if parallel:
-        code += f"""
-    mosaic_parallel_for(pool, Kernel::count, [=](int64_t begin, int64_t end, MosaicScratch& scratch) {{
-        static_assert(sizeof(Workspace) <= sizeof(scratch.data));
-        auto* work = new (scratch.data) Workspace;
-        Kernel::run({args}, *work, begin, end);
-    }});"""
-        return code, workspace
-    return (
-        code + f"""
-    static_assert(sizeof(Workspace) <= sizeof(scratch.data));
-    auto* work = new (scratch.data) Workspace;
-    Kernel::run({args}, *work, 0, Kernel::count);""",
-        workspace,
-    )

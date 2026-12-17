@@ -62,7 +62,7 @@ def test_compile_graph_bind_exact_storage(tmp_path):
     assert np.any(arena != 0xA5)
     assert np.all(storage[-64:] == 0xA5)
     (source,) = tmp_path.glob("*.cpp")
-    assert "constexpr sonic::arena::graph" in source.read_text()
+    assert "constexpr sonic::graph::model" in source.read_text()
 
 
 @pytest.mark.parametrize("manual", [False, True])
@@ -89,6 +89,7 @@ def test_reuse_with_reshape_alias_and_multiple_outputs(tmp_path, manual):
         assert run.arena_attempts == 1
     # The first slot holds shifted. The remaining two alternate between adds.
     # Both requested outputs are external.
+    assert run.plan[alias.node] == "view"
     assert run.arena_bytes == run.required_bytes == 3 * values.nbytes
 
     frozen = bias.copy()

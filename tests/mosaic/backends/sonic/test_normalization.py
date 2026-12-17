@@ -4,7 +4,6 @@ import pytest
 import composit as cnp
 from composit.nn.layers import group_norm, layer_norm
 import mosaic
-from mosaic.backends.sonic.fusion import Normalization, fuse
 
 
 @pytest.mark.parametrize(
@@ -31,12 +30,12 @@ def test_affine_normalization(tmp_path, shape, groups, axis, silu):
         result = group_norm(data, scale, bias, num_groups=groups, channel_axis=axis, epsilon=cnp.asarray(epsilon))
     if silu:
         result = cnp.nn.silu(result)
-    plan = fuse(result.graph, {result.node})
-    assert len(plan) == 5
-    assert plan.nodes[result.node]["operation"] == Normalization(groups, axis == 1, silu)
     options = dict(output_path=tmp_path, backend="sonic", constants=[scale, bias])
     run = mosaic.compile(result, num_threads=3, **options)
     serial = mosaic.compile(result, **options)
+    assert run.plan[result.node] == "normalization"
+    assert sum(step != "inline" for step in run.plan.values()) == 5
+    assert serial.arena_bytes == 0
     for _ in range(2):
         expected = cnp.nn.evaluate(result)
         actual = run()
@@ -54,23 +53,24 @@ def test_shared_normalization_intermediates(tmp_path):
     centered = x - mean
     normalized = layer_norm(x, scale, bias)
     result = centered + normalized
-    plan = fuse(result.graph, {result.node, mean.node})
-    assert not any(isinstance(data["operation"], Normalization) for _, data in plan.nodes(data=True))
-    values = mosaic.evaluate(result, mean, output_path=tmp_path, backend="sonic")
+    run = mosaic.compile(result, mean, output_path=tmp_path, backend="sonic")
+    assert run.plan[mean.node] == "reduction"
+    assert "normalization" not in run.plan.values()
+    values = run()
     for value, var in zip(values, (result, mean), strict=True):
         np.testing.assert_allclose(value, cnp.nn.evaluate(var), atol=1e-6)
 
 
-def test_reject_different_reduction_axes():
+def test_reject_different_reduction_axes(tmp_path):
     x = cnp.asarray(np.ones((4, 4), dtype=np.float32))
     scale = cnp.asarray(np.ones(4, dtype=np.float32))
     bias = cnp.asarray(np.zeros(4, dtype=np.float32))
     result = layer_norm(x, scale, bias, axis=0)
-    plan = fuse(result.graph, {result.node})
-    assert not isinstance(plan.nodes[result.node]["operation"], Normalization)
+    graph = mosaic.compile_graph(result, output_path=tmp_path)
+    assert "normalization" not in graph.plan.values()
 
 
-def test_reject_dropped_axes_and_repeated_affine_operands():
+def test_reject_dropped_axes_and_repeated_affine_operands(tmp_path):
     # Without keepdims the mean broadcasts along columns instead of rows.
     x = cnp.asarray(np.ones((4, 4), dtype=np.float32))
     scale = cnp.asarray(np.ones(4, dtype=np.float32))
@@ -80,6 +80,5 @@ def test_reject_dropped_axes_and_repeated_affine_operands():
     # Reusing the scaled value as the bias would require a removed node as a leaf.
     centered = scale - cnp.mean(scale, axis=-1, keepdims=True)
     scaled = centered / cnp.sqrt(cnp.mean(centered * centered, axis=-1, keepdims=True) + 1e-5) * scale
-    for result in (first, scaled + scaled):
-        plan = fuse(result.graph, {result.node})
-        assert not any(isinstance(data["operation"], Normalization) for _, data in plan.nodes(data=True))
+    graph = mosaic.compile_graph(first, scaled + scaled, output_path=tmp_path)
+    assert "normalization" not in graph.plan.values()

@@ -3,26 +3,67 @@
 #include "pointwise.hpp"
 
 #include <algorithm>
+#include <array>
 #include <limits>
+#include <tuple>
+#include <type_traits>
 
 namespace sonic::softmax {
 
-template <std::size_t Rows, std::size_t Width>
-void compute(const float* source, float* destination, std::size_t begin, std::size_t end) {
+namespace detail {
+
+// Retain all outer coordinates so a map can broadcast a mask across heads.
+template <std::size_t Width, std::size_t... Extents, std::size_t... Strides>
+constexpr auto coordinates(shape::shape_t<Extents...>, stride::stride_t<Strides...>,
+                           std::size_t row, std::size_t column) {
+  static_assert(std::array{Extents...}.back() % Width == 0);
+  auto index = std::tuple{(row * Width / Strides % Extents)...};
+  std::get<sizeof...(Extents) - 1>(index) += column;
+  return index;
+}
+
+}  // namespace detail
+
+template <std::size_t Rows, std::size_t Width, typename Source>
+void compute(const Source& source, float* destination, std::size_t begin, std::size_t end) {
   using matrix = shape::shape_t<Rows, Width>;
-  auto input = lazy_computation::as_lazy_computation<float, matrix>(source)();
+  constexpr bool lazy = !std::is_convertible_v<const Source&, const float*>;
+  const auto input = [&] {
+    if constexpr (lazy) {
+      static_assert(Source::shape_t::volume == Rows * Width);
+      return source();
+    } else {
+      return lazy_computation::as_lazy_computation<float, matrix>(static_cast<const float*>(source))();
+    }
+  }();
   auto output = lazy_computation::as_lazy_computation<float, matrix>(destination)();
   constexpr auto full = Width - Width % 8;
   for (auto row = begin; row < end; ++row) {
-    auto* x = &input[row * Width];
     auto* y = &output[row * Width];
+    const float* x = y;
+    if constexpr (!lazy) x = source + row * Width;
+
+    // Evaluate a lazy producer once during the maximum pass. Its values live
+    // in the destination row until the exponential overwrites them.
+    const auto read = [&](auto type, std::size_t i) {
+      const auto offset = row * Width + i;
+      if constexpr (lazy) {
+        const auto index =
+            detail::coordinates<Width>(typename Source::shape_t{}, typename Source::stride_t{}, row, i);
+        const auto value = input.template load<decltype(type)>(index);
+        output.template store<decltype(type)>(offset, value);
+        return value;
+      } else {
+        return input.template load<decltype(type)>(offset);
+      }
+    };
     float maximum = -std::numeric_limits<float>::infinity();
     if constexpr (full) {
       auto peaks = _mm256_set1_ps(maximum);
-      for (std::size_t i = 0; i < full; i += 8) peaks = _mm256_max_ps(peaks, _mm256_loadu_ps(x + i));
+      for (std::size_t i = 0; i < full; i += 8) peaks = _mm256_max_ps(peaks, read(tensor::vector8_float32{}, i));
       for (int lane = 0; lane < 8; ++lane) maximum = std::max(maximum, peaks[lane]);
     }
-    for (auto i = full; i < Width; ++i) maximum = std::max(maximum, x[i]);
+    for (auto i = full; i < Width; ++i) maximum = std::max(maximum, read(float{}, i));
 
     // Save the exponential in its final buffer. NaNs propagate through the sum
     // even when a later value displaced one during the vector maximum.

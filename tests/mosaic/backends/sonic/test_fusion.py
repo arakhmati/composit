@@ -4,7 +4,6 @@ from scipy.special import erf
 
 import composit as cnp
 import mosaic
-from mosaic.backends.sonic.fusion import fuse, PointwiseExpression, WithBias
 
 
 def test_single_source_and_single_pointwise_pass(tmp_path):
@@ -14,17 +13,15 @@ def test_single_source_and_single_pointwise_pass(tmp_path):
     a, b = cnp.asarray(x), cnp.asarray(y)
     shifted = a + b
     result = cnp.nn.relu(shifted * shifted - b)
-    plan = fuse(result.graph, {result.node})
-    assert set(plan) == {a.node, b.node, result.node}
-    assert isinstance(plan.nodes[result.node]["operation"], PointwiseExpression)
     run = mosaic.compile(result, backend="sonic", output_path=tmp_path)
+    assert run.plan[result.node] == "pointwise"
+    assert {node for node, step in run.plan.items() if step != "inline"} == {a.node, b.node, result.node}
+    assert run.arena_bytes == 0
     for _ in range(2):
         np.testing.assert_allclose(run(), np.maximum((x + y) ** 2 - y, 0), rtol=1e-5, atol=1e-6)
         x *= -1
     (source,) = tmp_path.glob("*.cpp")
-    code = source.read_text()
-    assert code.count("void run_model(") == 1
-    assert code.count("evaluate_to") == 1
+    assert source.read_text().count("void run_model(") == 1
 
 
 @pytest.mark.parametrize("activation", ["relu", "gelu"])
@@ -33,13 +30,14 @@ def test_projection_bias_activation(tmp_path, activation):
     x = rng.standard_normal((2, 5, 13), dtype=np.float32)
     weight = rng.standard_normal((13, 19), dtype=np.float32)
     bias = rng.standard_normal(19, dtype=np.float32)
-    projected = cnp.asarray(x) @ cnp.asarray(weight) + cnp.asarray(bias)
+    product = cnp.asarray(x) @ cnp.asarray(weight)
+    projected = product + cnp.asarray(bias)
     result = getattr(cnp.nn, activation)(projected)
-    plan = fuse(result.graph, {result.node})
-    op = plan.nodes[result.node]["operation"]
-    assert isinstance(op, WithBias) and op.activation == activation
-    assert len(plan) == 4
-    actual = mosaic.evaluate(result, backend="sonic", output_path=tmp_path)
+    run = mosaic.compile(result, backend="sonic", output_path=tmp_path)
+    assert run.plan[product.node] == run.plan[projected.node] == "inline"
+    assert run.plan[result.node] == "projection"
+    assert run.arena_bytes == 0
+    actual = run()
     z = x @ weight + bias
     expected = np.maximum(z, 0) if activation == "relu" else z * (1 + erf(z / np.sqrt(2))) / 2
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=2e-6)
@@ -52,9 +50,10 @@ def test_shared_and_requested_values_stay_live(tmp_path):
     plus = shared + a
     other = cnp.nn.relu(shared - a)
     result = cnp.abs(plus) * a + other
-    plan = fuse(result.graph, {plus.node, result.node})
-    assert plus.node in plan and shared.node in plan
-    first, second = mosaic.evaluate(plus, result, backend="sonic", output_path=tmp_path)
+    run = mosaic.compile(plus, result, backend="sonic", output_path=tmp_path)
+    assert run.plan[plus.node] == run.plan[shared.node] == "pointwise"
+    assert run.arena_bytes == x.nbytes
+    first, second = run()
     np.testing.assert_allclose(first, np.sqrt(x) + x)
     np.testing.assert_allclose(second, (np.sqrt(x) + x) * x + np.maximum(np.sqrt(x) - x, 0))
 
@@ -66,12 +65,14 @@ def test_convolution_bias(tmp_path):
     bias = cnp.asarray(rng.standard_normal((1, 1, 1, 32), dtype=np.float32))
     product = cnp.nn.convolution(x, w, channels_last=True, padding=(1, 1))
     output = bias + product
-    plan = fuse(output.graph, {output.node})
-    assert product.node not in plan
     options = dict(output_path=tmp_path, num_threads=3, backend="sonic")
-    expected = mosaic.compile(output, fuse_kernels=False, **options)()
-    actual = mosaic.compile(output, **options)()
-    np.testing.assert_array_equal(actual, expected)
+    unfused = mosaic.compile(output, fuse_kernels=False, **options)
+    run = mosaic.compile(output, **options)
+    assert unfused.plan[product.node] == "convolution"
+    assert run.plan[product.node] == "inline"
+    assert run.plan[output.node] == "convolution"
+    assert run.arena_bytes < unfused.arena_bytes
+    np.testing.assert_array_equal(run(), unfused())
 
 
 def test_parallel_packed_projection(tmp_path):

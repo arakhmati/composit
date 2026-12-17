@@ -395,9 +395,10 @@ flowchart TD
     G --> R[Composit NumPy reference]
     G --> C{mosaic.compile}
     C -->|x86, default| X[Plan x86 tensor layouts]
-    C -->|sonic| S[C++ compile-time fusion]
+    C -->|sonic| S[Emit one C++ lazy expression graph]
+    S --> FUSE[Choose kernels and materialization at compile time]
     X --> B[Assign x86 buffers]
-    S --> P[Compute arena size and offsets in C++]
+    FUSE --> P[Compute arena size and offsets in C++]
     B --> N[Build one specialized C++ model]
     P --> N
     N --> L[Compile and load a shared library]
@@ -484,15 +485,19 @@ array. Changing values needs no rebuild. Compile a new graph for new shapes.
 
 ### Compile a Sonic graph and reuse its arena
 
-A Sonic graph has fixed tensor shapes. Its C++20 `consteval` constructors
-[select fusions](src/extensions/sonic/include/sonic/fusion.hpp) and
-[plan storage](src/extensions/sonic/include/sonic/arena.hpp). Python passes
-metadata to the C++ compiler, reads the constant rewrite table from a
-temporary executable and emits one specialized C++ source file for the model.
-The compiler computes tensor sizes from their dimensions and worker scratch
-from the specialized C++ types. It determines last uses, follows reshape
-aliases, reuses slots and fixes every intermediate offset before a forward
-can run.
+Python validates the operations and emits the whole fixed-shape model as
+one C++20 [lazy expression graph](src/extensions/sonic/include/sonic/graph.hpp).
+Each node refers to its operands by ID, so shared subexpressions appear once.
+The [`consteval` constructor](src/extensions/sonic/include/sonic/fusion.hpp)
+chooses which expressions to evaluate together and which tensors to store.
+Templates specialize the kernels and generate a direct sequence of calls.
+The forward performs no graph traversal or scheduling.
+
+The [arena planner](src/extensions/sonic/include/sonic/arena.hpp) computes
+the last reader of each stored tensor. It follows reshape views and deferred
+expressions to the kernel that reads the original data. Temporary slots
+can be reused after that kernel finishes. The compiler includes the largest
+specialized worker scratch type and fixes all offsets in the same compilation.
 
 `mosaic.compile_graph` returns the loaded code, prepared weights and exact
 arena requirement. `bind()` allocates the arena once. You can instead attach
@@ -539,12 +544,21 @@ matrix product and biased result need no separate full-size arrays.
 Sonic also folds GELU into linear projections and a channel bias into
 channels-last convolutions.
 
-For a chain of elementwise operations, Sonic builds a lazy expression that
-computes one element or vector at a time and writes the final result once.
-Broadcast operands use zero strides along repeated dimensions. Requested
-outputs and values needed by multiple consumers stay available. The compiler
-keeps operations on smaller intermediate shapes separate to avoid repeating
-their work across a broadcast.
+A single-use chain of elementwise operations can feed a reduction or
+softmax directly. For example, `cnp.sum((x + b) * (x + b), axis=-1)` computes
+each sum once, squares it and accumulates the result without writing a
+temporary tensor. A masked softmax evaluates its input as it finds each
+row maximum, using the output row as scratch. Broadcast operands use zero
+strides along repeated dimensions.
+
+At its last use, a same-shaped temporary can become the destination for a
+pointwise operation or softmax. The compiler keeps shared tensors available
+for later readers and writes requested values to the caller's output
+buffers. A reshape can use its producer's storage. Operations on smaller
+intermediate shapes stay separate
+to avoid repeating work across a broadcast. Inspect `program.plan[var.node]`
+to see the compiler's choice for any original node. Values include `input`,
+`view`, `inline`, and the name of the kernel that produces a stored result.
 
 Sonic recognizes the stable last-axis softmax and the affine LayerNorm and
 GroupNorm expressions used by the model zoo. Softmax writes exponentials
@@ -576,8 +590,9 @@ filters with other uses and dynamic filters keep the direct convolution.
 Sonic accepts contiguous FP32 tensors and int64 embedding indices. It
 supports all four model zoo graphs below. Custom tile schemes are specific
 to the x86 backend. Set `fuse_kernels=False` to disable Sonic fusion.
-Sonic still calls the kernels from a single native entry point. Either mode emits one C++ source file per
-build. The compiler also produces an object file and a shared library.
+Sonic still calls the kernels from a single native entry point. Either mode
+emits one C++ source file per build. The compiler also produces an object
+file and a shared library.
 
 ### CPU threads
 
