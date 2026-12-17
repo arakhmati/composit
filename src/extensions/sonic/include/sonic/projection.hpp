@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pointwise.hpp"
+#include "simd.hpp"
 
 #include <memory>
 #include <new>
@@ -13,20 +14,9 @@ template <std::size_t K, std::size_t N>
 struct weight_panel {
   static constexpr auto full = N - N % 8;
   // Keep at most 32 columns per worker panel and 16 live accumulators.
-#ifdef __AVX512F__
-  static constexpr int lanes = full % 32 == 0 && K <= 2048 ? 16 : 8;
-#else
-  static constexpr int lanes = 8;
-#endif
+  static constexpr int lanes = full % 32 == 0 ? simd::max_lanes : 8;
   static constexpr int vectors = full % 16 == 0 ? 2 : 1;
-  static auto load(const float* p) {
-#ifdef __AVX512F__
-    if constexpr (lanes == 16) return _mm512_loadu_ps(p);
-    else
-#endif
-      return _mm256_loadu_ps(p);
-  }
-  decltype(load(nullptr)) values[K][vectors];
+  typename simd::fp32<lanes>::value values[K][vectors];
 };
 
 // Project contiguous rows into caller-owned storage. Each output tile stays
@@ -46,12 +36,9 @@ void project(const float* source, const float* weights, const float* bias, float
   constexpr int Height = Panel::lanes == 16 && Rows % 8 == 0 ? 8 :
                          Rows % 4 == 0 ? 4 : Rows % 3 == 0 ? 3 : Rows % 2 == 0 ? 2 : 1;
   auto tiles = [&]<int Lanes, int Vectors>(std::size_t begin, std::size_t end) {
-    // Odd row strides and broadcast batch offsets need not be AVX-aligned.
-    auto load = [](auto& tensor, std::size_t index) {
-      if constexpr (Lanes > 1) return Panel::load(&tensor[index]);
-      else return tensor[index];
-    };
-    using Value = decltype(load(table, 0));
+    using Compute = simd::fp32<Lanes>;
+    using Value = typename Compute::value;
+    auto load = [](auto& tensor, std::size_t index) { return Compute::load(&tensor[index]); };
     for (std::size_t col = begin; col < end; col += Lanes * Vectors) {
       // Read strided columns once, then stream them contiguously for each row tile.
       if constexpr (Pack && Lanes > 1) {
@@ -69,12 +56,7 @@ void project(const float* source, const float* weights, const float* bias, float
           for (int i = 0; i < Height; ++i) {
             const float x = input[(row + i) * K + k];
             for (int j = 0; j < Vectors; ++j) {
-#ifdef __AVX512F__
-              if constexpr (Lanes == 16) sums[i][j] = _mm512_fmadd_ps(_mm512_set1_ps(x), w[j], sums[i][j]);
-              else
-#endif
-              if constexpr (Lanes == 8) sums[i][j] = _mm256_fmadd_ps(_mm256_set1_ps(x), w[j], sums[i][j]);
-              else sums[i][j] += x * w[j];
+              sums[i][j] = Compute::fmadd(x, w[j], sums[i][j]);
             }
           }
         }
@@ -84,24 +66,12 @@ void project(const float* source, const float* weights, const float* bias, float
             const auto index = (row + i) * N + column;
             auto value = sums[i][j];
             if constexpr (AddBias) value += load(offsets, column);
-            if constexpr (Lanes > 1) {
-              if constexpr (Act == activation::gelu) {
-                for (int lane = 0; lane < Lanes; ++lane) output[index + lane] = pointwise::gelu(value[lane]);
-              }
-#ifdef __AVX512F__
-              else if constexpr (Lanes == 16) {
-                if constexpr (Act == activation::relu) value = _mm512_max_ps(_mm512_setzero_ps(), value);
-                _mm512_storeu_ps(&output[index], value);
-              }
-#endif
-              else {
-                if constexpr (Act == activation::relu) value = _mm256_max_ps(_mm256_setzero_ps(), value);
-                _mm256_storeu_ps(&output[index], value);
-              }
+            if constexpr (Act == activation::gelu && Lanes > 1) {
+              for (int lane = 0; lane < Lanes; ++lane) output[index + lane] = pointwise::gelu(value[lane]);
             } else {
-              if constexpr (Act == activation::relu) value = pointwise::relu(value);
+              if constexpr (Act == activation::relu) value = Compute::relu(value);
               if constexpr (Act == activation::gelu) value = pointwise::gelu(value);
-              output[index] = value;
+              Compute::store(&output[index], value);
             }
           }
         }

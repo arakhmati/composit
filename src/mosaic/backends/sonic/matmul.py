@@ -24,7 +24,7 @@ def _panel_bytes(rows, k, n):
     # One register tile's worth of columns. Reserve for the widest ISA variant.
     if rows < 8 or n < 256 or not 192 <= k <= 4096:
         return 0
-    return k * (32 if k <= 2048 else 16) * 4
+    return k * 32 * 4
 
 
 def scratch_bytes(shapes):

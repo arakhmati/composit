@@ -493,6 +493,11 @@ outputs and values needed by multiple consumers stay available. The compiler
 keeps operations on smaller intermediate shapes separate to avoid repeating
 their work across a broadcast.
 
+The C++ compiler selects tile dimensions and vector widths from the tensor
+shapes and target CPU. Projections and convolutions use AVX2 or, where
+available, AVX-512 for wide output tiles. Short, wide projections divide
+output columns among workers so each worker packs only its own weights.
+
 Sonic accepts contiguous FP32 tensors and int64 embedding indices. It
 supports all four model zoo graphs below. Custom tile schemes are specific
 to the x86 backend. Set `fuse_kernels=False` to disable Sonic fusion and

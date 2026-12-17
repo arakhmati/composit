@@ -7,8 +7,8 @@ import numpy as np
 
 
 def scratch_bytes(shapes):
-    # One panel holds at most 16 OHWI filters, including alignment padding.
-    return 16 * prod(shapes[1][1:]) * np.dtype(np.float32).itemsize
+    # One panel holds at most 32 OHWI filters, including alignment padding.
+    return 32 * prod(shapes[1][1:]) * np.dtype(np.float32).itemsize
 
 
 def _pair(values, minimum):

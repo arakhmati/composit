@@ -62,7 +62,6 @@ def compile_to_mosaic_model(
             graph = fuse(graph, outputs)
     else:
         graph = propagate_tile_config(graph, input_var_to_scheme)
-    outputs = {output.node for output in output_vars}
     # Default atomic tiles are already contiguous. Their input and output
     # layout conversions would copy the entire model for no change of order.
     if input_var_to_scheme:

@@ -53,7 +53,7 @@ def compile(
     num_threads=1,
     backend="x86",
 ):
-    """Compile fixed-shape Composit outputs to a callable x86 model.
+    """Compile fixed-shape Composit outputs to a callable CPU model.
 
     Calling the returned function reads the current input arrays and returns
     independent NumPy results. Pass input tensors in constants to copy them

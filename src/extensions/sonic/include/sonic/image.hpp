@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lazy_computation.hpp"
+#include "simd.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -8,7 +9,6 @@
 #include <limits>
 #include <memory>
 #include <new>
-#include <type_traits>
 
 namespace sonic::image {
 
@@ -36,7 +36,8 @@ struct window {
   static constexpr int64_t OW = (W + 2 * PW - KW) / SW + 1;
 
   template <int64_t OC>
-  static constexpr int64_t block = OC % 16 == 0 ? 16 : OC % 8 == 0 ? 8 : 1;
+  static constexpr int64_t block = OC % 32 == 0 ? 2 * simd::max_lanes :
+                                   OC % 16 == 0 ? 16 : OC % 8 == 0 ? 8 : 1;
 
   template <int64_t OC>
   using filter_panel = tensor::aligned_array<float, KH * KW * C * block<OC>>;
@@ -76,28 +77,28 @@ struct window {
                           const float* bias = nullptr) {
     using namespace lazy_computation;
     constexpr int64_t K = KH * KW * C;
-    constexpr int64_t Pixels = 4;
     constexpr int64_t Block = block<OC>;
-    constexpr int64_t Lanes = Block == 1 ? 1 : tensor::vector8_float32::size;
+    constexpr int64_t Lanes = Block == 32 ? 16 : Block == 1 ? 1 : 8;
+    constexpr int64_t Pixels = Lanes == 16 ? 8 : 4;
     constexpr int64_t Vectors = Block / Lanes;
-    using Compute = std::conditional_t<Lanes == 8, tensor::vector8_float32, float>;
+    using Compute = simd::fp32<Lanes>;
+    using Value = typename Compute::value;
     auto source = view<N, H, W, C>(input);
     auto dest = view<N, OH, OW, OC>(output);
     static constexpr float zero[C] = {};
 
     // Transpose a block of OHWI filters so adjacent lanes compute different
     // output channels. The dot products retain the original HWC summation order.
-    const auto panel = view<K, Block>(scratch.data());
-    auto load = [&](int64_t i) { return panel.template load<Compute>(i); };
-    using Value = decltype(load(0));
+    auto panel = view<K, Block>(scratch.data());
+    auto load = [&](int64_t i) { return Compute::load(&panel[i]); };
     for (int64_t oc = 0; oc < OC; oc += Block) {
       auto filters = as_lazy_computation<float, shape::shape_t<Block, K>>(weights + oc * K);
       evaluate_to(transpose<order_t<1, 0>>(filters), scratch.data());
       Value offsets[Vectors];
       if constexpr (WithBias) {
-        const auto channels = view<OC>(bias);
+        auto channels = view<OC>(bias);
         for (int64_t j = 0; j < Vectors; ++j) {
-          offsets[j] = channels.template load<Compute>(oc + j * Lanes);
+          offsets[j] = Compute::load(&channels[oc + j * Lanes]);
         }
       }
       for (int64_t row = begin; row < end; ++row) {
@@ -116,11 +117,7 @@ struct window {
                 for (int64_t j = 0; j < Vectors; ++j) {
                   const auto filter = load(((ky * KW + kx) * C + ic) * Block + j * Lanes);
                   for (int64_t p = 0; p < Pixels; ++p) {
-                    if constexpr (Lanes == 8) {
-                      sums[p][j] = _mm256_fmadd_ps(filter, _mm256_set1_ps(pixels[p][ic]), sums[p][j]);
-                    } else {
-                      sums[p][j] += filter * pixels[p][ic];
-                    }
+                    sums[p][j] = Compute::fmadd(pixels[p][ic], filter, sums[p][j]);
                   }
                 }
               }
@@ -129,14 +126,8 @@ struct window {
           for (int64_t p = 0; p < Pixels && ox + p < OW; ++p) {
             for (int64_t j = 0; j < Vectors; ++j) {
               // Add bias after the dot product so fusion preserves FP32 rounding.
-              if constexpr (WithBias) {
-                if constexpr (Lanes == 8) {
-                  sums[p][j] = _mm256_add_ps(sums[p][j], offsets[j]);
-                } else {
-                  sums[p][j] += offsets[j];
-                }
-              }
-              dest.template store<Compute>((row * OW + ox + p) * OC + oc + j * Lanes, sums[p][j]);
+              if constexpr (WithBias) sums[p][j] += offsets[j];
+              Compute::store(&dest[(row * OW + ox + p) * OC + oc + j * Lanes], sums[p][j]);
             }
           }
         }
