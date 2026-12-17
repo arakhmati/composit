@@ -61,7 +61,7 @@ struct tensor_t {
       return this->operator[](index);
     } else if constexpr (std::is_same_v<compute_data_type_t, vector8_float32>) {
       if constexpr (std::is_pointer_v<storage_t>) {
-        return _mm256_load_ps(this->storage + index);
+        return _mm256_loadu_ps(this->storage + index);
       } else {
         return _mm256_load_ps(this->storage.data() + index);
       }
@@ -83,7 +83,7 @@ struct tensor_t {
       this->operator[](index) = value;
     } else if constexpr (std::is_same_v<compute_data_type_t, vector8_float32>) {
       if constexpr (std::is_pointer_v<storage_t>) {
-        _mm256_store_ps(this->storage + index, value);
+        _mm256_storeu_ps(this->storage + index, value);
       } else {
         _mm256_store_ps(this->storage.data() + index, value);
       }
@@ -442,7 +442,7 @@ auto write(const expression_t<data_type_t, shape_t, rest_t...>& expression, data
     detail::void_loop<compute_data_type_t>(function, shape_t{});
   } else if constexpr (std::is_same_v<compute_data_type_t, vector8_float32>) {
     auto function = [&expression, &flat_index, &output_buffer](auto&& index) -> void {
-      _mm256_store_ps(output_buffer + flat_index, expression.template load<compute_data_type_t>(index));
+      _mm256_storeu_ps(output_buffer + flat_index, expression.template load<compute_data_type_t>(index));
       flat_index += vector_size;
     };
     detail::void_loop<compute_data_type_t>(function, shape_t{});

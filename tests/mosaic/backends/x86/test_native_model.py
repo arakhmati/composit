@@ -48,6 +48,21 @@ def test_repeated_execution_with_shared_storage(tmp_path, fuse_kernels, reuse_bu
     np.testing.assert_array_equal(updated, np.broadcast_to(1 + np.arange(5), (3, 5)))
 
 
+@pytest.mark.parametrize("reduce_output", [False, True])
+def test_reuse_smallest_buffer_that_fits(reduce_output):
+    from mosaic.backends.x86.passes.create_buffers import populate_buffer_descriptors
+
+    x = cnp.asarray(np.ones((4, 16), dtype=np.float32))
+    large = cnp.abs(x)
+    small = cnp.mean(large, axis=-1, keepdims=True)
+    centered = large - small
+    # Both the full tensor and its row means become free at this subtraction.
+    output = cnp.mean(centered, axis=-1, keepdims=True) if reduce_output else cnp.abs(centered)
+    graph = populate_buffer_descriptors(output.graph, reuse_buffers=True, outputs={output.node})
+    expected = small if reduce_output else large
+    assert graph.nodes[output.node]["buffer_descriptors"] == graph.nodes[expected.node]["buffer_descriptors"]
+
+
 def test_models_can_share_a_build_directory(tmp_path):
     x = np.arange(5, dtype=np.float32)
     features = cnp.asarray(x, "features")

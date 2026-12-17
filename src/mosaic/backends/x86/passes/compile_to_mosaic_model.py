@@ -23,14 +23,7 @@ def propagate_tile_config(graph, input_var_to_scheme):
     return graph
 
 
-def compile_to_mosaic_model(
-    *output_vars,
-    input_var_to_scheme,
-    output_path,
-    reuse_buffers: bool,
-    fuse_kernels: bool,
-    num_threads: int = 1,
-):
+def compose_outputs(output_vars):
     graph = output_vars[0].graph
     if len(output_vars) > 1:
         # Composit identifies nodes by name. Reject conflicting input bindings
@@ -49,8 +42,20 @@ def compile_to_mosaic_model(
         graph = compose_all(*(var.graph for var in output_vars))
     if any(len(data["shapes"]) != 1 for _, data in graph.nodes(data=True)):
         raise NotImplementedError("Native kernels currently require one output per operation")
+    return graph
+
+
+def compile_to_mosaic_model(
+    *output_vars,
+    input_var_to_scheme,
+    output_path,
+    reuse_buffers: bool,
+    fuse_kernels: bool,
+    num_threads: int = 1,
+):
+    graph = compose_outputs(output_vars)
+    outputs = {var.node for var in output_vars}
     graph = propagate_tile_config(graph, input_var_to_scheme)
-    outputs = {output.node for output in output_vars}
     # Default atomic tiles are already contiguous. Their input and output
     # layout conversions would copy the entire model for no change of order.
     if input_var_to_scheme:

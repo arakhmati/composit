@@ -25,6 +25,7 @@ packages = [
     { include = "mosaic", from = "src" },
     { include = "codegen", from = "src" },
     { include = "model_zoo", from = "src" },
+    { include = "extensions/sonic", from = "src" },
 ]
 
 [tool.poetry.dependencies]

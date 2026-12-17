@@ -8,6 +8,7 @@ import composit as cnp
 from composit.numpy.core import Input
 from model_zoo import bert
 import mosaic
+from mosaic.backends.x86.passes import generate_and_compile
 from .benchmark_model_zoo import MODELS, as_numpy, as_parameters, build_case
 
 
@@ -22,7 +23,8 @@ def test_generated_bert_parameters(tmp_path):
 
 
 @pytest.mark.parametrize("name", MODELS)
-def test_native_matches_pytorch(name, tmp_path, monkeypatch, benchmark):
+@pytest.mark.parametrize("backend", ["x86", "sonic"])
+def test_native_matches_pytorch(name, backend, tmp_path, monkeypatch, benchmark):
     with torch.no_grad():
         model, parameters, reference = build_case(name, small=True)
         expected = as_numpy(reference())
@@ -35,6 +37,12 @@ def test_native_matches_pytorch(name, tmp_path, monkeypatch, benchmark):
     for operation in operations - {Input}:
         monkeypatch.setattr(operation, "__call__", unexpected_python_operation)
 
-    run = mosaic.compile(model, output_path=tmp_path, constants=parameters.values())
+    if backend == "sonic":
+
+        def unexpected_x86_kernel(*args, **kwargs):
+            pytest.fail("Sonic fell back to a Mosaic x86 kernel")
+
+        monkeypatch.setattr(generate_and_compile, "_x86_kernel", unexpected_x86_kernel)
+    run = mosaic.compile(model, output_path=tmp_path, constants=parameters.values(), backend=backend)
     output = benchmark.pedantic(run, rounds=17, warmup_rounds=3)
     np.testing.assert_allclose(output, expected, rtol=1e-5, atol=1e-4, equal_nan=False, strict=True)

@@ -115,6 +115,29 @@ def get_kernel_name_and_module(
     return kernel_name, kernel_module
 
 
+def _x86_kernel(attributes, inputs, num_threads):
+    configs = [data["tile_configs"][i] for data, i in inputs]
+    output = first(attributes["tile_configs"])
+    kind = class_name(attributes["operation"])
+    parallel = False
+    scratch_bytes = 0
+    if num_threads > 1:
+        if kind == "matmul":
+            parallel = matrix_multiplication.should_parallelize(configs, output)
+        elif kind == "convolution" and image.should_parallelize_convolution(configs, output):
+            parallel = True
+            scratch_bytes = image.convolution_scratch_bytes(configs, output)
+    name, module = get_kernel_name_and_module(
+        attributes["operation"],
+        configs,
+        output,
+        [data["dtypes"][i] for data, i in inputs],
+        first(attributes["dtypes"]),
+        parallel=parallel,
+    )
+    return name, module, parallel, scratch_bytes
+
+
 def _generate_kernels(graph, num_threads):
     parallel_nodes = set()
     scratch_bytes = 1
@@ -122,23 +145,10 @@ def _generate_kernels(graph, num_threads):
     modules = {}
     for node, attributes in graph.nodes(data=True):
         inputs = [(graph.nodes[pred], index) for pred, index in get_operands(graph, node)]
-        configs = [data["tile_configs"][i] for data, i in inputs]
-        output = first(attributes["tile_configs"])
-        if num_threads > 1:
-            kind = class_name(attributes["operation"])
-            if kind == "matmul" and matrix_multiplication.should_parallelize(configs, output):
-                parallel_nodes.add(node)
-            elif kind == "convolution" and image.should_parallelize_convolution(configs, output):
-                parallel_nodes.add(node)
-                scratch_bytes = max(scratch_bytes, image.convolution_scratch_bytes(configs, output))
-        name, module = get_kernel_name_and_module(
-            attributes["operation"],
-            configs,
-            output,
-            [data["dtypes"][i] for data, i in inputs],
-            first(attributes["dtypes"]),
-            parallel=node in parallel_nodes,
-        )
+        name, module, parallel, scratch = _x86_kernel(attributes, inputs, num_threads)
+        if parallel:
+            parallel_nodes.add(node)
+            scratch_bytes = max(scratch_bytes, scratch)
         names[node] = name
         if module is not None:
             modules[name] = module
@@ -153,11 +163,16 @@ def _generate_kernels(graph, num_threads):
 
 
 @lru_cache(maxsize=16)
-def _compile(source, output_path, threaded=False):
+def _compile(source, output_path, threaded=False, backend="x86"):
+    include_paths = []
+    if backend == "sonic":
+        from extensions.sonic import INCLUDE_DIR
+
+        include_paths.append(INCLUDE_DIR)
     # Concurrent cache misses and still-loaded libraries must never share files.
     path = output_path / f"mosaic_{uuid4().hex}.cpp"
     path.write_text(source)
-    return cdll.LoadLibrary(compile_shared_library(path, threaded=threaded))
+    return cdll.LoadLibrary(compile_shared_library(path, threaded=threaded, include_paths=include_paths))
 
 
 class _WorkerPool:

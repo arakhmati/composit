@@ -114,7 +114,7 @@ def measure(forward, warmups, repeats):
 
 
 @torch.inference_mode()
-def compare(name, small, threads):
+def compare(name, small, threads, backend="x86", compare_unfused=False):
     torch.set_num_threads(1)
     model, parameters, reference = build_case(name, small=small)
     warmups, repeats = (1, 3) if name == "vae" and not small else (3, 17)
@@ -126,11 +126,21 @@ def compare(name, small, threads):
             torch.set_num_threads(count)
             results, torch_ms = measure(reference, warmups, repeats)
             # Scope the compiled callable and its worker pool to this measurement.
-            outputs, native_ms = measure(
-                mosaic.compile(model, output_path=Path(directory), constants=parameters.values(), num_threads=count),
-                warmups,
-                repeats,
+            options = dict(
+                output_path=Path(directory),
+                constants=parameters.values(),
+                num_threads=count,
+                backend=backend,
             )
+            outputs, native_ms = measure(mosaic.compile(model, **options), warmups, repeats)
+            extra = ""
+            if compare_unfused:
+                unfused, unfused_ms = measure(mosaic.compile(model, fuse_kernels=False, **options), warmups, repeats)
+                for actual, result in zip(unfused, results, strict=True):
+                    np.testing.assert_allclose(
+                        actual, as_numpy(result), rtol=1e-5, atol=1e-4, equal_nan=False, strict=True
+                    )
+                extra = f" unfused_ms={unfused_ms:.4f} fusion_speedup={unfused_ms / native_ms:.3f}"
             error = 0.0
             for actual, result in zip(outputs, results, strict=True):
                 expected = as_numpy(result)
@@ -142,13 +152,17 @@ def compare(name, small, threads):
                 serial = outputs[0]
             print(
                 f"model={name} threads={count} runs={repeats} mosaic_ms={native_ms:.4f} "
-                f"pytorch_ms={torch_ms:.4f} mosaic_speedup={torch_ms / native_ms:.3f} max_error={error:.3g}",
+                f"pytorch_ms={torch_ms:.4f} mosaic_speedup={torch_ms / native_ms:.3f} max_error={error:.3g}{extra}",
                 flush=True,
             )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", choices=("x86", "sonic"), default="x86", help="Mosaic kernel backend")
+    parser.add_argument(
+        "--compare-unfused", action="store_true", help="Also time the selected backend with kernel fusion disabled"
+    )
     parser.add_argument("--models", nargs="+", choices=MODELS, default=list(MODELS))
     parser.add_argument("--threads", nargs="+", type=int, default=[1, 2, 4], help="Thread counts for both backends")
     parser.add_argument("--small", action="store_true", help="Use the small, offline integration-test shapes")
@@ -156,9 +170,9 @@ def main():
     if min(args.threads) < 1:
         parser.error("Thread counts must be positive")
     torch.set_num_interop_threads(1)
-    print(f"PyTorch {torch.__version__}, FP32 CPU inference, median latency", flush=True)
+    print(f"Mosaic ({args.backend}), PyTorch {torch.__version__}, FP32 CPU inference, median latency", flush=True)
     for name in args.models:
-        compare(name, args.small, args.threads)
+        compare(name, args.small, args.threads, backend=args.backend, compare_unfused=args.compare_unfused)
 
 
 if __name__ == "__main__":

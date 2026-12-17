@@ -35,15 +35,20 @@ def populate_buffer_descriptors(graph, reuse_buffers=False, *, outputs=()):
     free = defaultdict(list)
     users = Counter()
     buffer_dtypes = {}
+    capacities = defaultdict(int)
     for node in topological_traversal(graph):
         attributes = graph.nodes[node]
         dtype = first(attributes["dtypes"])
         operation = attributes["operation"]
+        volume = math.prod(first(attributes["shapes"]))
         inputs = [first(graph.nodes[source]["buffer_descriptors"]) for source, _ in get_operands(graph, node)]
         if class_name(operation) == "reshape":
             descriptor = inputs[0]
         elif reuse_buffers and not isinstance(operation, Input) and free[dtype]:
-            descriptor = free[dtype].pop()
+            # Reuse the smallest slot that fits. If all are too small, grow
+            # the largest one so the plan needs the least additional space.
+            descriptor = min(free[dtype], key=lambda slot: (capacities[slot] < volume, abs(capacities[slot] - volume)))
+            free[dtype].remove(descriptor)
         else:
             descriptor = create_descriptor(dtype)
         graph = graph.add_node(node, buffer_descriptors=(descriptor,))
@@ -57,6 +62,7 @@ def populate_buffer_descriptors(graph, reuse_buffers=False, *, outputs=()):
             if users[source] == 0 and reuse_buffers:
                 free[buffer_dtypes[source]].append(source)
         buffer_dtypes[descriptor] = dtype
+        capacities[descriptor] = max(capacities[descriptor], volume)
     return graph
 
 
