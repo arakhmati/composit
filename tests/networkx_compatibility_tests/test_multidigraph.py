@@ -306,13 +306,23 @@ class BaseMultiDiGraphTester(BaseMultiGraphTester):
         if isinstance(G, nx.MultiDiGraph):
             pytest.raises(nx.NetworkXError, R.remove_edge, 1, 0)
         else:
-            pytest.skip("Persistent graph does not support copy=False")
+            assert R.succ is G.pred
+            assert R.pred is G.succ
+            assert list(R.remove_edge(1, 0).edges()) == [(1, 0)]
+            assert list(G.edges()) == [(0, 1), (0, 1)]
 
-    @pytest.mark.parametrize("graph_function", [networkx_graph, multidigraph.from_networkx])
-    def test_di_attributes_cached(self, graph_function):
-        G = graph_function(self.K3.copy())
-        if not isinstance(G, networkx.MultiDiGraph):
-            pytest.skip("Persistent graph does not caches attributes")
+    def test_persistent_views_keep_original_edges_and_degrees(self):
+        G = multidigraph.from_networkx(self.K3)
+        incoming, outgoing = G.in_edges(1), G.out_edges(0)
+        indegrees, outdegrees = G.in_degree(), G.out_degree()
+        updated = G.remove_edge(0, 1)
+        assert (0, 1) in incoming and (0, 1) in outgoing
+        assert (0, 1) not in updated.in_edges(1) and (0, 1) not in updated.out_edges(0)
+        assert indegrees[1] == updated.in_degree(1) + 1
+        assert outdegrees[0] == updated.out_degree(0) + 1
+
+    def test_di_attributes_cached(self):
+        G = self.K3.copy()
         assert id(G.in_edges) == id(G.in_edges)
         assert id(G.out_edges) == id(G.out_edges)
         assert id(G.in_degree) == id(G.in_degree)

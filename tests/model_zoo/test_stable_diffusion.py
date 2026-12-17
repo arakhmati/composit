@@ -4,10 +4,13 @@ https://huggingface.co/blog/stable_diffusion
 
 from __future__ import annotations
 
+import json
+import os
 from dataclasses import dataclass
 
 import diffusers
 from PIL import Image
+import pytest
 import torch
 import transformers
 from tqdm.auto import tqdm
@@ -19,6 +22,43 @@ class TorchStableDiffusion:
     tokenizer: transformers.PreTrainedTokenizer
     text_encoder: torch.nn.Module
     unet: torch.nn.Module
+
+
+def tiny_stable_diffusion(tmp_path):
+    # CLIP uses the end-of-word token for the one-word prompt and two special tokens.
+    vocab_file = tmp_path / "vocab.json"
+    vocab_file.write_text(json.dumps({"<|startoftext|>": 0, "<|endoftext|>": 1, "a</w>": 2}))
+    merges_file = tmp_path / "merges.txt"
+    merges_file.write_text("#version: 0.2\n")
+    tokenizer = transformers.CLIPTokenizer(vocab_file=str(vocab_file), merges_file=str(merges_file), model_max_length=8)
+    text_encoder = transformers.CLIPTextModel(
+        transformers.CLIPTextConfig(
+            vocab_size=3,
+            hidden_size=16,
+            intermediate_size=32,
+            num_attention_heads=2,
+            num_hidden_layers=1,
+            max_position_embeddings=8,
+            pad_token_id=1,
+            bos_token_id=0,
+            eos_token_id=1,
+        )
+    )
+    unet = diffusers.UNet2DConditionModel(
+        block_out_channels=(16, 32),
+        down_block_types=("CrossAttnDownBlock2D", "DownBlock2D"),
+        up_block_types=("UpBlock2D", "CrossAttnUpBlock2D"),
+        cross_attention_dim=16,
+        norm_num_groups=4,
+        layers_per_block=1,
+    )
+    vae = diffusers.AutoencoderKL(
+        block_out_channels=(16, 16, 16, 16),
+        down_block_types=("DownEncoderBlock2D",) * 4,
+        up_block_types=("UpDecoderBlock2D",) * 4,
+        norm_num_groups=4,
+    )
+    return TorchStableDiffusion(vae.eval(), tokenizer, text_encoder.eval(), unet.eval())
 
 
 def load_torch_stable_diffusion():
@@ -58,7 +98,7 @@ def evaluate(stable_diffusion: TorchStableDiffusion, prompt, height, width, num_
     )
     scheduler.set_timesteps(num_inference_steps)
 
-    latents = torch.randn((batch_size, unet.in_channels, height // 8, width // 8)) * scheduler.init_noise_sigma
+    latents = torch.randn((batch_size, unet.config.in_channels, height // 8, width // 8)) * scheduler.init_noise_sigma
 
     for timestep in tqdm(scheduler.timesteps):
         # expand the latents if we are doing classifier-free guidance to avoid doing two forward passes.
@@ -89,15 +129,14 @@ def evaluate(stable_diffusion: TorchStableDiffusion, prompt, height, width, num_
     return pil_image
 
 
-def test_torch(
-    prompt="a photograph of an astronaut riding a horse", height=16, width=16, num_inference_steps=1, guidance_scale=7.5
-):
-    torch_stable_diffusion = load_torch_stable_diffusion()
-    evaluate(
-        torch_stable_diffusion,
-        prompt=[prompt],
-        height=height,
-        width=width,
-        num_inference_steps=num_inference_steps,
-        guidance_scale=guidance_scale,
-    )
+@pytest.mark.parametrize("pretrained", [False, True] if os.getenv("COMPOSIT_TEST_PRETRAINED") == "1" else [False])
+def test_torch(tmp_path, pretrained):
+    with torch.random.fork_rng(devices=[]), torch.inference_mode():
+        torch.manual_seed(0)
+        model = load_torch_stable_diffusion() if pretrained else tiny_stable_diffusion(tmp_path)
+        prompt = "a photograph of an astronaut riding a horse" if pretrained else "a"
+        image = evaluate(model, prompt=[prompt], height=64, width=64, num_inference_steps=2, guidance_scale=7.5)
+
+    assert image.size == (64, 64)
+    assert image.mode == "RGB"
+    assert all(low < high for low, high in image.getextrema())

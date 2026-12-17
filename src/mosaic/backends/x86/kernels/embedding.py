@@ -6,7 +6,6 @@ import codegen as c
 from mosaic.backends.x86.constants import MEMORY_ALIGNMENT
 from mosaic.backends.x86.kernel_name import create_kernel_name
 
-
 InputType = c.Type("uint64_t").const().pointer().restrict().aligned(MEMORY_ALIGNMENT)
 WeightsType = c.Type("float").const().pointer().restrict().aligned(MEMORY_ALIGNMENT)
 OutputType = c.Type("float").pointer().restrict().aligned(MEMORY_ALIGNMENT)

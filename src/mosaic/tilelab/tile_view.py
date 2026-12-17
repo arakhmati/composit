@@ -192,7 +192,7 @@ def propagate_tile_views(
         elif operation_class_name in {"sqrt", "exp", "gelu"}:
             (tile_view,) = input_tile_views
         elif operation_class_name == "reshape":
-            tile_view = _reshape(input_tile_views[0], operation.newshape)
+            tile_view = _reshape(input_tile_views[0], graph.nodes[node]["shapes"][0])
         elif operation_class_name == "transpose":
             tile_view = _transpose(input_tile_views[0], operation.axes)
         else:

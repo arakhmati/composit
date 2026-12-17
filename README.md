@@ -5,17 +5,19 @@ ML framework for composing neural networks and mapping them to heterogeneous bac
 
 # Installation Instructions
 
-Use Python 3.11 (64-bit). The core uses NumPy and pyrsistent; the experimental
-`pyimmer` extension is not required to construct or evaluate graphs.
+Use 64-bit Python 3.15. The development environment uses PyTorch 2.15.0 and
+torchvision 0.29.2 from the PyTorch CPU wheel index. Create a fresh virtual
+environment if you are upgrading from an older Python version.
 
 ## Native Windows (CPU)
 
 In PowerShell, from a checkout:
 
 ```powershell
-py -3.11 -m venv .venv
+py -3.15 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 $env:COMPOSIT_BUILD_PYIMMER = "0"
+python -m pip install torch==2.15.0+cpu --extra-index-url https://download.pytorch.org/whl/cpu
 python -m pip install .
 python -c "import composit as cnp; print(cnp.evaluate(cnp.ones((2, 3))))"
 ```
@@ -36,9 +38,10 @@ requirements still apply; this is not Windows ARM support.
 
 ## Ubuntu/Linux
 
-Install Python 3.11 and Poetry 1.8.5 first, then run:
+Install Python 3.15 and pipx first, then run:
 
 ```bash
+pipx install --python python3.15 poetry==2.5.3
 ./install.sh
 ```
 
@@ -50,12 +53,31 @@ Use `./install.sh -m dev` for the existing Tracy development setup.
 For a core-only installation without `pyimmer` or native setup:
 
 ```bash
-COMPOSIT_BUILD_PYIMMER=0 python3.11 -m pip install .
+python3.15 -m venv .venv
+source .venv/bin/activate
+python -m pip install torch==2.15.0+cpu --extra-index-url https://download.pytorch.org/whl/cpu
+COMPOSIT_BUILD_PYIMMER=0 python -m pip install .
 ```
 
 `pyimmer` remains enabled by default on Linux; it requires the pinned
 `vendor/immer` checkout fetched by `install_native_deps.sh`. It is disabled by
 default on Windows. Set `COMPOSIT_BUILD_PYIMMER=0` explicitly for portable builds.
+
+### Running the tests on Linux
+
+Use `./install.sh -o` for the full suite. On Ubuntu, PoCL runs the OpenCL tests
+on the CPU. The native tests allocate large arrays on the stack.
+
+```bash
+sudo apt-get install -y pocl-opencl-icd opencl-clhpp-headers
+ulimit -s unlimited
+SONIC_USE_OPENCL=1 poetry run pytest
+```
+
+Set `SONIC_USE_OPENCL=0` to run without OpenCL. The ResNet test downloads
+weights and a sample image. The Stable Diffusion tests use small seeded models
+by default. Set `COMPOSIT_TEST_PRETRAINED=1` to also run the pretrained
+Stable Diffusion check used in CI, which downloads weights from Hugging Face.
 
 # Why `composit`?
 There are plenty of ML frameworks out there, so what's the point of this one?

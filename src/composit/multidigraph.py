@@ -217,11 +217,11 @@ class MultiDiGraph(PClass):
     def to_undirected(self, **kwargs) -> "networkx.MultiGraph":
         return to_networkx(self).to_undirected(**kwargs)
 
-    def reverse(self, **kwargs) -> "networkx.MultiDiGraph":
-        graph = to_networkx(self)
-        graph = graph.reverse(**kwargs)
-        graph = from_networkx(graph)
-        return graph
+    def reverse(self, copy=True) -> "MultiDiGraph":
+        if not copy:
+            # The immutable adjacency maps can be shared by both directions.
+            return self.set(_succ=self._pred, _pred=self._succ)
+        return from_networkx(to_networkx(self).reverse())
 
     def subgraph(self, nodes) -> "networkx.MultiDiGraph":
         graph = to_networkx(self)

@@ -48,7 +48,7 @@ def insert_tilize_and_untilize_operations(graph):
 
         for source, sink, edge_attributes in graph.in_edges(node, data=True):
             operand = (source, edge_attributes["source_output_index"])
-            (new_source, new_source_output_index) = operand_to_new_operand[operand]
+            new_source, new_source_output_index = operand_to_new_operand[operand]
             new_graph = new_graph.add_edge(
                 new_source,
                 node,

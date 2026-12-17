@@ -114,12 +114,11 @@ TEST_CASE("test queue using 2 threads") {
     auto& run_thread = index_to_run_thread[index];
     index_to_thread[index] = std::thread([&queue, &run_thread, &num_executed_functions]() {
       while (run_thread) {
-        if (queue.empty()) {
-          std::this_thread::yield();
-        } else {
-          auto popped_element = queue.pop_front().value();
-          popped_element();
+        if (auto task = queue.pop_front()) {
+          (*task)();
           num_executed_functions++;
+        } else {
+          std::this_thread::yield();
         }
       }
     });

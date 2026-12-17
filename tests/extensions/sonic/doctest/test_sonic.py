@@ -28,7 +28,7 @@ FLAGS = [
     "-lpthread",
 ]
 
-CPP_FILES = TEST_DIR.glob("**/test_*.cpp")
+CPP_FILES = sorted(TEST_DIR.glob("**/test_*.cpp"))
 
 
 @pytest.mark.parametrize("cpp_file_name", CPP_FILES)
