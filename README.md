@@ -31,7 +31,7 @@ GCC executable. Generated libraries use `.dll` and statically link the MinGW run
 MSVC is not supported by Mosaic's GCC-specific generated code.
 
 The CPU platforms workflow checks Windows and Linux package installation, core
-operations, graph compatibility, buffer alignment, and compilation/loading of a
+operations, Flashlight, graph compatibility, buffer alignment, and compilation/loading of a
 small native kernel. Full models, Sonic, OpenCL, Tracy, and the experimental
 `pyimmer` extension are not covered on Windows yet. Mosaic's existing AVX2/FMA
 requirements still apply; this is not Windows ARM support.
@@ -279,6 +279,43 @@ those functions using `composit.numpy` and `composit.nn` operations.
 
 All of the layers could be wrapped as an operation but that is not done on purpose within `composit` itself to reduce the number of 
 primitives. However, the user can decide whether a particular function should be an operation or not and implement their own version.
+
+## `flashlight`
+
+`flashlight.trace` converts a PyTorch module or function into a lazy Composit
+graph using `torch.export`. For example, this traces a linear layer as a
+transpose, matrix multiplication, and bias addition followed by ReLU.
+
+```python
+import numpy as np
+import torch
+
+import composit as cnp
+import flashlight
+
+model = torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.ReLU()).eval()
+x = torch.randn(2, 4)
+output = flashlight.trace(model, x)
+np.testing.assert_allclose(cnp.evaluate(output), model(x).detach().numpy(), atol=1e-6)
+```
+
+Trace in evaluation mode with fixed input shapes. Torch tensors, parameters,
+and buffers are copied into graph inputs. Passing a Composit `LazyTensor`
+instead connects the existing graph without evaluating it. Tuples, lists,
+and dictionaries of outputs keep their structure. Evaluate the tensor leaves
+with `cnp.evaluate` or pass them to further Composit operations.
+
+Flashlight only emits existing Composit operations. Supported cases include
+arithmetic, matrix multiplication, reshaping, transposes, basic slicing,
+splitting, concatenation, reductions, linear layers, activations, 2D embedding
+indices, normalization, unmasked attention, ungrouped 1D and 2D convolutions
+with unit dilation, and common 2D pooling configurations.
+
+Unsupported exported operations and options raise `flashlight.UnsupportedOperation`
+during conversion. Examples include grouped convolutions, attention masks,
+and returning the indices of a maximum. There is no PyTorch fallback during
+evaluation. The model must also be exportable by PyTorch. See the
+[Flashlight tests](tests/flashlight/) for more examples.
 
 ## `mosaic`
 `mosaic` is a module to write backends for `composit`.

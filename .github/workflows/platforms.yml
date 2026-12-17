@@ -52,5 +52,5 @@ jobs:
           python -m pip install . pytest==9.2.0 scipy==1.18.1 networkx==3.4.2
       - name: Test core and native library loading
         run: >-
-          python -m pytest tests/composit tests/networkx_compatibility_tests
+          python -m pytest tests/composit tests/flashlight tests/networkx_compatibility_tests
           tests/mosaic/test_aligned_array.py tests/mosaic/backends/x86/test_compile.py
