@@ -51,6 +51,7 @@ def compile(
     fuse_kernels=True,
     constants=(),
     num_threads=1,
+    backend="x86",
 ):
     """Compile fixed-shape Composit outputs to a callable x86 model.
 
@@ -58,9 +59,16 @@ def compile(
     independent NumPy results. Pass input tensors in constants to copy them
     once during compilation. Each callable owns its scratch buffers and
     worker pool. num_threads includes the caller and defaults to one.
+    Choose backend="sonic" to lower supported FP32 graphs to Sonic C++ templates.
     """
     if not output_vars:
         raise ValueError("Expected at least one output")
+    # Fusion may remove a non-input intermediate from the compiled graph.
+    frozen = set()
+    for var in constants:
+        if not isinstance(var.graph.nodes[var.node]["operation"], Input):
+            raise ValueError(f"Expected an input tensor for constant {var.node.name}")
+        frozen.add(var.node)
     model = compile_to_mosaic_model(
         *output_vars,
         input_var_to_scheme=pmap(input_var_to_scheme or {}),
@@ -68,6 +76,7 @@ def compile(
         reuse_buffers=reuse_buffers,
         fuse_kernels=fuse_kernels,
         num_threads=_thread_count(num_threads),
+        backend=backend,
     )
     graph = model.graph
     buffers = model.buffer_descriptor_to_buffer
@@ -76,10 +85,6 @@ def compile(
         return buffers[first(graph.nodes[node]["buffer_descriptors"])]
 
     limits = _embedding_limits(graph)
-    frozen = {var.node for var in constants}
-    for node in frozen:
-        if node in graph and not isinstance(graph.nodes[node]["operation"], Input):
-            raise ValueError(f"Expected an input tensor for constant {node.name}")
     inputs = []
     for node, data in graph.nodes(data=True):
         if not isinstance(data["operation"], Input):
@@ -149,7 +154,15 @@ def _copy_input(name, operation, storage, limit):
 _cached_compile = lru_cache(maxsize=1)(compile)
 
 
-def evaluate(*output_vars, output_path, input_var_to_scheme=None, reuse_buffers=True, fuse_kernels=True, num_threads=1):
+def evaluate(
+    *output_vars,
+    output_path,
+    input_var_to_scheme=None,
+    reuse_buffers=True,
+    fuse_kernels=True,
+    num_threads=1,
+    backend="x86",
+):
     """Run a native graph with current inputs. Use compile to freeze inputs."""
     scheme = pmap({var: tuple(levels) for var, levels in (input_var_to_scheme or {}).items()})
     run = _cached_compile(
@@ -159,5 +172,6 @@ def evaluate(*output_vars, output_path, input_var_to_scheme=None, reuse_buffers=
         reuse_buffers=reuse_buffers,
         fuse_kernels=fuse_kernels,
         num_threads=_thread_count(num_threads),
+        backend=backend,
     )
     return run()

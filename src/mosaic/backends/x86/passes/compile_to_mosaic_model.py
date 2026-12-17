@@ -30,7 +30,10 @@ def compile_to_mosaic_model(
     reuse_buffers: bool,
     fuse_kernels: bool,
     num_threads: int = 1,
+    backend: str = "x86",
 ):
+    if backend not in ("x86", "sonic"):
+        raise ValueError(f"Unknown Mosaic backend {backend!r}. Expected 'x86' or 'sonic'.")
     graph = output_vars[0].graph
     if len(output_vars) > 1:
         # Composit identifies nodes by name. Reject conflicting input bindings
@@ -49,7 +52,16 @@ def compile_to_mosaic_model(
         graph = compose_all(*(var.graph for var in output_vars))
     if any(len(data["shapes"]) != 1 for _, data in graph.nodes(data=True)):
         raise NotImplementedError("Native kernels currently require one output per operation")
-    graph = propagate_tile_config(graph, input_var_to_scheme)
+    outputs = {var.node for var in output_vars}
+    if backend == "sonic":
+        from mosaic.backends.sonic import validate_graph
+        from mosaic.backends.sonic.fusion import fuse
+
+        validate_graph(graph, input_var_to_scheme)
+        if fuse_kernels:
+            graph = fuse(graph, outputs)
+    else:
+        graph = propagate_tile_config(graph, input_var_to_scheme)
     outputs = {output.node for output in output_vars}
     # Default atomic tiles are already contiguous. Their input and output
     # layout conversions would copy the entire model for no change of order.
@@ -62,7 +74,7 @@ def compile_to_mosaic_model(
 
     if fuse_kernels:
         run_model = generate_and_compile_run_model(
-            graph, output_path, buffer_descriptor_to_buffer, num_threads=num_threads
+            graph, output_path, buffer_descriptor_to_buffer, num_threads=num_threads, backend=backend
         )
         return ModelWithKernelFusion(
             graph=graph,
@@ -70,7 +82,7 @@ def compile_to_mosaic_model(
             buffer_descriptor_to_buffer=buffer_descriptor_to_buffer,
         )
 
-    node_to_run_kernel = generate_and_compile_kernels(graph, output_path, num_threads=num_threads)
+    node_to_run_kernel = generate_and_compile_kernels(graph, output_path, num_threads=num_threads, backend=backend)
     return ModelWithoutKernelFusion(
         graph=graph,
         node_to_run_kernel=node_to_run_kernel,

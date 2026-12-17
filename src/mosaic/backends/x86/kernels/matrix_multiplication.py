@@ -4,6 +4,7 @@ import math
 import pathlib
 
 import codegen as c
+from mosaic.backends.matmul import right_batch_index
 from mosaic.tilelab.layout import DefaultLayout, TransposedLayout
 
 from mosaic.tilelab.tile import AtomicTileConfig, TileConfig
@@ -145,30 +146,6 @@ def input_b_is_transposed(tile_config):
     return False
 
 
-def _right_batch_index(batch, left_shape, right_shape):
-    # The output batch index follows the left operand. A shared weight matrix
-    # has no batch stride, whereas attention may use one matrix per batch/head.
-    if not right_shape:
-        return c.literal(0)
-    if left_shape == right_shape:
-        return batch
-    if len(right_shape) > len(left_shape):
-        raise ValueError("Cannot broadcast the right matrix to the left batch dimensions")
-
-    # Right-align the batch axes and skip singleton dimensions.
-    index = c.literal(0)
-    left_stride = right_stride = 1
-    for left, right in zip(reversed(left_shape), reversed(right_shape)):
-        if right != 1:
-            if right != left:
-                raise ValueError(f"Incompatible matmul batch dimensions: {left_shape} and {right_shape}")
-            coordinate = (batch % c.literal(left_stride * left)) / c.literal(left_stride)
-            index = index + coordinate * c.literal(right_stride)
-        left_stride *= left
-        right_stride *= right
-    return index
-
-
 def _contiguous_body(a_shape, b_shape, *, parallel=False):
     *batch_shape, m, k = a_shape
     n = b_shape[-1]
@@ -177,7 +154,7 @@ def _contiguous_body(a_shape, b_shape, *, parallel=False):
         m *= math.prod(batch_shape)
         batch_shape = []
     batch = c.variable(c.Type("int64_t"), "batch")
-    right_batch = _right_batch_index(batch, batch_shape, list(b_shape[:-2]))
+    right_batch = right_batch_index(batch, batch_shape, list(b_shape[:-2]))
     rows = next(size for size in (4, 3, 2, 1) if m % size == 0)
     body = f"\n    constexpr int64_t M = {m}, K = {k}, N = {n}, Rows = {rows};"
     if n != 2:
@@ -305,7 +282,7 @@ def generate_body(
     if k_size != right_k or isinstance(input_a_tile_config, TileConfig) != isinstance(input_b_tile_config, TileConfig):
         raise ValueError("Incompatible matmul tile shapes")
     b_size = math.prod(b_sizes)
-    right_batch = _right_batch_index(b, b_sizes, right_sizes)
+    right_batch = right_batch_index(b, b_sizes, right_sizes)
     right_offset = offsets["input_b_var"] + right_batch * c.literal(
         k_size * n_size * math.prod(input_b_tile_config.tile_shape)
     )

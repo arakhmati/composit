@@ -506,7 +506,8 @@ constexpr auto operator+(
   const auto function = [input_computation_a, input_computation_b] {
     const auto input_a = input_computation_a();
     const auto input_b = input_computation_b();
-    return sonic::tensor::add<data_type_t, shape_t, const stride_t>(input_a, input_b);
+    // Let tensor::add deduce the concrete stride type from the operands.
+    return sonic::tensor::add(input_a, input_b);
   };
   return lazy_computation_t<data_type_t, const shape_t, const stride_t, decltype(function)>{function};
 }

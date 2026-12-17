@@ -385,6 +385,30 @@ On CPUs with AVX-512, Mosaic uses wider vectors for suitable convolutions
 and matrix products. Contiguous GELU uses the vector error function from
 glibc when available and a scalar implementation elsewhere.
 
+### Backends
+
+```mermaid
+flowchart TD
+    T[PyTorch model] --> F[Flashlight trace]
+    F --> G[Composit graph]
+    M[Model zoo or Composit code] --> G
+    G --> R[Composit NumPy reference]
+    G --> C{mosaic.compile}
+    C -->|x86, default| X[Plan x86 tensor layouts]
+    C -->|sonic| S[Fuse Sonic expressions]
+    X --> B[Plan aligned buffers for the selected backend]
+    S --> B
+    B --> N[Generate one C++ source for the selected backend]
+    N --> L[Compile and load a shared library]
+    L --> A[Run with current inputs and reusable workers]
+```
+
+Mosaic selects one backend for the whole graph. `backend="x86"` uses its
+built-in x86 kernel generators. `backend="sonic"` uses Sonic's C++ tensor
+library on the CPU. Both use the same buffer planner, C++ toolchain and
+runtime. An unsupported operation fails at compile time. Sonic never
+delegates individual operations to the x86 kernel generator or to Python.
+
 Use `mosaic.evaluate(output, output_path=...)` for a single forward. For
 repeated calls, compile once and list the inputs that should stay fixed.
 Mosaic copies those inputs once and reads the others on each call.
@@ -410,6 +434,16 @@ ids[0, 1] = 4
 np.testing.assert_allclose(run(), cnp.nn.evaluate(logits), atol=1e-5)
 ```
 
+To compile the same model with Sonic, select it explicitly.
+
+```python
+run_sonic = mosaic.compile(
+    logits, backend="sonic", output_path=Path("build/sonic"),
+    constants=weights.values(), num_threads=3,
+)
+np.testing.assert_allclose(run_sonic(), run(), atol=1e-5)
+```
+
 ### How Mosaic compiles a graph
 
 For an expression such as `cnp.nn.relu(x @ weight)`, Composit records the
@@ -427,8 +461,8 @@ produces a callable in four steps.
    keep separate temporaries.
 3. [Generate C++](src/mosaic/backends/x86/passes/generate_and_compile.py).
    Mosaic specializes kernels for the shapes, layouts and data types.
-   By default it emits a `run_model` function that calls the matrix product
-   and then ReLU. This gives Python one native call while keeping the two
+   For this example it emits a `run_model` function that calls the matrix
+   product and then ReLU. This gives Python one native call while keeping the two
    kernels distinct. With `fuse_kernels=False`, Python calls each kernel
    separately. Unsupported operations fail during compilation.
 4. [Build and load](src/mosaic/backends/x86/compile.py). Mosaic writes a
@@ -442,6 +476,28 @@ its buffers. If you pass `constants=[weight]`, Mosaic copies the weight once
 at compile time. Each `run()` reads the current values of `x`, checks the
 shape and data type, runs the native code and returns an independent NumPy
 array. Changing values needs no rebuild. Compile a new graph for new shapes.
+
+### Sonic fusion
+
+With `backend="sonic"`, the compiler groups compatible operations before it
+assigns buffers. For example, `cnp.nn.relu(x @ weight + bias)` can compute
+the dot products, add a channel bias and apply ReLU in one kernel. The
+matrix product and biased result need no separate full-size arrays.
+Sonic also folds GELU into linear projections and a channel bias into
+channels-last convolutions.
+
+For a chain of elementwise operations, Sonic builds a lazy expression that
+computes one element or vector at a time and writes the final result once.
+Broadcast operands use zero strides along repeated dimensions. Requested
+outputs and values needed by multiple consumers stay available. The compiler
+keeps operations on smaller intermediate shapes separate to avoid repeating
+their work across a broadcast.
+
+Sonic accepts contiguous FP32 tensors and int64 embedding indices. It
+supports all four model zoo graphs below. Custom tile schemes are specific
+to the x86 backend. Set `fuse_kernels=False` to disable Sonic fusion and
+call each kernel from Python. Either mode emits one C++ source file per
+build. The compiler also produces an object file and a shared library.
 
 ### CPU threads
 
@@ -477,7 +533,14 @@ to also compare each parallel run with serial Mosaic.
 poetry run python -m tests.mosaic.backends.x86.benchmark_model_zoo --threads 1 2 3 4
 ```
 
-Use `--models bert qa resnet50 vae` to select models or `--small` for the
+To compare Sonic with PyTorch and with separate native kernel calls, run
+
+```bash
+poetry run python -m tests.mosaic.backends.x86.benchmark_model_zoo --backend sonic --threads 3 --compare-unfused
+```
+
+The unfused time includes Python dispatch for each native kernel. Use
+`--models bert qa resnet50 vae` to select models or `--small` for the
 offline test shapes. The full benchmark uses 12-layer BERT with 128 tokens,
 a 224×224 ResNet-50 with torchvision ImageNet weights (downloaded on first
 use), and a 512×512 VAE decoder. BERT and the VAE use seeded random weights.
