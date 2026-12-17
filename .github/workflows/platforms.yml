@@ -50,24 +50,24 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install torch==2.15.0+cpu --extra-index-url https://download.pytorch.org/whl/cpu
           python -m pip install . pytest==9.2.0 scipy==1.18.1 networkx==3.4.2
-      - name: Test core and native library loading
-        id: tests
+      - name: Test core
         run: >-
-          python -m pytest --junitxml=results.xml -o junit_logging=system-err
-          tests/composit tests/flashlight tests/networkx_compatibility_tests
-          tests/mosaic/test_aligned_array.py tests/mosaic/backends/x86/test_compile.py
-          tests/mosaic/backends/x86/test_native_model.py
-      - name: Annotate failed tests and compiler diagnostics
-        if: failure() && steps.tests.outcome == 'failure'
+          python -m pytest tests/composit tests/flashlight tests/networkx_compatibility_tests
+          tests/mosaic/test_aligned_array.py
+      - name: Test native compilation and execution
         shell: python
         run: |
-          from pathlib import Path
-          from xml.etree import ElementTree
+          import subprocess
+          import sys
 
-          if Path("results.xml").is_file():
-              for case in ElementTree.parse("results.xml").iter("testcase"):
-                  for failure in case.findall("failure") + case.findall("error"):
-                      trace = (failure.text or "")[-1500:]
-                      stderr = (case.findtext("system-err") or "")[-2200:]
-                      message = f"{case.get('classname')}.{case.get('name')}\n{trace}\n{stderr}"
-                      print("::error::" + message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+          # A crash in a loaded library can prevent pytest from writing a report.
+          result = subprocess.run(
+              [sys.executable, "-u", "-m", "pytest", "-vv", "--tb=short",
+               "tests/mosaic/backends/x86/test_compile.py", "tests/mosaic/backends/x86/test_native_model.py"],
+              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+          )
+          print(result.stdout)
+          if result.returncode:
+              tail = result.stdout[-3500:].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::error::Native tests exited with code {result.returncode}%0A{tail}")
+              sys.exit(1)
