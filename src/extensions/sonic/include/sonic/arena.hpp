@@ -48,8 +48,7 @@ constexpr std::size_t align(std::size_t bytes) {
 
 template <std::size_t Limit, std::size_t... Sizes, std::size_t N>
 consteval void select_capacity(layout<N>& result) {
-  constexpr auto maximum = (std::numeric_limits<std::size_t>::max)();
-  constexpr std::size_t cap = (Limit ? Limit : maximum) & ~std::size_t{63};
+  constexpr std::size_t cap = Limit & ~std::size_t{63};
   if constexpr (sizeof...(Sizes) != 0) {
     for (auto size : std::array<std::size_t, sizeof...(Sizes)>{Sizes...}) {
       ++result.attempts;

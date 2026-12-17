@@ -15,6 +15,10 @@ def test_arena_limit_and_first_fit(tmp_path):
     sizes = (64 * 1024, 1024 * 1024, 2 * 1024 * 1024)
     with pytest.raises(MemoryError):
         mosaic.compile(output, memory_limit_bytes=sizes[0], **options)
+    with pytest.raises(MemoryError):
+        mosaic.compile(output, memory_limit_bytes=0, **options)
+    with pytest.raises(MemoryError):
+        mosaic.compile(output, arena_sizes=(0, sizes[0]), **options)
 
     run = mosaic.compile(output, arena_sizes=sizes, **options)
     assert sizes[0] < run.required_bytes <= sizes[1]
@@ -107,7 +111,9 @@ def test_reuse_with_reshape_alias_and_multiple_outputs(tmp_path, manual):
 def test_zero_arena_for_external_views(tmp_path):
     values = np.arange(12, dtype=np.int64)
     ids = cnp.asarray(values)
-    graph = mosaic.compile_graph(ids, cnp.reshape(ids, (3, 4)), output_path=tmp_path)
+    graph = mosaic.compile_graph(
+        ids, cnp.reshape(ids, (3, 4)), output_path=tmp_path, memory_limit_bytes=0, arena_sizes=(0,)
+    )
     assert graph.arena_bytes == graph.required_bytes == 0
     for run in (graph.bind(), graph.bind(arena=np.empty(0, dtype=np.uint8))):
         original, view = run()

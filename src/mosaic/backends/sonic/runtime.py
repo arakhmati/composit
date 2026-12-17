@@ -20,8 +20,8 @@ from .program import generate
 
 
 def _capacity(value):
-    if isinstance(value, (bool, np.bool_)) or not 0 < index(value) <= np.iinfo(np.intp).max:
-        raise ValueError("Arena capacities must be positive byte counts")
+    if isinstance(value, (bool, np.bool_)) or not 0 <= index(value) <= np.iinfo(np.intp).max:
+        raise ValueError("Arena capacities must be nonnegative byte counts")
     return index(value)
 
 
@@ -177,7 +177,8 @@ def compile_graph(
     if not output_vars:
         raise ValueError("Expected at least one output")
     threads = _thread_count(num_threads)
-    options = (0 if memory_limit_bytes is None else _capacity(memory_limit_bytes), *map(_capacity, arena_sizes))
+    limit = np.iinfo(np.intp).max if memory_limit_bytes is None else _capacity(memory_limit_bytes)
+    options = (limit, *map(_capacity, arena_sizes))
     frozen = set()
     for var in constants:
         if not isinstance(var.graph.nodes[var.node]["operation"], Input):
