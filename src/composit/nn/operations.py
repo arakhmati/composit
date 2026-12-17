@@ -180,7 +180,39 @@ def convolution_2d_channels_last(image, filters, strides, padding):
     return output
 
 
-@cnp.wrap_as_operation()
+def _window_output(shape, kernel, strides, padding, channels_last, output_channels):
+    spatial = shape[1:-1] if channels_last else shape[2:]
+    result = []
+    for size, width, stride, pad in zip(spatial, kernel, strides, padding, strict=True):
+        if width <= 0 or stride <= 0 or pad < 0:
+            raise ValueError("Expected positive window size and stride, and non-negative padding")
+        dim = convolution_output_dim(size + 2 * pad, width, stride)
+        if dim < 0:
+            raise ValueError("Window larger than padded input")
+        result.append(dim)
+    if channels_last:
+        return (shape[0], *result, output_channels)
+    return (shape[0], output_channels, *result)
+
+
+def _convolution_output(input_tensor, filters, *, channels_last, strides=None, padding=None):
+    shape, dtype = input_tensor
+    weights, _ = filters
+    if len(weights) not in (3, 4) or len(shape) != len(weights):
+        raise ValueError("Expected matching 1D or 2D convolution inputs and filters")
+    channel_axis = -1 if channels_last else 1
+    if shape[channel_axis] != weights[channel_axis]:
+        raise ValueError("Convolution filter channels must match the input")
+    kernel = weights[1:-1] if channels_last else weights[2:]
+    strides = (1,) * len(kernel) if strides is None else strides
+    padding = (0,) * len(kernel) if padding is None else padding
+    if len(kernel) == 1:
+        strides = strides if isinstance(strides, tuple) else (strides,)
+        padding = padding if isinstance(padding, tuple) else (padding,)
+    return _window_output(shape, kernel, strides, padding, channels_last, weights[0]), dtype
+
+
+@cnp.wrap_as_operation(infer_output=_convolution_output)
 def convolution(input_tensor, filters, *, channels_last, strides=None, padding=None):
     if len(filters.shape) == 3:
         if strides is None:
@@ -284,7 +316,15 @@ def pool_channels_last(image, *, kernel_size, strides, padding, pool_function):
     return output
 
 
-@cnp.wrap_as_operation()
+def _pool_output(image, *, pool_function, kernel_size, channels_last, strides=(1, 1), padding=(0, 0)):
+    shape, dtype = image
+    if len(shape) != 4:
+        raise ValueError("Expected a 2D image batch")
+    channels = shape[-1] if channels_last else shape[1]
+    return _window_output(shape, kernel_size, strides, padding, channels_last, channels), dtype
+
+
+@cnp.wrap_as_operation(infer_output=_pool_output)
 def pool(image, *, pool_function, kernel_size, channels_last, strides=(1, 1), padding=(0, 0)):
     data_format_to_function = {
         False: pool_channels_first,

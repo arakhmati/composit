@@ -54,3 +54,4 @@ jobs:
         run: >-
           python -m pytest tests/composit tests/flashlight tests/networkx_compatibility_tests
           tests/mosaic/test_aligned_array.py tests/mosaic/backends/x86/test_compile.py
+          tests/mosaic/backends/x86/test_native_model.py

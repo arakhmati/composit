@@ -30,7 +30,7 @@ def convert_parameters_to_numpy(model):
     parameters = {}
     for name, value in model.named_parameters():
         new_value = value.detach()
-        if "weight" in name and "embedding" not in name:
+        if value.ndim == 2 and "weight" in name and "embedding" not in name:
             new_value = new_value.T
         parameters[name] = new_value.detach().numpy()
     return parameters
@@ -84,7 +84,7 @@ def create_parameters(num_encoders, hidden_size, vocab_size, num_question_answer
         parameters["qa_outputs.weight"] = create_random_float((hidden_size, num_question_answering_labels))
         parameters["qa_outputs.bias"] = create_random_float((num_question_answering_labels,))
 
-    return {name: array.numpy() for name, array in parameters.items()}
+    return {name: array.astype(np.float32, copy=False) for name, array in parameters.items()}
 
 
 def bert_encoder(
