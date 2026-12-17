@@ -206,7 +206,8 @@ def test_split_add(input_shape, slice_size, axis):
 @pytest.mark.parametrize("input_shape", [(5, 25, 15, 3)])
 def test_exp(input_shape):
     torch_input = torch.rand(input_shape, requires_grad=True)
-    torch_output = torch.exp(torch_input)
+    # Evaluate the reference exponential in double precision while testing float32 gradients.
+    torch_output = torch.exp(torch_input.double())
 
     torch_incoming_gradient = torch.rand(torch_output.shape)
     torch_output.backward(torch_incoming_gradient)
@@ -218,7 +219,7 @@ def test_exp(input_shape):
     gradients = cnp.nn.evaluate(*gradients, always_return_tuple=True)
 
     torch_outgoing_gradient = torch_input.grad.numpy()
-    assert np.allclose(gradients[0], torch_outgoing_gradient)
+    np.testing.assert_allclose(gradients[0], torch_outgoing_gradient, rtol=1e-5, atol=1e-8, equal_nan=False)
 
 
 @pytest.mark.parametrize("input_shape", [(5, 25, 15, 3)])
