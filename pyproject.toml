@@ -21,6 +21,7 @@ readme = "README.md"
 build = "build.py"
 packages = [
     { include = "composit", from = "src" },
+    { include = "flashlight", from = "src" },
     { include = "mosaic", from = "src" },
     { include = "codegen", from = "src" },
     { include = "model_zoo", from = "src" },
