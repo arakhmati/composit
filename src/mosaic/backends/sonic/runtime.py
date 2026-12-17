@@ -1,9 +1,11 @@
 """Bindings for the compiled Sonic entry point and its reusable arena."""
 
 import ctypes as ct
+from functools import cache
 from operator import index
 import os
 from pathlib import Path
+import subprocess
 from threading import Lock
 from weakref import finalize
 
@@ -16,6 +18,25 @@ from mosaic.backends.x86.passes.generate_and_compile import _compile
 from composit.numpy.core import Input
 from . import image, matmul, validate_graph
 from .program import generate
+
+
+@cache
+def _standard(compiler):
+    """Check language and library support once per compiler, before building a model."""
+    probe = """
+#include <version>
+#if __cpp_static_assert < 202306L || __cpp_lib_constexpr_charconv < 202207L
+#error Missing support for computed arena diagnostics
+#endif
+"""
+    result = subprocess.run(
+        [compiler, "-std=c++26", "-x", "c++", "-E", "-"],
+        input=probe,
+        text=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return "c++26" if result.returncode == 0 else "c++20"
 
 
 def _capacity(value):
@@ -196,5 +217,6 @@ def compile_graph(
     source, inputs, weights, order = generate(graph, outputs, frozen, threads, reuse_buffers, fuse_kernels, options)
     path = Path(output_path)
     path.mkdir(parents=True, exist_ok=True)
-    library = _compile(source, path, threads > 1, backend="sonic")
+    standard = _standard(os.environ.get("CXX", "g++"))
+    library = _compile(source, path, threads > 1, backend="sonic", standard=standard)
     return CompiledGraph(library, graph, inputs, weights, output_vars, order)

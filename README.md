@@ -486,7 +486,13 @@ array. Changing values needs no rebuild. Compile a new graph for new shapes.
 ### Compile a Sonic graph and reuse its arena
 
 Python validates the operations and emits the whole fixed-shape model as
-one C++20 [lazy expression graph](src/extensions/sonic/include/sonic/graph.hpp).
+one C++ [lazy expression graph](src/extensions/sonic/include/sonic/graph.hpp).
+On the first build, Sonic probes the compiler selected by `CXX` for C++26
+computed `static_assert` messages and compile-time integer formatting. It
+uses C++26 when both features are available and C++20 otherwise. The probe
+runs once per compiler per Python process. Model compilation errors always
+propagate in the selected mode.
+
 Each node refers to its operands by ID, so shared subexpressions appear once.
 The [`consteval` constructor](src/extensions/sonic/include/sonic/fusion.hpp)
 chooses which expressions to evaluate together and which tensors to store.
@@ -534,6 +540,11 @@ capacities in bytes. The compiler chooses the first fit and rounds it up to
 64-byte alignment within the limit. An exhausted list, a short buffer or a
 failed native allocation raises `MemoryError`. `mosaic.compile` combines
 compilation and binding, so these failures occur before the first forward.
+
+In C++26 mode the compiler includes the required arena size in a budget
+error. For example, a 65,536-byte limit on a graph that needs 65,600 bytes
+produces `MemoryError: Sonic arena requires 65600 bytes, but the limit is
+65536 bytes`. C++20 enforces the same budget with a generic error.
 
 The native `run_model` receives the arena, input, weight and output pointer
 tables, and a worker pool. Python checks live inputs and prepares the caller's

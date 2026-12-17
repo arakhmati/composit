@@ -1,4 +1,4 @@
-"""Serialize a Composit DAG as a single C++20 Sonic lazy model."""
+"""Serialize a Composit DAG as a single lazy Sonic model in C++."""
 
 from operator import index
 from pathlib import Path

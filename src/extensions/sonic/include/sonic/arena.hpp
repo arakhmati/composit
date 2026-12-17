@@ -15,6 +15,7 @@ struct layout {
   std::size_t scratch_offset{};
   std::size_t required_bytes{};
   std::size_t attempts{};
+  bool fits{};
 };
 
 namespace detail {
@@ -35,21 +36,21 @@ constexpr std::size_t align(std::size_t bytes) {
 }
 
 template <std::size_t Limit, std::size_t... Sizes, std::size_t N>
-consteval void select_capacity(layout<N>& result) {
+consteval bool select_capacity(layout<N>& result) {
   constexpr std::size_t cap = Limit & ~std::size_t{63};
   if constexpr (sizeof...(Sizes) != 0) {
     for (auto size : std::array<std::size_t, sizeof...(Sizes)>{Sizes...}) {
       ++result.attempts;
       if (size >= result.required_bytes && size <= cap) {
         result.bytes = align(size);
-        return;
+        return true;
       }
     }
-    SONIC_MEMORY_BUDGET_EXCEEDED();
+    return false;
   } else {
-    if (result.required_bytes > cap) SONIC_MEMORY_BUDGET_EXCEEDED();
     result.bytes = result.required_bytes;
     result.attempts = 1;
+    return result.required_bytes <= cap;
   }
 }
 
@@ -107,10 +108,9 @@ consteval layout<N> pack(std::array<range, N> ranges, std::size_t count, bool la
   return result;
 }
 
-}  // namespace detail
-
+// A graph needs the computed size even on failure for its static_assert.
 template <std::size_t MemoryLimitBytes, std::size_t... Sizes, std::size_t N>
-consteval layout<N> plan(const std::array<node, N>& nodes, std::size_t extra_bytes, bool reuse = true) {
+consteval layout<N> try_plan(const std::array<node, N>& nodes, std::size_t extra_bytes, bool reuse) {
   std::array<detail::range, N> ranges{};
   std::size_t count = 0;
   layout<N> result;
@@ -137,7 +137,16 @@ consteval layout<N> plan(const std::array<node, N>& nodes, std::size_t extra_byt
       if (nodes[i].reuse_from >= 0) result.offsets[i] = result.offsets[nodes[i].reuse_from];
   }
   result.required_bytes = detail::add(result.scratch_offset, detail::align(extra_bytes));
-  detail::select_capacity<MemoryLimitBytes, Sizes...>(result);
+  result.fits = select_capacity<MemoryLimitBytes, Sizes...>(result);
+  return result;
+}
+
+}  // namespace detail
+
+template <std::size_t MemoryLimitBytes, std::size_t... Sizes, std::size_t N>
+consteval layout<N> plan(const std::array<node, N>& nodes, std::size_t extra_bytes, bool reuse = true) {
+  const auto result = detail::try_plan<MemoryLimitBytes, Sizes...>(nodes, extra_bytes, reuse);
+  if (!result.fits) detail::SONIC_MEMORY_BUDGET_EXCEEDED();
   return result;
 }
 

@@ -1,5 +1,6 @@
 import os
 import pathlib
+import re
 import subprocess
 from typing import Collection
 from pathlib import Path
@@ -7,7 +8,6 @@ from pathlib import Path
 from loguru import logger
 
 FLAGS = [
-    "-std=c++2a",
     "-O3",
     "-march=native",
     "-fno-exceptions",
@@ -75,8 +75,17 @@ def compile_source_file_to_object_file(
     logger.info(f"Compile Source Code to Object File: \"{' '.join(command)}\"")
     result = subprocess.run(command, stderr=subprocess.PIPE, text=True, errors="replace")
     if result.returncode:
-        if "SONIC_MEMORY_BUDGET_EXCEEDED" in result.stderr or "SONIC_ARENA_SIZE_OVERFLOW" in result.stderr:
+        if "SONIC_MEMORY_BUDGET_EXCEEDED" in result.stderr:
+            match = re.search(
+                r"SONIC_MEMORY_BUDGET_EXCEEDED required=(\d+) (?:limit=(\d+)|no_matching_candidate)", result.stderr
+            )
+            if match:
+                required, limit = match.groups()
+                reason = f"the limit is {limit} bytes" if limit else "no candidate fits within the memory limit"
+                raise MemoryError(f"Sonic arena requires {required} bytes, but {reason}")
             raise MemoryError("Sonic arena does not fit the requested memory budget or sizes")
+        if "SONIC_ARENA_SIZE_OVERFLOW" in result.stderr:
+            raise MemoryError("Sonic arena size overflow")
         logger.error(result.stderr)
         result.check_returncode()
 
@@ -89,6 +98,7 @@ def compile_shared_library(
     enable_tracy=False,
     compile_assembly=False,
     threaded=False,
+    standard="c++20",
 ):
     source_file = source_file.resolve()
     output_path = source_file.parent
@@ -104,7 +114,7 @@ def compile_shared_library(
     for include_path in include_paths:
         assert pathlib.Path(include_path).exists(), f"{include_path} doesn't exist"
 
-    flags = list(flags or []) + FLAGS
+    flags = [f"-std={standard}", *(flags or []), *FLAGS]
     if threaded:
         # Worker startup can fail. The native factory translates this into
         # a null handle instead of letting exceptions cross the C ABI.

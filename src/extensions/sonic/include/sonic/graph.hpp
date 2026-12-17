@@ -7,7 +7,9 @@
 #include "reduction.hpp"
 #include "softmax.hpp"
 
+#include <charconv>
 #include <cstring>
+#include <string>
 #include <utility>
 
 namespace sonic::graph {
@@ -115,7 +117,25 @@ struct program {
   static constexpr std::size_t copies = workers ? workers : 1;
   static_assert(stride <= (std::numeric_limits<std::size_t>::max)() / copies, "SONIC_ARENA_SIZE_OVERFLOW");
   static constexpr std::size_t extra = copies * stride;
-  static constexpr auto memory = arena::plan<Limit, Sizes...>(detail::lifetimes<Model, Reuse>(), extra, Reuse);
+  static constexpr auto memory =
+      arena::detail::try_plan<Limit, Sizes...>(detail::lifetimes<Model, Reuse>(), extra, Reuse);
+
+#if __cpp_static_assert >= 202306L && __cpp_lib_constexpr_charconv >= 202207L
+  // C++26 can include values from the completed layout in a diagnostic.
+  static consteval std::string budget_error() {
+    auto number = [](std::size_t value) {
+      char digits[std::numeric_limits<std::size_t>::digits10 + 1]{};
+      const auto end = std::to_chars(digits, digits + sizeof(digits), value).ptr;
+      return std::string(digits, end);
+    };
+    auto message = "SONIC_MEMORY_BUDGET_EXCEEDED required=" + number(memory.required_bytes);
+    if (memory.required_bytes > Limit) return message + " limit=" + number(Limit);
+    return message + " no_matching_candidate";
+  }
+  static_assert(memory.fits, budget_error());
+#else
+  static_assert(memory.fits, "SONIC_MEMORY_BUDGET_EXCEEDED");
+#endif
 };
 
 namespace detail {
