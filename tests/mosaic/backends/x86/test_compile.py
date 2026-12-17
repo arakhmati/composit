@@ -30,7 +30,9 @@ extern "C" int add(int a, int b) { return a + b; }
 
 def test_compiler_failure_is_reported(tmp_path):
     source = tmp_path / "broken.cpp"
-    source.write_text("this is not valid C++\n")
+    # The assertion itself cannot be evaluated. Its message appears in
+    # GCC's source excerpt even though the compiler found no overflow.
+    source.write_text('int size; static_assert(size > 0, "SONIC_ARENA_SIZE_OVERFLOW");\n')
     with pytest.raises(subprocess.CalledProcessError):
         compile_shared_library(source)
 

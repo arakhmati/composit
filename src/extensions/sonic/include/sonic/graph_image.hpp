@@ -6,7 +6,6 @@
 
 #include <cstdint>
 #include <new>
-#include <numeric>
 #include <type_traits>
 
 namespace sonic::graph {
@@ -28,8 +27,8 @@ struct image_op {
   static constexpr bool panels = convolution && Model.nodes[step.inputs[1]].packing == Packing::panels;
   static constexpr bool upsample = transformed && step.inputs[0] != op.input();
   static constexpr bool with_bias = step.count == 3;
-  static constexpr auto patch = std::mul_sat<std::size_t>(C, std::size_t(op.kh) * op.kw);
-  static constexpr auto work = std::mul_sat(output.volume(), patch);
+  static constexpr auto patch = saturating_mul<std::size_t>(C, std::size_t(op.kh) * op.kw);
+  static constexpr auto work = saturating_mul(output.volume(), patch);
   static constexpr bool parallel = convolution && Model.threads > 1 && work >= 4'194'304;
 
   using Window = image::window<N, H, W, C, op.kh, op.kw, op.sh, op.sw, op.ph, op.pw>;

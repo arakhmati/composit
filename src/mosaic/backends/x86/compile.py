@@ -85,7 +85,9 @@ def compile_source_file_to_object_file(
                 reason = f"the limit is {limit} bytes" if limit else "no candidate fits within the memory limit"
                 raise MemoryError(f"Sonic arena requires {required} bytes, but {reason}")
             raise MemoryError("Sonic arena does not fit the requested memory budget or sizes")
-        if "SONIC_ARENA_SIZE_OVERFLOW" in result.stderr:
+        # GCC may quote the source line of a static_assert whose condition
+        # failed to compile. Only a diagnostic for overflow is a budget error.
+        if re.search(r"error:.*SONIC_ARENA_SIZE_OVERFLOW", result.stderr):
             raise MemoryError("Sonic arena size overflow")
         logger.error(result.stderr)
         result.check_returncode()

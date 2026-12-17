@@ -6,7 +6,6 @@
 #include <array>
 #include <cstdint>
 #include <new>
-#include <numeric>
 #include <type_traits>
 
 namespace sonic::graph {
@@ -27,7 +26,7 @@ struct projection_kernel {
   }();
 
   // Valid input and output sizes can still have an overflowing operation count.
-  static constexpr auto work = std::mul_sat(std::mul_sat(total, K), N);
+  static constexpr auto work = saturating_mul(saturating_mul(total, K), N);
   static constexpr bool parallel = Threads > 1 && total > 1 && work >= 1'048'576;
   // Share a single packed panel across all rows of short, wide projections.
   static constexpr bool split_columns =

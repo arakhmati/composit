@@ -71,6 +71,8 @@ jobs:
           )
           print(result.stdout)
           if result.returncode:
-              tail = result.stdout[-3500:].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              first_error = next((line for line in result.stdout.splitlines() if ": error:" in line), "")
+              details = first_error[:1000] + "\n" + result.stdout[-3500:]
+              tail = details.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
               print(f"::error::Native tests exited with code {result.returncode}%0A{tail}")
               sys.exit(1)

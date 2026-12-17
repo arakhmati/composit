@@ -9,6 +9,17 @@
 
 namespace sonic::graph {
 
+// C++26 renamed the saturation functions in March 2026. GCC 14 and 15
+// implement the earlier C++26 spelling with the same arithmetic.
+#if __cpp_lib_saturation_arithmetic >= 202603L
+using std::saturating_mul;
+#else
+template <typename T>
+constexpr T saturating_mul(T x, T y) noexcept {
+  return std::mul_sat(x, y);
+}
+#endif
+
 // Use typed opcodes for constant evaluation. Only the inspection API needs names.
 enum class Op : unsigned char {
   none, Input, reshape, transpose, matmul, embedding, convolution, pool, interpolate,
@@ -51,7 +62,7 @@ struct Node {
     std::size_t result = 1;
     for (auto d : shape) {
       // A saturated count cannot fit even a single FP32 tensor.
-      result = std::mul_sat(result, static_cast<std::size_t>(d));
+      result = saturating_mul(result, static_cast<std::size_t>(d));
       if (d <= 0 || result > (std::numeric_limits<std::size_t>::max)() / sizeof(float))
         arena::detail::SONIC_ARENA_SIZE_OVERFLOW();
     }
