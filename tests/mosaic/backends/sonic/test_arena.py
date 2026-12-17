@@ -1,7 +1,11 @@
+import os
+import subprocess
+
 import numpy as np
 import pytest
 
 import composit as cnp
+from extensions.sonic import INCLUDE_DIR
 import mosaic
 from mosaic.aligned_array import create_aligned_array
 
@@ -120,3 +124,39 @@ def test_zero_arena_for_external_views(tmp_path):
         original, view = run()
         np.testing.assert_array_equal(original, values, strict=True)
         np.testing.assert_array_equal(view, values.reshape(3, 4), strict=True)
+
+
+def test_compile_time_range_placement():
+    # The two graphs favor different placement orders. Check the budget and
+    # prove that every pair of overlapping lifetimes has disjoint addresses.
+    source = """
+#include <sonic/arena.hpp>
+
+template<std::size_t Lines>
+consteval bool fits(std::array<sonic::arena::node, 7> nodes) {
+    for (auto& n : nodes) n.bytes *= 64;
+    auto plan = sonic::arena::plan<Lines * 64>(nodes, 0);
+    for (int i = 0; i < 5; ++i)
+        for (int j = i + 1; j < 5; ++j)
+            if (nodes[i].last_use >= j &&
+                plan.offsets[i] + nodes[i].bytes > plan.offsets[j] &&
+                plan.offsets[j] + nodes[j].bytes > plan.offsets[i]) return false;
+    return plan.required_bytes == Lines * 64;
+}
+
+static_assert(fits<11>({{{1,4}, {4,5}, {4,3}, {2,5}, {3,5}}}));
+static_assert(fits<6>({{{3,1}, {2,2}, {2,4}, {3,4}, {1,6}}}));
+
+constexpr auto chain = [] {
+    std::array<sonic::arena::node, 1000> nodes{};
+    for (int i = 0; i < 999; ++i) nodes[i] = {64, std::size_t(i + 1)};
+    return nodes;
+}();
+static_assert(sonic::arena::plan<128>(chain, 0).required_bytes == 128);
+"""
+    subprocess.run(
+        [os.environ.get("CXX", "g++"), "-std=c++20", "-I", INCLUDE_DIR, "-x", "c++", "-fsyntax-only", "-"],
+        input=source,
+        text=True,
+        check=True,
+    )

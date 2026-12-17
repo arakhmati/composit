@@ -60,7 +60,6 @@ consteval auto lifetimes() {
       if (n > (std::numeric_limits<std::size_t>::max)() / sizeof(float))
         arena::detail::SONIC_ARENA_SIZE_OVERFLOW();
       slot.bytes = n * sizeof(float);
-      if (!Reuse) slot.last_use = Model.size;
     }
     const std::size_t read = step.materialized() ? i : slot.last_use;
     for (int j = 0; j < step.count; ++j) {
@@ -116,7 +115,7 @@ struct program {
   static constexpr std::size_t copies = workers ? workers : 1;
   static_assert(stride <= (std::numeric_limits<std::size_t>::max)() / copies, "SONIC_ARENA_SIZE_OVERFLOW");
   static constexpr std::size_t extra = copies * stride;
-  static constexpr auto memory = arena::plan<Limit, Sizes...>(detail::lifetimes<Model, Reuse>(), extra);
+  static constexpr auto memory = arena::plan<Limit, Sizes...>(detail::lifetimes<Model, Reuse>(), extra, Reuse);
 };
 
 namespace detail {

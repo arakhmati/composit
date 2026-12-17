@@ -61,58 +61,81 @@ struct node {
   int reuse_from = -1;
 };
 
-template <std::size_t MemoryLimitBytes, std::size_t... Sizes, std::size_t N>
-consteval layout<N> plan(const std::array<node, N>& nodes, std::size_t extra_bytes) {
-  // Slot zero denotes external storage. Each release list starts on the first
-  // step after the inclusive last use, so an output never overwrites an input.
-  std::size_t capacity[N + 1]{}, release_head[N + 1]{}, release_next[N + 1]{};
-  std::size_t free_slots[N + 1]{}, slot_for[N + 1]{};
-  std::size_t slot_count = 0, free_count = 0;
-  for (std::size_t i = 0; i < N; ++i) {
-    for (auto slot = release_head[i]; slot; slot = release_next[slot]) {
-      free_slots[free_count++] = slot;
-    }
-    if (nodes[i].reuse_from >= 0) {
-      slot_for[i] = slot_for[nodes[i].reuse_from];
-      continue;
-    }
-    if (nodes[i].bytes == 0) continue;
+namespace detail {
 
-    const auto needed = detail::align(nodes[i].bytes);
-    std::size_t slot;
-    if (free_count == 0) {
-      slot = ++slot_count;
-    } else {
-      // Prefer the smallest fit. Otherwise grow the largest available slot.
-      std::size_t best = 0;
-      for (std::size_t j = 1; j < free_count; ++j) {
-        const auto current = capacity[free_slots[best]];
-        if (current == needed) break;
-        const auto candidate = capacity[free_slots[j]];
-        if (current < needed ? candidate > current : (candidate >= needed && candidate < current)) {
-          best = j;
-        }
-      }
-      slot = free_slots[best];
-      free_slots[best] = free_slots[--free_count];
-    }
-    if (capacity[slot] < needed) capacity[slot] = needed;
-    slot_for[i] = slot;
-    if (nodes[i].last_use < N) {
-      const auto release = nodes[i].last_use + 1;
-      release_next[slot] = release_head[release];
-      release_head[release] = slot;
-    }
-  }
+// Place each live range in the first aligned gap large enough for it. Ranges
+// that never coexist can overlap partially, including across old boundaries.
+struct range {
+  std::size_t start, finish, bytes;
+  std::size_t offset{}, next{};
+};
 
-  // Compute physical offsets only once all slot capacities are final.
+template <std::size_t N>
+consteval layout<N> pack(std::array<range, N> ranges, std::size_t count, bool largest_first) {
+  std::sort(ranges.begin(), ranges.begin() + count, [=](const range& a, const range& b) {
+    const auto left = largest_first ? a.bytes : a.finish;
+    const auto right = largest_first ? b.bytes : b.finish;
+    return left != right ? left > right : a.start < b.start;
+  });
+
   layout<N> result;
-  std::size_t slot_offset[N + 1]{};
-  for (std::size_t slot = 1; slot <= slot_count; ++slot) {
-    slot_offset[slot] = result.scratch_offset;
-    result.scratch_offset = detail::add(result.scratch_offset, capacity[slot]);
+  // The placed ranges form a list sorted by address. A range remains live
+  // through its final read, including when that read produces a new tensor.
+  std::size_t head = count;
+  for (std::size_t i = 0; i < count; ++i) {
+    auto& r = ranges[i];
+    for (auto* link = &head; *link != count;) {
+      auto& other = ranges[*link];
+      // In reverse order a range that starts after this one finishes
+      // cannot overlap any future placement. Retire it permanently.
+      if (!largest_first && r.finish < other.start) {
+        *link = other.next;
+        continue;
+      }
+      if (other.offset >= r.offset && other.offset - r.offset >= r.bytes) break;
+      if (other.finish >= r.start && r.finish >= other.start)
+        r.offset = std::max(r.offset, other.offset + other.bytes);
+      link = &other.next;
+    }
+    auto* link = &head;
+    while (*link != count && ranges[*link].offset < r.offset) link = &ranges[*link].next;
+    r.next = *link;
+    *link = i;
+    result.offsets[r.start] = r.offset;
+    result.scratch_offset = std::max(result.scratch_offset, add(r.offset, r.bytes));
   }
-  for (std::size_t i = 0; i < N; ++i) result.offsets[i] = slot_offset[slot_for[i]];
+  return result;
+}
+
+}  // namespace detail
+
+template <std::size_t MemoryLimitBytes, std::size_t... Sizes, std::size_t N>
+consteval layout<N> plan(const std::array<node, N>& nodes, std::size_t extra_bytes, bool reuse = true) {
+  std::array<detail::range, N> ranges{};
+  std::size_t count = 0;
+  layout<N> result;
+  for (std::size_t i = 0; i < N; ++i) {
+    if (!nodes[i].bytes || nodes[i].reuse_from >= 0) continue;
+    const auto bytes = detail::align(nodes[i].bytes);
+    if (!reuse) {
+      // The no-reuse mode pins all intermediate buffers for the full forward.
+      result.offsets[i] = result.scratch_offset;
+      result.scratch_offset = detail::add(result.scratch_offset, bytes);
+    } else {
+      ranges[count++] = {i, nodes[i].last_use, bytes};
+    }
+  }
+  if (count) {
+    result = detail::pack(ranges, count, false);
+    // Largest-first can compare every pair of ranges. Bound this optional
+    // search so long graphs fit the compiler's constant evaluation budget.
+    if (count <= 256) {
+      const auto largest = detail::pack(ranges, count, true);
+      if (largest.scratch_offset < result.scratch_offset) result = largest;
+    }
+    for (std::size_t i = 0; i < N; ++i)
+      if (nodes[i].reuse_from >= 0) result.offsets[i] = result.offsets[nodes[i].reuse_from];
+  }
   result.required_bytes = detail::add(result.scratch_offset, detail::align(extra_bytes));
   detail::select_capacity<MemoryLimitBytes, Sizes...>(result);
   return result;

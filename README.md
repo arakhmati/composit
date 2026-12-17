@@ -496,8 +496,12 @@ The forward performs no graph traversal or scheduling.
 The [arena planner](src/extensions/sonic/include/sonic/arena.hpp) computes
 the last reader of each stored tensor. It follows reshape views and deferred
 expressions to the kernel that reads the original data. Temporary slots
-can be reused after that kernel finishes. The compiler includes the largest
-specialized worker scratch type and fixes all offsets in the same compilation.
+can be reused after that kernel finishes, even if the next tensor only
+needs part of a slot. The compiler places tensor lifetimes in reverse order
+of their final read. For up to 256 temporaries it also tries largest first
+and chooses the smaller layout. The limit bounds the cost of the second
+search during compilation. The compiler includes specialized worker scratch
+and fixes all offsets in the same compilation.
 
 `mosaic.compile_graph` returns the loaded code, prepared weights and exact
 arena requirement. `bind()` allocates the arena once. You can instead attach
@@ -555,8 +559,7 @@ At its last use, a same-shaped temporary can become the destination for a
 pointwise operation or softmax. The compiler keeps shared tensors available
 for later readers and writes requested values to the caller's output
 buffers. A reshape can use its producer's storage. Operations on smaller
-intermediate shapes stay separate
-to avoid repeating work across a broadcast. Inspect `program.plan[var.node]`
+intermediate shapes stay separate to avoid repeating work across a broadcast. Inspect `program.plan[var.node]`
 to see the compiler's choice for any original node. Values include `input`,
 `view`, `inline`, and the name of the kernel that produces a stored result.
 
