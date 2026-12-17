@@ -89,3 +89,58 @@ def test_frozen_winograd_filter(tmp_path, threads, fused):
         np.testing.assert_allclose(run(), expected.permute(0, 2, 3, 1).numpy(), rtol=1e-5, atol=5e-6, strict=True)
         x *= -1
         bias *= -1
+
+
+@pytest.mark.parametrize("with_bias, threads", [(True, 3), (False, 1)])
+def test_upsampling_into_winograd(tmp_path, with_bias, threads):
+    # Odd input dimensions, two batches and a partial final tile exercise
+    # the edges of the compact 3x3 transform.
+    rng = np.random.default_rng(229)
+    x = rng.standard_normal((2, 23, 45, 128), dtype=np.float32) * 0.3
+    weight = cnp.asarray(rng.standard_normal((128, 3, 3, 128), dtype=np.float32) * 0.01)
+    expanded = interpolate(cnp.asarray(x), channels_last=True)
+    result = cnp.nn.convolution(expanded, weight, channels_last=True, padding=(1, 1))
+    if with_bias:
+        result = result + cnp.asarray(rng.standard_normal(128, dtype=np.float32))
+    options = dict(constants=[weight], backend="sonic", output_path=tmp_path, num_threads=threads)
+    run = mosaic.compile(result, **options)
+    assert run.plan[expanded.node] == "inline"
+    assert run.plan[result.node] == "convolution"
+
+    if with_bias:
+        # An explicit result has to remain visible even with fusion enabled.
+        baseline = mosaic.compile(result, expanded, **options)
+        expected, enlarged = baseline()
+        np.testing.assert_array_equal(enlarged, x.repeat(2, axis=1).repeat(2, axis=2), strict=True)
+    else:
+        baseline = mosaic.compile(result, fuse_kernels=False, **options)
+        expected = baseline()
+        assert run.required_bytes + expected.nbytes <= baseline.required_bytes
+    assert baseline.plan[expanded.node] != "inline"
+    assert run.required_bytes < baseline.required_bytes
+    np.testing.assert_array_equal(run(), expected, strict=True)
+
+
+def test_shared_frozen_filter_panels(tmp_path):
+    # Two convolutions with different strides share one immutable panel table.
+    # No worker needs a private copy, even with parallel dispatch.
+    rng = np.random.default_rng(230)
+    x = rng.integers(-3, 4, size=(1, 21, 19, 32)).astype(np.float32)
+    filters = rng.integers(-3, 4, size=(64, 3, 3, 32)).astype(np.float32)
+    a, weight = cnp.asarray(x), cnp.asarray(filters)
+    dense = cnp.nn.convolution(a, weight, channels_last=True, padding=(1, 1))
+    sparse = cnp.nn.convolution(a, weight, channels_last=True, padding=(1, 1), strides=(2, 2))
+    bias = np.arange(64, dtype=np.float32)
+    options = dict(constants=[weight], backend="sonic", output_path=tmp_path, num_threads=3)
+    run = mosaic.compile(dense + cnp.asarray(bias), sparse, memory_limit_bytes=0, **options)
+    assert run.required_bytes == 0
+    # Keep the original OHWI layout if the filter itself is requested.
+    baseline = mosaic.compile(dense, weight, **options)
+    assert baseline.required_bytes > 0
+    original = filters.copy()
+    filters.fill(0)
+    expected, returned = baseline()
+    np.testing.assert_array_equal(returned, original, strict=True)
+    actual, strided = run()
+    np.testing.assert_array_equal(actual, expected + bias, strict=True)
+    np.testing.assert_array_equal(strided, expected[:, ::2, ::2], strict=True)

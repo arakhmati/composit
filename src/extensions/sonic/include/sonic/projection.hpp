@@ -30,27 +30,37 @@ struct weight_panel {
   typename simd::fp32<lanes>::value values[K][vectors];
 };
 
+// Reinterpret the product as [batch, rows, heads, width] and swap its
+// middle axes. The default layout reduces to the identity at compile time.
+struct output_layout {
+  std::size_t rows = 1, heads = 1, width = 1;
+
+  constexpr std::size_t operator()(std::size_t index) const {
+    const auto row = index / (width * heads);
+    const auto head = index / width % heads;
+    return ((row / rows * heads + head) * rows + row % rows) * width + index % width;
+  }
+};
+
 // Project contiguous rows into caller-owned storage. Each output tile stays
 // local through the full dot product, bias addition and optional activation.
 template <std::size_t Rows, std::size_t K, std::size_t N, bool AddBias, activation Act, bool Pack,
-          std::size_t PackedColumns = 0>
+          std::size_t PackedColumns = 0, output_layout Layout = {}>
 void project(const float* source, const float* weights, const float* bias, float* destination,
              weight_panel<K, N>* panel, std::size_t first_column = 0,
-             std::size_t last_column = weight_panel<K, N>::full) {
+             std::size_t last_column = weight_panel<K, N>::full, std::size_t first_row = 0) {
   using lazy_computation::as_lazy_computation;
   using shape::shape_t;
   using Panel = weight_panel<K, N>;
   const auto input = as_lazy_computation<float, shape_t<Rows, K>>(source)();
   auto table = as_lazy_computation<float, shape_t<K, N>>(weights)();
   auto offsets = as_lazy_computation<float, shape_t<N>>(bias)();
-  auto output = as_lazy_computation<float, shape_t<Rows, N>>(destination)();
 
   auto tiles = [&]<int Lanes, int Vectors>(std::size_t begin, std::size_t end) {
     using Compute = simd::fp32<Lanes>;
     using Value = typename Compute::value;
-    // Reserve 24 accumulators on AVX-512, 8 on AVX2. The scalar tail has
-    // up to seven columns, so avoid expanding its row count.
-    constexpr std::size_t Height = Lanes == 16 ? 12 : Lanes == 8 ? 4 : 2;
+    // Fewer concurrent row streams reduce cache conflicts for deep products.
+    constexpr std::size_t Height = Lanes == 16 ? (K >= 2048 ? 8 : 12) : Lanes == 8 ? 4 : 2;
     static_assert(!PackedColumns || (!Pack && N % PackedColumns == 0 && PackedColumns % (Lanes * Vectors) == 0));
     for (std::size_t col = begin; col < end; col += Lanes * Vectors) {
       // Large dynamic tables use worker-local scratch. A frozen table
@@ -88,7 +98,7 @@ void project(const float* source, const float* weights, const float* bias, float
             if constexpr (AddBias) value += Compute::load(&offsets[column]);
             if constexpr (Act == activation::relu) value = Compute::relu(value);
             if constexpr (Act == activation::gelu) value = pointwise::gelu(value);
-            Compute::store(&output[(row + i) * N + column], value);
+            Compute::store(destination + Layout((first_row + row + i) * N + column), value);
           });
         });
       };

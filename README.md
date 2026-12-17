@@ -23,7 +23,7 @@ python -c "import composit as cnp; print(cnp.evaluate(cnp.ones((2, 3))))"
 ```
 
 Install Graphviz and put its `bin` directory on PATH to render graphs.
-For both Mosaic CPU backends, install MSYS2's UCRT64 GCC package
+For both Mosaic CPU backends, install MSYS2's UCRT64 GCC package (GCC 14 or newer)
 (`pacman -S mingw-w64-ucrt-x86_64-gcc` in the UCRT64 shell) and add
 `C:\msys64\ucrt64\bin` to the Windows PATH. Run Python from PowerShell,
 using the standard Windows Python interpreter. `CXX` can select an alternative
@@ -38,9 +38,14 @@ Mosaic requires an x86-64 processor with AVX2 and FMA.
 
 ## Ubuntu/Linux
 
-Install Python 3.15 and pipx first, then run:
+Install Python 3.15 and pipx first. The native builds require C++26. On
+Ubuntu 24.04, set `CXX` to `g++-14` before installation and in subsequent
+shells that build the package or run Mosaic. The installer adds that compiler
+alongside the system default. If `g++` is already GCC 14 or newer,
+you can omit the export.
 
 ```bash
+export CXX=g++-14
 pipx install --python python3.15 poetry==2.5.3
 ./install.sh
 ```
@@ -379,8 +384,8 @@ unsupported.
 ## `mosaic`
 
 Mosaic compiles fixed-shape Composit graphs to native x86 kernels. It needs
-an AVX2/FMA CPU and a C++20 compiler (`g++` by default, configurable with
-`CXX`). The model zoo uses float32 tensors and int64 embedding indices.
+an AVX2/FMA CPU and GCC 14 or newer (`g++` by default, configurable with
+`CXX`). Both backends compile with `-std=c++26`. The model zoo uses float32 tensors and int64 embedding indices.
 On CPUs with AVX-512, Mosaic uses wider vectors for suitable convolutions
 and matrix products. Contiguous GELU uses the vector error function from
 glibc when available and a scalar implementation elsewhere.
@@ -486,7 +491,12 @@ array. Changing values needs no rebuild. Compile a new graph for new shapes.
 ### Compile a Sonic graph and reuse its arena
 
 Python validates the operations and emits the whole fixed-shape model as
-one C++20 [lazy expression graph](src/extensions/sonic/include/sonic/graph.hpp).
+one C++26 [lazy expression graph](src/extensions/sonic/include/sonic/graph.hpp).
+The compiler sees typed operations and fixed dimensions. Sonic uses
+saturating arithmetic to check tensor sizes and estimate kernel work,
+and computed `static_assert` messages to report memory requirements.
+A compiler that lacks these features fails the build.
+
 Each node refers to its operands by ID, so shared subexpressions appear once.
 The [`consteval` constructor](src/extensions/sonic/include/sonic/fusion.hpp)
 chooses which expressions to evaluate together and which tensors to store.
@@ -498,10 +508,11 @@ the last reader of each stored tensor. It follows reshape views and deferred
 expressions to the kernel that reads the original data. Temporary slots
 can be reused after that kernel finishes, even if the next tensor only
 needs part of a slot. The compiler places tensor lifetimes in reverse order
-of their final read. For up to 256 temporaries it also tries largest first
-and chooses the smaller layout. The limit bounds the cost of the second
-search during compilation. The compiler includes specialized worker scratch
-and fixes all offsets in the same compilation.
+of their final read. When the layout already reaches the lower bound from
+simultaneously live tensors, the search stops. Otherwise, for up to 256
+temporaries, Sonic also tries largest first and chooses the smaller layout.
+The compiler includes specialized worker scratch and fixes all offsets in
+the same compilation.
 
 `mosaic.compile_graph` returns the loaded code, prepared weights and exact
 arena requirement. `bind()` allocates the arena once. You can instead attach
@@ -535,6 +546,11 @@ capacities in bytes. The compiler chooses the first fit and rounds it up to
 failed native allocation raises `MemoryError`. `mosaic.compile` combines
 compilation and binding, so these failures occur before the first forward.
 
+The compiler includes the required arena size in a budget error.
+For example, a 65,536-byte limit on a graph that needs 65,600 bytes
+produces `MemoryError: Sonic arena requires 65600 bytes, but the limit is
+65536 bytes`.
+
 The native `run_model` receives the arena, input, weight and output pointer
 tables, and a worker pool. Python checks live inputs and prepares the caller's
 output buffers. All forward operations run in C++.
@@ -546,7 +562,10 @@ assigns buffers. For example, `cnp.nn.relu(x @ weight + bias)` can compute
 the dot products, add a channel bias and apply ReLU in one kernel. The
 matrix product and biased result need no separate full-size arrays.
 Sonic also folds GELU into linear projections and a channel bias into
-channels-last convolutions.
+channels-last convolutions. For attention, a projection can write directly
+in head order when the reshape and transpose are private to the operation
+and the head width is a multiple of 16. This also works for the reverse
+transpose after the batched attention product.
 
 A single-use chain of elementwise operations can feed a reduction or
 softmax directly. For example, `cnp.sum((x + b) * (x + b), axis=-1)` computes
@@ -556,8 +575,8 @@ row maximum, using the output row as scratch. Broadcast operands use zero
 strides along repeated dimensions.
 
 At its last use, a same-shaped temporary can become the destination for a
-pointwise operation or softmax. The compiler keeps shared tensors available
-for later readers and writes requested values to the caller's output
+pointwise operation, softmax or normalization. The compiler keeps shared
+tensors available for later readers and writes requested values to the caller's output
 buffers. A reshape can use its producer's storage. Operations on smaller
 intermediate shapes stay separate to avoid repeating work across a broadcast. Inspect `program.plan[var.node]`
 to see the compiler's choice for any original node. Values include `input`,
@@ -589,6 +608,13 @@ It stores 16 coefficients per input/output channel pair instead of nine.
 Each 2×2 output tile then takes 16 products per channel pair instead of
 36. The transform changes FP32 summation order. Odd spatial dimensions,
 filters with other uses and dynamic filters keep the direct convolution.
+When a private nearest-neighbor 2× upsampling feeds Winograd, the kernel
+reads the original pixels directly. Duplicate samples cancel seven of the
+16 transform planes, leaving nine products and no expanded image buffer.
+
+Eligible 1×1 and small spatial convolutions pack frozen filters once into
+panels shared by the workers. If a filter is requested as an output or
+another operation needs the original layout, it stays in its original order.
 
 Sonic accepts contiguous FP32 tensors and int64 embedding indices. It
 supports all four model zoo graphs below. Custom tile schemes are specific

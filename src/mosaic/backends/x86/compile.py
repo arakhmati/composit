@@ -1,5 +1,6 @@
 import os
 import pathlib
+import re
 import subprocess
 from typing import Collection
 from pathlib import Path
@@ -7,7 +8,7 @@ from pathlib import Path
 from loguru import logger
 
 FLAGS = [
-    "-std=c++2a",
+    "-std=c++26",
     "-O3",
     "-march=native",
     "-fno-exceptions",
@@ -75,8 +76,19 @@ def compile_source_file_to_object_file(
     logger.info(f"Compile Source Code to Object File: \"{' '.join(command)}\"")
     result = subprocess.run(command, stderr=subprocess.PIPE, text=True, errors="replace")
     if result.returncode:
-        if "SONIC_MEMORY_BUDGET_EXCEEDED" in result.stderr or "SONIC_ARENA_SIZE_OVERFLOW" in result.stderr:
+        if "SONIC_MEMORY_BUDGET_EXCEEDED" in result.stderr:
+            match = re.search(
+                r"SONIC_MEMORY_BUDGET_EXCEEDED required=(\d+) (?:limit=(\d+)|no_matching_candidate)", result.stderr
+            )
+            if match:
+                required, limit = match.groups()
+                reason = f"the limit is {limit} bytes" if limit else "no candidate fits within the memory limit"
+                raise MemoryError(f"Sonic arena requires {required} bytes, but {reason}")
             raise MemoryError("Sonic arena does not fit the requested memory budget or sizes")
+        # GCC may quote the source line of a static_assert whose condition
+        # failed to compile. Only a diagnostic for overflow is a budget error.
+        if re.search(r"error:.*SONIC_ARENA_SIZE_OVERFLOW", result.stderr):
+            raise MemoryError("Sonic arena size overflow")
         logger.error(result.stderr)
         result.check_returncode()
 

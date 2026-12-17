@@ -1,4 +1,4 @@
-"""Serialize a Composit DAG as a single C++20 Sonic lazy model."""
+"""Serialize a Composit DAG as a single lazy Sonic model in C++."""
 
 from operator import index
 from pathlib import Path
@@ -91,11 +91,10 @@ def generate(graph, outputs, frozen, threads, reuse, fuse, options):
             input_slot,
             weight_slot,
             attributes["dtypes"][0] == np.int64,
-            "initializer" in attributes,
-            *window,
         )
-        args = ", ".join(str(int(x)) for x in fields)
-        nodes.append(f'{{"{class_name(op)}", {ids}, {_values(shape)}, {axes}, {args}}}')
+        packing = attributes.get("packing", "plain")
+        args = ", ".join([*(str(int(x)) for x in fields), f"Packing::{packing}", *map(str, window)])
+        nodes.append(f"{{Op::{class_name(op)}, {ids}, {_values(shape)}, {axes}, {args}}}")
 
     node_table = ",\n    ".join(nodes)
     results = _values(position[node] for node in outputs)
@@ -105,6 +104,8 @@ def generate(graph, outputs, frozen, threads, reuse, fuse, options):
 #include <sonic/graph.hpp>
 
 {helpers}
+using sonic::graph::Op;
+using sonic::graph::Packing;
 constexpr sonic::graph::Node expressions[] = {{
     {node_table}
 }};
@@ -121,7 +122,7 @@ extern "C" int sonic_workers() {{ return Program::workers; }}
 extern "C" const char* const* sonic_plan() {{
     static constexpr auto methods = [] {{
         std::array<const char*, model.size> result{{}};
-        for (int i = 0; i < model.size; ++i) result[i] = model.steps[i].method.data();
+        for (int i = 0; i < model.size; ++i) result[i] = sonic::graph::name(model.steps[i].method);
         return result;
     }}();
     return methods.data();

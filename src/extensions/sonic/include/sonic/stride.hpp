@@ -25,17 +25,10 @@ constexpr auto compute_stride(const sonic::shape::shape_t<Dimension, Dimensions.
   return sonic::metaprogramming::merge(outer_stride, inner_stride);
 }
 
-constexpr auto compute_flat_index(const stride_t<>&, const std::tuple<>&) {
-  return 0;
-}
-
-template <std::size_t Dimension, std::size_t... Dimensions, typename Index, typename... Indices>
-constexpr auto compute_flat_index(const stride_t<Dimension, Dimensions...>&,
-                                  const std::tuple<Index, Indices...>& indices) {
-  static_assert(sizeof...(Dimensions) == sizeof...(Indices));
-  auto flat_index = std::get<0>(indices) * Dimension +
-                    compute_flat_index(stride_t<Dimensions...>{}, sonic::metaprogramming::rest(indices));
-  return flat_index;
+template <std::size_t... Strides, typename... Indices>
+constexpr auto compute_flat_index(const stride_t<Strides...>&, const std::tuple<Indices...>& indices) {
+  static_assert(sizeof...(Strides) == sizeof...(Indices));
+  return std::apply([](auto... index) { return (0 + ... + (index * Strides)); }, indices);
 }
 
 }  // namespace stride

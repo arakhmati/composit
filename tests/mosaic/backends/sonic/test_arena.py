@@ -17,12 +17,16 @@ def test_arena_limit_and_first_fit(tmp_path):
     output = (x + x) + x
     options = dict(backend="sonic", output_path=tmp_path, fuse_kernels=False)
     sizes = (64 * 1024, 1024 * 1024, 2 * 1024 * 1024)
-    with pytest.raises(MemoryError):
+    with pytest.raises(MemoryError) as small:
         mosaic.compile(output, memory_limit_bytes=sizes[0], **options)
-    with pytest.raises(MemoryError):
+    with pytest.raises(MemoryError) as zero:
         mosaic.compile(output, memory_limit_bytes=0, **options)
-    with pytest.raises(MemoryError):
+    with pytest.raises(MemoryError) as candidates:
         mosaic.compile(output, arena_sizes=(0, sizes[0]), **options)
+    # 16,385 floats occupy 65,600 bytes after cache line alignment.
+    assert "65600 bytes, but the limit is 65536 bytes" in str(small.value)
+    assert "65600 bytes, but the limit is 0 bytes" in str(zero.value)
+    assert "65600 bytes, but no candidate fits" in str(candidates.value)
 
     run = mosaic.compile(output, arena_sizes=sizes, **options)
     assert sizes[0] < run.required_bytes <= sizes[1]
@@ -127,7 +131,7 @@ def test_zero_arena_for_external_views(tmp_path):
 
 
 def test_compile_time_range_placement():
-    # The two graphs favor different placement orders. Check the budget and
+    # The graphs favor different placement orders. Check the budget and
     # prove that every pair of overlapping lifetimes has disjoint addresses.
     source = """
 #include <sonic/arena.hpp>
@@ -146,6 +150,9 @@ consteval bool fits(std::array<sonic::arena::node, 7> nodes) {
 
 static_assert(fits<11>({{{1,4}, {4,5}, {4,3}, {2,5}, {3,5}}}));
 static_assert(fits<6>({{{3,1}, {2,2}, {2,4}, {3,4}, {1,6}}}));
+// Two disjoint lifetimes start at address zero. Keep their successors
+// sorted even when a scan passes a range that does not block placement.
+static_assert(fits<8>({{{4,1}, {3,3}, {1,4}, {3,4}, {2,5}}}));
 
 constexpr auto chain = [] {
     std::array<sonic::arena::node, 1000> nodes{};
@@ -155,7 +162,7 @@ constexpr auto chain = [] {
 static_assert(sonic::arena::plan<128>(chain, 0).required_bytes == 128);
 """
     subprocess.run(
-        [os.environ.get("CXX", "g++"), "-std=c++20", "-I", INCLUDE_DIR, "-x", "c++", "-fsyntax-only", "-"],
+        [os.environ.get("CXX", "g++"), "-std=c++26", "-I", INCLUDE_DIR, "-x", "c++", "-fsyntax-only", "-"],
         input=source,
         text=True,
         check=True,

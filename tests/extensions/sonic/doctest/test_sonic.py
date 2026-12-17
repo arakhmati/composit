@@ -9,9 +9,8 @@ INCLUDE_DIR = pathlib.Path(".") / "src" / "extensions" / "sonic" / "include"
 
 INCLUDES = ["-I", INCLUDE_DIR, "-I", TEST_DIR]
 FLAGS = [
-    "-std=c++2a",
+    "-std=c++26",
     "-O3",
-    "-fconcepts",
     "-fPIC",
     "-march=native",
     "-mavx2",
@@ -34,7 +33,7 @@ CPP_FILES = sorted(TEST_DIR.glob("**/test_*.cpp"))
 @pytest.mark.parametrize("cpp_file_name", CPP_FILES)
 def test(tmp_path, cpp_file_name):
     executable = tmp_path / cpp_file_name.stem
-    compilation_command = ["g++", cpp_file_name, *INCLUDES, *FLAGS, "-o", executable]
+    compilation_command = [os.environ.get("CXX", "g++"), cpp_file_name, *INCLUDES, *FLAGS, "-o", executable]
 
     if "opencl" in str(cpp_file_name) and not int(os.environ.get("SONIC_USE_OPENCL", 1)):
         pytest.skip("Skipping tests that use OpenCL")

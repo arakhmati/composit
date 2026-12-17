@@ -22,7 +22,7 @@ def build_library(directory):
     subprocess.run(
         [
             os.environ.get("CXX", "g++"),
-            "-std=c++20",
+            "-std=c++26",
             "-O2",
             "-fPIC",
             "-shared",

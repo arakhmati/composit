@@ -38,7 +38,9 @@ jobs:
         run: '"${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append'
       - name: Install Linux tools
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y g++ graphviz
+        run: |
+          sudo apt-get update && sudo apt-get install -y g++-14 graphviz
+          echo "CXX=g++-14" >> "$GITHUB_ENV"
       - name: Install Graphviz on Windows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -69,6 +71,8 @@ jobs:
           )
           print(result.stdout)
           if result.returncode:
-              tail = result.stdout[-3500:].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              first_error = next((line for line in result.stdout.splitlines() if ": error:" in line), "")
+              details = first_error[:1000] + "\n" + result.stdout[-3500:]
+              tail = details.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
               print(f"::error::Native tests exited with code {result.returncode}%0A{tail}")
               sys.exit(1)

@@ -14,6 +14,10 @@ done
 
 sudo apt-get update
 sudo apt-get install -y build-essential git graphviz
+# Ubuntu 24.04 defaults to GCC 13. Leave system compiler alternatives alone.
+if [[ "${CXX:-}" == "g++-14" ]] || [[ -z "${CXX:-}" && "$(g++ -dumpversion)" -lt 14 ]]; then
+    sudo apt-get install -y g++-14
+fi
 # CPU setup needs no GPU driver. Install a vendor driver separately if needed.
 if [ "$opencl" = 1 ]; then
     sudo apt-get install -y ocl-icd-opencl-dev

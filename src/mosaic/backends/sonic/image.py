@@ -48,20 +48,26 @@ def mark_frozen_filters(graph, frozen, outputs):
     from composit.introspection import class_name
     from composit.numpy.core import get_operands
 
-    def compatible(weight, node):
+    def convolution_only(weight, node):
         attributes = graph.nodes[node]
         op = attributes["operation"]
         if class_name(op) != "convolution" or not op.channels_last:
             return False
         operands = tuple(n for n, _ in get_operands(graph, node))
-        if operands[1] != weight or operands.count(weight) != 1:
-            return False
+        return operands[1] == weight and operands.count(weight) == 1
+
+    def winograd(node, channels):
+        attributes = graph.nodes[node]
+        op = attributes["operation"]
         if _pair(getattr(op, "strides", None), 1) != (1, 1) or _pair(getattr(op, "padding", None), 0) != (1, 1):
             return False
         n, h, w, oc = attributes["shapes"][0]
-        channels = graph.nodes[weight]["shapes"][0][-1]
         # The specialized kernel uses 32-bit indices for the image offsets.
         return h * w >= 4096 and h % 2 == w % 2 == 0 and n * h * w * max(channels, oc) < 2**31
+
+    def small_image(node):
+        _, h, w, _ = graph.nodes[node]["shapes"][0]
+        return h * w < 4096
 
     for node in frozen - outputs:
         if node not in graph:
@@ -70,23 +76,32 @@ def mark_frozen_filters(graph, frozen, outputs):
         if len(shape) != 4:
             continue
         oc, kh, kw, channels = shape
-        if kh != 3 or kw != 3 or channels % 128 or oc % 128 or max(channels, oc) > 512:
-            continue
         consumers = graph.succ[node]
-        if consumers and all(compatible(node, consumer) for consumer in consumers):
+        if not consumers or not all(convolution_only(node, consumer) for consumer in consumers):
+            continue
+        transformable = kh == kw == 3 and channels % 128 == oc % 128 == 0 and max(channels, oc) <= 512
+        if transformable and all(winograd(c, channels) for c in consumers):
             graph = graph.add_node(
-                node, storage_shape=(16, oc, channels), initializer=f"sonic_winograd_{channels}_{oc}"
+                node,
+                packing="winograd",
+                storage_shape=(16, oc, channels),
+                initializer=f"sonic_winograd_{channels}_{oc}",
             )
+        elif oc % 8 == 0 and (kh == kw == 1 or all(map(small_image, consumers))):
+            # Large spatial kernels can require a different tile width.
+            graph = graph.add_node(node, packing="panels", initializer=f"sonic_filter_{oc}_{kh * kw * channels}")
     return graph
 
 
 def initializer(attributes):
     import codegen as c
 
-    oc, _, _, channels = attributes["shapes"][0]
+    oc, kh, kw, channels = attributes["shapes"][0]
     name = attributes["initializer"]
+    direct = attributes["packing"] == "panels"
+    header, dims = ("image", (oc, kh * kw * channels)) if direct else ("winograd", (channels, oc))
     code = f"""
 extern "C" void {name}(const float* input, float* output) {{
-    sonic::winograd::prepare<{channels}, {oc}>(input, output);
+    sonic::{header}::prepare<{dims[0]}, {dims[1]}>(input, output);
 }}"""
-    return c.Module(includes=[c.Include("sonic/winograd.hpp")], members=[c.Text(code)])
+    return c.Module(includes=[c.Include(f"sonic/{header}.hpp")], members=[c.Text(code)])

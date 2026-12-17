@@ -82,3 +82,24 @@ def test_reject_dropped_axes_and_repeated_affine_operands(tmp_path):
     scaled = centered / cnp.sqrt(cnp.mean(centered * centered, axis=-1, keepdims=True) + 1e-5) * scale
     graph = mosaic.compile_graph(first, scaled + scaled, output_path=tmp_path)
     assert "normalization" not in graph.plan.values()
+
+
+@pytest.mark.parametrize("keep_original", [False, True])
+def test_normalization_reuses_only_dead_data(tmp_path, keep_original):
+    rng = np.random.default_rng(238)
+    values = rng.standard_normal((128, 768), dtype=np.float32)
+    source = cnp.asarray(values)
+    data = source + source
+    scale = cnp.asarray(rng.standard_normal(768, dtype=np.float32))
+    bias = cnp.asarray(rng.standard_normal(768, dtype=np.float32))
+    norm = layer_norm(data, scale, bias)
+    # A residual read after normalization must still see the original data.
+    result = norm + data if keep_original else cnp.sum(norm, axis=-1)
+    budget = values.nbytes * (2 if keep_original else 1)
+    program = mosaic.compile_graph(result, output_path=tmp_path, memory_limit_bytes=budget, num_threads=3)
+    assert program.plan[norm.node] == "normalization"
+    assert program.required_bytes == budget
+    run = program.bind()
+    for _ in range(2):
+        np.testing.assert_allclose(run(), cnp.nn.evaluate(result), rtol=1e-5, atol=2e-5, strict=True)
+        values *= -1

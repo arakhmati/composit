@@ -1,10 +1,11 @@
 import glob
 import os
 import shutil
+from tempfile import TemporaryDirectory
+
 from setuptools.command.build_ext import build_ext
 from setuptools.dist import Distribution
 from setuptools import Extension
-
 
 pyimmer = Extension(
     name="pyimmer",
@@ -13,7 +14,7 @@ pyimmer = Extension(
     include_dirs=["vendor/immer/"],
     libraries=[],
     library_dirs=[],
-    extra_compile_args=["/O2", "/std:c++20"] if os.name == "nt" else ["-O3", "-std=c++2a"],
+    extra_compile_args=["/O2", "/std:c++latest", "/Zc:__cplusplus"] if os.name == "nt" else ["-O3", "-std=c++26"],
 )
 
 ext_modules = [pyimmer]
@@ -33,13 +34,13 @@ def build():
     cmd.ensure_finalized()
     cmd.run()
 
-    # Copy built extensions back to the project
+    # Never truncate a library mapped by a running Python process. Publish a
+    # complete file on the same filesystem so existing imports stay valid.
     for output in cmd.get_outputs():
         relative_extension = os.path.relpath(output, cmd.build_lib)
-        shutil.copyfile(output, relative_extension)
-        mode = os.stat(relative_extension).st_mode
-        mode |= (mode & 0o444) >> 2
-        os.chmod(relative_extension, mode)
+        with TemporaryDirectory(dir=os.path.dirname(relative_extension) or ".") as staging:
+            staged = shutil.copy(output, staging)
+            os.replace(staged, relative_extension)
 
 
 if __name__ == "__main__":
