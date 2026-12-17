@@ -28,10 +28,24 @@ def get_operands(graph, node):
     )
 
 
-@functoolz.memoize
+def _operation_key(operation):
+    # Generated operations are namedtuples, so equality alone ignores their type and field names.
+    attributes = operation._to_dict() if isinstance(operation, PClass) else operation._asdict()
+    return class_name(operation), frozenset(attributes.items())
+
+
+def _shape_cache_key(args, kwargs):
+    operation = args[0] if args else kwargs["operation"]
+    inputs = args[1] if len(args) > 1 else kwargs["input_shapes_and_dtypes"]
+    return _operation_key(operation), inputs
+
+
+@memoize(key=_shape_cache_key)
 def operation_shape_and_dtype(operation, input_shapes_and_dtypes):
     dummy_input_arrays = [np.zeros(input_shape, dtype=dtype) for input_shape, dtype in input_shapes_and_dtypes]
-    result = operation(*dummy_input_arrays)
+    # Zero placeholders can be outside the operation's domain. Only the shape and dtype matter here.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        result = operation(*dummy_input_arrays)
 
     if np.isscalar(result):
         result = np.asarray(result)
@@ -76,7 +90,7 @@ def preprocess_operands(*operands):
             return array
 
         operands[index] = create_input(
-            f"scalar_{operand}",
+            f"scalar_{operand}_{array.dtype}",
             initializer_callback,
             (),
             dtype,
@@ -85,15 +99,8 @@ def preprocess_operands(*operands):
 
 
 def compute_node_hash(operation, *operands):
-    if isinstance(operation, PClass):
-        operation_hash = tuple(operation._to_dict())
-    else:
-        operation_hash = operation._fields
-
-    operand_hashes = [(operand.name, operand.output_index) for operand in operands]
-    operand_hashes = tuple(operand_hashes)
-
-    return hash((operation_hash, operand_hashes))
+    operand_keys = tuple((operand.name, operand.output_index) for operand in operands)
+    return hash((_operation_key(operation), operand_keys))
 
 
 def create_from_numpy_compute_operation(
@@ -131,7 +138,14 @@ def create_from_numpy_compute_operation(
     return result
 
 
-@memoize
+def _numpy_operation_key(args, kwargs):
+    # Only the positions of tensor arguments affect the NumPy signature. Caching the
+    # tensors themselves would keep entire traced graphs and their weights alive.
+    signature = tuple(LazyTensor if isinstance(arg, LazyTensor) else arg for arg in args)
+    return signature, frozenset(kwargs.items())
+
+
+@memoize(key=_numpy_operation_key)
 def create_numpy_compute_operation(function_name, *args, **kwargs):
     numpy_function = getattr(np, function_name)
     if isinstance(numpy_function, np.ufunc):
