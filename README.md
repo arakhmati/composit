@@ -457,6 +457,8 @@ produces a callable in four steps.
 2. [Assign buffers](src/mosaic/backends/x86/passes/create_buffers.py).
    Mosaic allocates aligned storage and tracks the last use of each value.
    ReLU reads the product before another operation can reuse its buffer.
+   For each new tensor the planner chooses the smallest free buffer of the
+   same data type that fits. If necessary it grows the largest free buffer.
    Reshapes share storage with their inputs. Set `reuse_buffers=False` to
    keep separate temporaries.
 3. [Generate C++](src/mosaic/backends/x86/passes/generate_and_compile.py).
