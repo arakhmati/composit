@@ -9,7 +9,7 @@ import numpy as np
 import codegen as c
 from composit.introspection import class_name
 from mosaic.backends.x86.avx import float_vector_ops
-from mosaic.backends.x86.constants import AVX_SIZE, MEMORY_ALIGNMENT
+from mosaic.backends.x86.constants import AVX_SIZE
 from mosaic.backends.x86.kernel_name import create_kernel_name
 from mosaic.backends.x86.kernels.matrix_multiplication import mm256_reduce_add_ps
 from mosaic.tilelab.layout import DefaultLayout
@@ -71,7 +71,7 @@ def _schedule_convolution(loops, *, parallel):
     const bool by_channel = OH * OW < 4096 && OC % Group == 0 && Groups >= pool->size()
                             && reinterpret_cast<uintptr_t>(output) % 64 == 0;
     const int64_t tasks = by_channel ? Groups : N * OH;
-    mosaic_parallel_for(pool, tasks, [&](int64_t begin, int64_t end, [[maybe_unused]] MosaicScratch& scratch) {
+    mosaic_parallel_for(pool, tasks, [=](int64_t begin, int64_t end, [[maybe_unused]] MosaicScratch& scratch) {
         const int64_t oc_begin = by_channel ? begin * Group : 0;
         const int64_t oc_end = by_channel ? end * Group : OC;
         const int64_t row_begin = by_channel ? 0 : begin;
@@ -288,8 +288,8 @@ def generate_module(input_tile_configs, output_tile_config, input_dtypes, output
         raise ValueError(f"Expected {kind} output shape {expected}, got {output_tile_config.shape}")
 
     kernel_name = create_kernel_name("image", kind, *input_shapes, parameters)
-    input_type = c.Type("float").const().pointer().restrict().aligned(MEMORY_ALIGNMENT)
-    output_type = c.Type("float").pointer().restrict().aligned(MEMORY_ALIGNMENT)
+    input_type = c.Type("float").const().pointer().restrict()
+    output_type = c.Type("float").pointer().restrict()
     arguments = [c.variable(input_type, name) for name in inputs]
     arguments.append(c.variable(output_type, "output"))
     if parallel:

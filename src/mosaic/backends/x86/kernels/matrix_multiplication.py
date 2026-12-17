@@ -8,13 +8,13 @@ from mosaic.tilelab.layout import DefaultLayout, TransposedLayout
 
 from mosaic.tilelab.tile import AtomicTileConfig, TileConfig
 from mosaic.backends.x86.avx import _mm256_load_ps, _mm256_fmadd_ps, float_vector_ops
-from mosaic.backends.x86.constants import AVX_SIZE, MEMORY_ALIGNMENT
+from mosaic.backends.x86.constants import AVX_SIZE
 from mosaic.backends.x86.kernel_name import create_kernel_name
 
 OffsetType = Union[c.Variable, c.Expression]
 
-InputType = c.Type("float").const().pointer().restrict().aligned(MEMORY_ALIGNMENT)
-OutputType = c.Type("float").pointer().restrict().aligned(MEMORY_ALIGNMENT)
+InputType = c.Type("float").const().pointer().restrict()
+OutputType = c.Type("float").pointer().restrict()
 Vector256Type = c.Type("__m256")
 
 
@@ -215,7 +215,7 @@ def _contiguous_body(a_shape, b_shape, *, parallel=False):
             row_start, row_stop = f"begin * {height}", f"end * {height}"
 
     if count is not None:
-        body += f"\n    mosaic_parallel_for(pool, {count}, [&](int64_t begin, int64_t end, MosaicScratch&) {{"
+        body += f"\n    mosaic_parallel_for(pool, {count}, [=](int64_t begin, int64_t end, MosaicScratch&) {{"
     body += f"""
     for (int64_t batch = {batch_start}; batch < {batch_stop}; ++batch) {{
         const float* a = input_a_var + batch * M * K;

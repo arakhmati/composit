@@ -25,7 +25,11 @@ FLAGS = [
 ]
 
 
-if os.name != "nt":
+if os.name == "nt":
+    # Windows guarantees only 16-byte incoming stack alignment. Native workers
+    # also use wider AVX spill slots when invoked through the MinGW runtime.
+    FLAGS.append("-mstackrealign")
+else:
     FLAGS.append("-fPIC")
 
 
