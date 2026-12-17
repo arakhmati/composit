@@ -18,8 +18,7 @@ OutputType = c.Type("float").pointer().restrict().aligned(MEMORY_ALIGNMENT)
 Vector256Type = c.Type("__m256")
 
 
-mm256_reduce_add_ps = c.Lambda(
-    """ \
+mm256_reduce_add_ps = c.Lambda(""" \
 auto _mm256_reduce_add_ps = [](const auto& x) {
     /* ( x3+x7, x2+x6, x1+x5, x0+x4 ) */
     const __m128 x128 = _mm_add_ps(_mm256_extractf128_ps(x, 1), _mm256_castps256_ps128(x));
@@ -30,8 +29,7 @@ auto _mm256_reduce_add_ps = [](const auto& x) {
     /* Conversion to float is a no-op on x86-64 */
     return _mm_cvtss_f32(x32);
 };
-"""
-)
+""")
 
 
 def generate_module(

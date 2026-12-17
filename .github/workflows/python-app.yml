@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 jobs:
-  python311:
+  python315:
 
     runs-on: ubuntu-latest
 
@@ -21,16 +21,17 @@ jobs:
     - uses: actions/checkout@v4
     - uses: actions/setup-python@v5
       with:
-        python-version: '3.11'
+        python-version: '3.15'
     - name: Install native dependencies
       run: |
-        bash install_native_deps.sh
+        bash install_native_deps.sh -o
+        sudo apt-get install -y pocl-opencl-icd opencl-clhpp-headers
     - name: Install poetry
-      run: pipx install poetry==1.8.5
+      run: pipx install --python python3.15 poetry==2.5.3
     - uses: actions/setup-python@v5
       name: Install python dependencies
       with:
-        python-version: '3.11'
+        python-version: '3.15'
         cache: 'poetry'
     - run: poetry install
       env:
@@ -38,8 +39,14 @@ jobs:
     - run: poetry run black --check src tests
     - run: poetry run ruff .
     - name: Test with Pytest
+      env:
+        COMPOSIT_TEST_PRETRAINED: '1'
+        SONIC_USE_OPENCL: '1'
+        POCL_MAX_PTHREAD_COUNT: '2'
+        OMP_NUM_THREADS: '2'
+        OPENBLAS_NUM_THREADS: '2'
+        MKL_NUM_THREADS: '2'
       run: |
-        export SONIC_USE_OPENCL=0
         ulimit -s unlimited
         poetry run pytest
 

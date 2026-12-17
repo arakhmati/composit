@@ -119,72 +119,35 @@ def test_benchmark(benchmark, module, batch_size, m_size, k_size, n_size):
     benchmark(function)
 
 
-@pytest.mark.skip
-@pytest.mark.parametrize("batch_size", [1])
-def test_compare_frameworks(benchmark, batch_size):
+def test_compare_frameworks():
     import time
-    import matplotlib.pyplot as plt
+    from matplotlib.figure import Figure
 
-    framework_to_average_duration_per_shape = {
-        "torch": [],
-        "numpy": [],
-        "sonic": [],
-    }
-
-    for m_size, k_size, n_size in [
-        (1, 1, 1),
-        (8, 8, 8),
-        (16, 16, 16),
-        (32, 32, 32),
-        (64, 64, 64),
-        (128, 128, 128),
-        (256, 256, 256),
-        (512, 512, 512),
-        (768, 768, 768),
-        (1024, 1024, 1024),
-        (2048, 2048, 2048),
-        (4096, 4096, 4096),
-    ]:
-        weights = align_array(np.random.randn(k_size, n_size).astype(np.float32))
-        sonic_model = create_sonic_model(batch_size, m_size, k_size, n_size)
-
-        framework_to_durations = {
-            "torch": [],
-            "numpy": [],
-            "sonic": [],
-        }
-
-        def torch_function():
-            start = time.time_ns()
-            input_tensor = np.random.randn(batch_size, m_size, k_size).astype(np.float32)
-            torch_model(input_tensor, weights)
-            end = time.time_ns()
-            framework_to_durations["torch"].append(end - start)
-
-        def numpy_function():
-            start = time.time_ns()
-            input_tensor = np.random.randn(batch_size, m_size, k_size).astype(np.float32)
-            np_model(input_tensor, weights)
-            end = time.time_ns()
-            framework_to_durations["numpy"].append(end - start)
-
-        def sonic_function():
-            start = time.time_ns()
-            input_tensor = np.random.randn(batch_size, m_size, k_size).astype(np.float32)
-            sonic_model(input_tensor, weights)
-            end = time.time_ns()
-            framework_to_durations["sonic"].append(end - start)
-
+    rng = np.random.default_rng(0)
+    sizes = [1, 8, 16, 32, 64, 128, 256, 512, 768, 1024, 2048, 4096]
+    timings = {"torch": [], "numpy": [], "sonic": []}
+    for size in sizes:
+        # Small integers keep all products and sums exactly representable in float32.
+        weights = align_array(rng.integers(-3, 4, (size, size)).astype(np.float32))
+        models = {"torch": torch_model, "numpy": np_model, "sonic": create_sonic_model(1, size, size, size)}
+        durations = {name: [] for name in models}
         for _ in range(5):
-            torch_function()
-            numpy_function()
-            sonic_function()
+            inputs = align_array(rng.integers(-3, 4, (1, size, size)).astype(np.float32))
+            outputs = {}
+            for name, model in models.items():
+                start = time.perf_counter_ns()
+                outputs[name] = model(inputs, weights)
+                durations[name].append(time.perf_counter_ns() - start)
+            np.testing.assert_array_equal(outputs["torch"], outputs["numpy"])
+            np.testing.assert_array_equal(outputs["sonic"], outputs["numpy"])
 
-        for framework, average_duration_per_shape in framework_to_average_duration_per_shape.items():
-            durations = framework_to_durations[framework]
-            average_duration_per_shape.append(np.mean(durations))
+        for name in models:
+            timings[name].append(np.mean(durations[name]))
 
-    for framework, average_duration_per_shape in framework_to_average_duration_per_shape.items():
-        plt.plot(np.log(average_duration_per_shape), label=framework)
-    plt.legend()
-    plt.savefig("framework_matmul_comparison.png")
+    figure = Figure()
+    ax = figure.subplots()
+    for name, durations in timings.items():
+        ax.loglog(sizes, durations, label=name)
+    ax.set(xlabel="Matrix size", ylabel="Mean duration (ns)")
+    ax.legend()
+    figure.savefig(TEST_DIRECTORY / "test_output" / "framework_matmul_comparison.png")

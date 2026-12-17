@@ -19,12 +19,13 @@ def test_ndarray(np):
     assert array.shape == (5, 10)
 
 
-@pytest.mark.parametrize("np", [numpy, composit])
-def test_named_ndarray(np):
-    if np == numpy:
-        pytest.skip("current np library doesn't have ndarray")
-    array = np.ndarray((5, 10), name="activations")
-    assert array.shape == (5, 10)
+@pytest.mark.parametrize("dtype", [numpy.float64, numpy.int32])
+def test_named_ndarray(dtype):
+    reference = numpy.ndarray((5, 10), dtype=dtype)
+    array = composit.ndarray(reference.shape, dtype=dtype, name="activations")
+    assert array.name == "activations"
+    assert array.shape == reference.shape
+    assert array.dtype == reference.dtype
     assert len(array.graph) == 1
 
 

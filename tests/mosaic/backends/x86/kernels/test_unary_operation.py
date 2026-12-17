@@ -37,7 +37,7 @@ def run_torch(num_iterations, input_shape, operation: str):
     operation_to_torch_function = {
         "exp": torch.exp,
         "sqrt": torch.sqrt,
-        "gelu": torch.gelu,
+        "gelu": torch.nn.functional.gelu,
     }
     torch_function = operation_to_torch_function[operation]
 

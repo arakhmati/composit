@@ -7,6 +7,7 @@ import numpy as np
 from PIL import Image
 import torch
 from torchvision import transforms
+from torchvision.models import ResNet50_Weights, resnet50
 
 
 import composit as cnp
@@ -33,7 +34,7 @@ def load_image(url):
 
 @pytest.mark.parametrize("channels_last", [True])
 def test_torch_vs_composit(channels_last):
-    torch_model = torch.hub.load("pytorch/vision:v0.10.0", "resnet50", pretrained=True).eval()
+    torch_model = resnet50(weights=ResNet50_Weights.IMAGENET1K_V1).eval()
 
     image = load_image("https://github.com/pytorch/hub/raw/master/images/dog.jpg")
 

@@ -229,7 +229,7 @@ def wrap_as_operation():
         def wrapper(*operands, **klass_kwargs):
             klass_attributes = list(klass_kwargs.keys())
             klass = immutable(klass_attributes, name=compute_function.__name__)
-            klass.__call__ = partial(compute_function, **klass_kwargs)
+            klass.__call__ = staticmethod(partial(compute_function, **klass_kwargs))
             operation = klass(**klass_kwargs)
             return create_from_numpy_compute_operation(*operands, operation=operation)
 

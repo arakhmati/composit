@@ -3,5 +3,5 @@ import zlib
 
 
 def deterministic_hash(obj):
-    bytes = pickle.dumps(obj)
-    return zlib.adler32(bytes)
+    # Keep graph hashes stable across Python's change of default pickle protocol.
+    return zlib.adler32(pickle.dumps(obj, protocol=4))

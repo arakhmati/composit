@@ -22,7 +22,7 @@ def convert_parameters_to_numpy(model, channels_last):
         new_value = value.detach().numpy()
         if ("conv" in name and "weight" in name) and channels_last and len(value.shape) == 4:
             new_value = new_value.transpose((0, 2, 3, 1))
-        elif "query.weight" in name or "key.weight" in name or "value.weight" in name or "proj_attn.weight" in name:
+        elif name.endswith(".weight") and value.ndim == 2:
             new_value = new_value.transpose((1, 0))
         parameters[name] = new_value
     return parameters
@@ -152,14 +152,14 @@ def decoder(latents, parameters, *, channels_last):
         output,
         parameters["mid_block.attentions.0.group_norm.weight"],
         parameters["mid_block.attentions.0.group_norm.bias"],
-        parameters["mid_block.attentions.0.query.weight"],
-        parameters["mid_block.attentions.0.query.bias"],
-        parameters["mid_block.attentions.0.key.weight"],
-        parameters["mid_block.attentions.0.key.bias"],
-        parameters["mid_block.attentions.0.value.weight"],
-        parameters["mid_block.attentions.0.value.bias"],
-        parameters["mid_block.attentions.0.proj_attn.weight"],
-        parameters["mid_block.attentions.0.proj_attn.bias"],
+        parameters["mid_block.attentions.0.to_q.weight"],
+        parameters["mid_block.attentions.0.to_q.bias"],
+        parameters["mid_block.attentions.0.to_k.weight"],
+        parameters["mid_block.attentions.0.to_k.bias"],
+        parameters["mid_block.attentions.0.to_v.weight"],
+        parameters["mid_block.attentions.0.to_v.bias"],
+        parameters["mid_block.attentions.0.to_out.0.weight"],
+        parameters["mid_block.attentions.0.to_out.0.bias"],
         channels_last=channels_last,
     )
 

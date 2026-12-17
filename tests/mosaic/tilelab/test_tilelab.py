@@ -13,6 +13,12 @@ from mosaic.tilelab.tile_view import (
 from mosaic.tilelab.tile import to_tilized_array, from_tilized_array, create_tile_config
 
 
+def test_reshape_propagates_inferred_shape():
+    output = cnp.reshape(cnp.ones((1, 2, 4)), (1, 2, -1, 2))
+    views = propagate_tile_views(output.graph, inputs={})
+    assert views[output].shape == (1, 2, 2, 2)
+
+
 @pytest.mark.parametrize("input_shape", [(4, 32, 32)])
 @pytest.mark.parametrize("buffer_tile_shape", [(1, 16, 8), (1, 8, 8)])
 @pytest.mark.parametrize("block_tile_shape", [(1, 8, 4), (1, 4, 4)])
