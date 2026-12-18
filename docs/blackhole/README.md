@@ -391,6 +391,35 @@ Two specialized schedules have separate reports.
   requires each mode to score at least as well as its baseline. The decoder
   has no single static score because cache lengths and expert routes vary.
 
+#### Full-size Galaxy example
+
+Compiling the [standard model-zoo cases](../../tests/mosaic/backends/sonic/test_blackhole_zoo.py)
+with the default rates produced these scores for one forward pass. All
+four builds targeted Galaxy. Active chips count the stages in the selected
+program. Exact scores can vary with tensor placement in the DRAM banks.
+
+| Model | Selected policy | Active chips | Baseline score | Tuned score | Tile MMAs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| BERT | `single_stage` | 1 | 11,674,838 | 10,556,868 | 5,455,872 |
+| BERT QA | `single_stage` | 1 | 11,685,160 | 10,564,340 | 5,456,640 |
+| ResNet-50 | `single_stage` | 1 | 8,650,426 | 4,831,268 | 2,072,704 |
+| VAE decoder | `wider_shards` | 32 | 40,802,563 | 37,901,609 | 615,825,408 |
+
+The first three programs avoided inter-chip transfers. The VAE kept
+215 of 222 operations distributed. A transport-only check on stock
+32-chip TTSim matched the predicted 988,233,728 payload bytes and
+990,348,128 wire bytes on all 62 directed links. It ran one controller
+per chip with synthetic data and skipped tensor arithmetic.
+
+A separate host functional check ran the full VAE program across 4,160
+logical workers using synthetic weights, truncated TF32 operands and FP32
+fused multiply-add. The tuned and baseline outputs matched bit for bit,
+with 0.437% relative L2 error against PyTorch. Ethernet wire bytes fell
+11.54% while total DRAM traffic rose 5.59%, from 189.82 to 200.42 GB.
+The model favors lower estimated latency and can trade more DRAM reads
+for less work on the busiest worker or link. Hardware timing is still
+needed to verify a speedup.
+
 ### Model zoo checks
 
 The [model tests](../../tests/mosaic/backends/sonic/test_blackhole_zoo.py)

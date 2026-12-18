@@ -115,6 +115,9 @@ def test_galaxy_scatter_gather_counters(tmp_path):
     path = tmp_path / "profile.json"
     np.testing.assert_array_equal(run(profile_path=path), np.full((2065, 257), 129, dtype=np.float32))
     (phase,) = json.loads(path.read_text())["phases"]
+    # Transposing across more than 64 cache lines loses most line reuse.
+    # The exact number of hits depends on the address-to-set mapping.
+    assert phase["totals"]["dram_read_bytes"] == pytest.approx(run.plan["performance"]["dram_read_bytes"], rel=0.05)
     for field in ("dram_write_bytes", "dram_write_bytes_per_bank"):
         assert phase["totals"][field] == run.plan["performance"][field]
     expected = {}

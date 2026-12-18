@@ -232,6 +232,13 @@ constexpr void other_cost(Estimate& e, const auto& p, int i) {
     e.scalar_ops = 6 * n;
   } else if (method == Method::reduction) {
     e.scalar_ops = input;
+  } else if (op.kind == Op::transpose && op.rank() && p.width(i) > 64) {
+    // DeviceIO::get has 64 lines of 16 words. With a full-line stride
+    // and more lines per row than cache slots, assume a miss per value.
+    const auto& src = p.nodes[a.args[0]];
+    Count stride = 1;
+    for (int j = op.axes.begin()[op.rank() - 1] + 1; j < src.rank(); ++j) stride *= src.dim(j);
+    if (stride >= 16) reads *= 16;
   } else if (op.kind == Op::pool) {
     reads = e.scalar_ops = n * op.kh * op.kw;
   } else if (op.kind == Op::exp || op.kind == Op::gelu || op.kind == Op::silu) {
