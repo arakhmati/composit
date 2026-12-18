@@ -54,7 +54,7 @@ section+section{margin-top:70px;padding-top:52px;border-top:1px solid var(--line
 .steps button[aria-selected=true] b{color:var(--lime)}
 .steps button:focus-visible{outline-offset:-4px}
 .frame{display:grid;grid-template-columns:0.88fr 1.12fr;gap:32px;align-items:center;padding:30px;min-height:324px}
-.js .frame:not(.current){display:none}
+html:not(.js) :is(.steps,.toolbar,.interactive),.js .frame:not(.current),.js .static{display:none}
 .frame h3{margin-top:8px}
 .file{display:block;margin-top:18px;padding-top:12px;border-top:1px solid var(--line);font:12px/1.6 var(--mono);color:var(--accent);overflow-wrap:anywhere}
 .snippet{background:var(--code);border-radius:12px;overflow:hidden;align-self:stretch;display:flex;flex-direction:column;justify-content:center;color:#f6fcf5;min-width:0}
@@ -71,20 +71,21 @@ pre code{font:inherit}
 .primary:hover{background:#135b51}
 .actions{gap:9px}
 .actions .label{margin-right:4px}
-.circuit{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:center;margin-top:20px;font:13px var(--mono);color:#66817b}
-.circuit b{border-radius:5px;color:var(--accent);background:var(--mint);padding:5px 9px}
+.circuit{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:center;margin-top:20px;font:13px var(--mono);color:#49665e}
+.circuit span{display:flex;align-items:center;gap:clamp(3px,1.5vw,12px);white-space:nowrap}
+.circuit b{border-radius:5px;color:var(--accent);background:var(--mint);padding:5px clamp(4px,1.5vw,9px)}
 .circuit b.hot{color:#904122;background:#f8e6db}
 .circuit small{font-family:inherit;font-size:12px}
 .cols{display:grid;grid-template-columns:1fr 1fr;gap:25px}
 .pad{padding:28px}
 .tilebox{background:#e6f1e9;border-color:#c9e1d4}
 .tiles{display:flex;align-items:center;justify-content:space-between;gap:6px;margin:29px 0 23px}
-.tiles>div{flex:1;min-width:0;text-align:center;font:13px/1.5 var(--mono);font-weight:bold}
-.tiles .square{height:clamp(66px,8vw,106px);display:flex;align-items:end;justify-content:center;margin:0 auto 9px}
-.square i{aspect-ratio:2;width:100%;max-height:100%;max-width:125px;background-color:#007761;background-image:linear-gradient(#ecfff856 1px,transparent 1px),linear-gradient(90deg,#ecfff856 1px,transparent 1px);background-size:6.25% 12.5%;border:1px solid var(--accent)}
-.square i.weight{aspect-ratio:1;width:auto;height:100%;max-width:100%;background-size:6.25% 6.25%;background-color:#1b4945}
+.tiles>div{align-self:end;flex:1;min-width:0;text-align:center;font:bold 13px/1.5 var(--mono);white-space:nowrap}
+.tiles .square{display:grid;align-items:end;justify-items:center;margin:0 auto 9px}
+.square i{aspect-ratio:2;width:100%;max-width:106px;background-color:#007761;background-image:linear-gradient(#ecfff856 1px,transparent 1px),linear-gradient(90deg,#ecfff856 1px,transparent 1px);background-size:6.25% 12.5%;border:1px solid var(--accent)}
+.square i.weight{aspect-ratio:1;background-size:6.25% 6.25%;background-color:#1b4945}
 .square i.acc{background-color:#86c84c;border-color:#527b30}
-.tiles>span{font-size:23px;line-height:1;color:var(--accent);margin-top:9px}
+.tiles>span{font-size:23px;line-height:1;color:var(--accent);margin-bottom:10px}
 .math{border-top:1px solid #bdd6ca;padding:13px 0 0;font-size:15px;margin-top:14px}
 .math b{font-family:var(--mono)}
 details{margin-top:20px;border:1px solid var(--line);border-radius:11px;background:#fff;padding:16px 21px}
@@ -104,11 +105,12 @@ figure{margin:0}
 #cores select{margin-left:6px}
 #corelayout{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:32px;align-items:center}
 #heatmap{display:grid;grid-template-columns:repeat(13,1fr);gap:4px;margin-bottom:12px}
+#heatmap svg{width:100%;grid-column:1/-1}
 #heatmap button{min-width:0;aspect-ratio:1.25;border:1px solid #00000006;border-radius:4px;padding:0}
 #heatmap button[aria-pressed=true]{outline:3px solid #d55728;outline-offset:0;z-index:1}
 .legend{font:12px/1.4 var(--mono);gap:8px;color:var(--sub)}
 .legend i{width:77px;height:10px;background:linear-gradient(90deg,#e6f2e8,#73ba9c,#005747);border-radius:4px}
-#inspect{border-radius:7px;background:var(--paper);padding:10px 13px;margin-top:14px;display:block;font:13px/1.5 var(--mono);min-height:59px}
+.js #inspect{border-radius:7px;background:var(--paper);padding:10px 13px;margin-top:14px;display:block;font:13px/1.5 var(--mono);min-height:59px}
 #totals{display:grid;grid-template-columns:1fr 1fr;gap:16px 8px;margin:15px 0}
 #totals b{font-size:clamp(19px,2.2vw,26px);font-variant-numeric:tabular-nums;letter-spacing:-.04em;line-height:1.24;display:block}
 #totals small{font-size:13px}
@@ -116,15 +118,19 @@ figure{margin:0}
 .fine{margin-top:15px}
 #map{margin:26px 0}
 #mapgrid{display:grid;grid-template-columns:1.13fr 1fr;gap:36px;align-items:center}
-#mesh{display:grid;grid-template-columns:repeat(8,1fr);gap:13px 10px;margin:16px 0}
+#mesh{--dx:10px;--dy:13px;display:grid;gap:var(--dy);margin:16px 0}
+#mesh>div{display:grid;grid-template-columns:repeat(8,1fr);gap:var(--dx)}
+#mesh>div:nth-child(even){direction:rtl}
 #mesh button{aspect-ratio:1;position:relative;border-radius:7px;padding:0;background:#ecf3ee;border:1px solid #c8d8ce;font:600 16px var(--mono);min-width:0}
-#mesh .y:before,#mesh .x:after{position:absolute;background:#91aca2;content:"";height:2px;width:12px;left:100%;top:50%}
-#mesh .y:before{height:15px;width:2px;top:100%;left:50%}
+#mesh button:not(:last-child):after,#mesh>div:not(:last-child)>:last-child:after{position:absolute;background:#91aca2;content:""}
+#mesh button:not(:last-child):after{height:2px;width:calc(var(--dx) + 2px);inset-inline-start:100%;top:50%}
+#mesh>div:not(:last-child)>:last-child:after{height:calc(var(--dy) + 2px);width:2px;top:100%;left:50%}
 #mesh button:hover{background:#daeadc}
 #mesh button.near{background:#d1ed92;border-color:#85ad57}
 #mesh button[aria-pressed=true]{background:var(--accent);color:#fff;border-color:var(--accent)}
-.key{width:11px;height:11px;border-radius:3px;display:inline-block;background:var(--accent)}
-.key.near{background:#d1ed92;border:1px solid #85ad57;margin-left:8px}
+.key{display:inline-flex;align-items:center;gap:6px}
+.key:before{content:"";width:11px;height:11px;border-radius:3px;background:var(--accent)}
+.key.near:before{background:#d1ed92;border:1px solid #85ad57}
 #mapgrid h3{margin:5px 0 12px}
 .bands{font:13px/1.5 var(--mono);text-align:center;display:grid;gap:3px}
 .bands span{padding:6px;border-radius:5px;background:#d1ed92}
@@ -156,9 +162,8 @@ footer{border-top:1px solid var(--line);padding:22px 0 38px}
 .steps button{padding:14px 10px;font-size:14px}
 #corelayout,#mapgrid,#traffic,.cols{gap:18px}
 #heatmap{gap:3px}
-#mesh{gap:12px 7px}
+#mesh{--dx:7px;--dy:12px}
 #mesh button{font-size:14px}
-#mesh .x:after{width:9px}
 #traffic{grid-template-columns:1fr 1.2fr}
 .art{margin-top:15px}
 }
@@ -186,7 +191,6 @@ header .wrap{gap:10px}
 .refs{grid-template-columns:1fr}
 .refs div:nth-child(odd){border-bottom:0;padding:14px 0 0}
 .refs div:nth-child(even){padding:3px 0 14px}
-.tiles .square{height:80px}
 #traffic h3{font-size:25px}
 }
 @media(max-width:520px){
@@ -201,11 +205,11 @@ pre,.detailcode pre{padding:15px 12px;font-size:12px}
 .toolbar{padding:13px;gap:10px}
 .toolbar .mono{font-size:12px}
 .btn,select{font-size:13px;padding:8px 10px}
-#mesh{gap:10px 5px}
-#mesh .x:after{width:7px}
-#mesh .y:before{height:12px}
+#mesh{--dx:5px;--dy:10px}
 #mesh button{font-size:13px}
-.tiles .square{height:64px}
+.circuit span{font-size:clamp(11px,3.2vw,13px)}
+.circuit small{width:100%;text-align:center}
+.tiles>div{font-size:clamp(11px,3.4vw,13px)}
 td,th{font-size:12px}
 details{padding:13px}
 #cores .row{gap:9px;align-items:end}
@@ -380,7 +384,7 @@ result = <em>run</em>(profile_path=<b>"shards.json"</b>)
 <div class="toolbar row"><span id="stepnum" class="mono" aria-live="polite">Step 1 of 6</span>
 <div class="actions"><button class="btn" id="prev" disabled>← Back</button><button class="btn primary" id="next">Next step →</button></div></div>
 </div>
-<div class="circuit" aria-label="Data flow"><b>X</b> → <b>ReLU</b> → <b class="hot">matmul × W</b> → <b>+ bias</b> → <b>Y</b><small>256 × 2,065</small></div>
+<div class="circuit" aria-label="Data flow"><span><b>X</b> → <b>ReLU</b> → <b class="hot">matmul × W</b> → <b>+ bias</b> → <b>Y</b></span><small>256 × 2,065</small></div>
 </section>
 
 <section id="tiles">
@@ -425,26 +429,34 @@ result = <em>run</em>(profile_path=<b>"shards.json"</b>)
 <section id="cores">
 <div class="sectionno">03 &nbsp; Measured on stock TTSim</div>
 <h2>What each core did</h2>
-<p class="lead">Explore three runs on the 32-chip Galaxy simulator. Choose any chip to see its 130 worker cores. The totals cover all 4,160 workers.</p>
+<p class="lead">Each of the 32 Galaxy chips has 130 worker cores. The totals cover all 4,160 workers.<span class="interactive"> Choose a graph, chip and metric to explore three simulator runs.</span></p>
 <div class="panel pad">
-<div class="row">
+<div class="row interactive">
 <label>Graph <select id="example"><option value="0">ReLU + matmul + bias</option><option value="1">Spatial residual block</option><option value="2">2× upsampling</option></select></label>
 <label>Physical chip <select id="workerchip"></select></label>
 <label>Color by <select id="metric"><option value="0">Tile MMAs</option><option value="1">DRAM read bytes</option><option value="2">DRAM write bytes</option></select></label>
 </div>
 <div id="corelayout"><figure>
-<div class="label" id="mapcaption" style="margin-bottom:12px"></div>
-<div id="heatmap" role="group" aria-label="Core activity, use arrow keys to move between workers"></div>
-<div class="legend"><span>0</span><i></i><span id="hi"></span></div>
-<output id="inspect"></output>
-<figcaption class="fine">Select a core or use the arrow keys. The axes use translated coordinates on the on-chip network (NoC). Gaps between worker columns are removed.</figcaption>
+<div class="label" id="mapcaption" style="margin-bottom:12px">Chip 0 · ReLU + matmul + bias</div>
+<div id="heatmap" role="group" aria-label="Core activity">
+<svg class="static" viewBox="0 0 390 240" role="img" aria-label="All 130 cores on chip 0 performed eight tile MMAs each">
+<defs><pattern id="worker" width="30" height="24" patternUnits="userSpaceOnUse">
+<rect x="1" y="1" width="28" height="22" rx="3" fill="#005747"/>
+<text x="15" y="17" fill="white" text-anchor="middle" font-size="14">8</text>
+</pattern></defs>
+<rect width="390" height="240" fill="url(#worker)"/>
+</svg>
+</div>
+<div class="legend"><span>0</span><i></i><span id="hi">8 Tile MMAs</span></div>
+<output class="interactive" id="inspect"></output>
+<figcaption class="fine"><span class="interactive">Select a core or use the arrow keys. </span>The axes use translated coordinates on the on-chip network (NoC). Gaps between worker columns are removed.</figcaption>
 </figure>
 <div aria-live="polite">
 <div class="label">Galaxy totals &nbsp;·&nbsp; one forward pass</div>
 <div id="totals"></div>
-<p id="observation"></p>
+<p id="observation">Each worker ran eight tile MMAs. The matrix example recorded 33,280 MMAs, 34,228,352 DRAM read bytes, 2,114,560 DRAM write bytes and zero Ethernet bytes.</p>
+<p class="static note">Open this file in a browser with JavaScript enabled to explore other chips and measurements.</p>
 </div></div>
-<noscript><p>Enable JavaScript for the interactive maps. The matrix example recorded 33,280 MMAs, 34,228,352 DRAM read bytes, 2,114,560 DRAM write bytes and zero Ethernet bytes.</p></noscript>
 </div>
 <small class="fine">These are instrumented firmware counts on stock TTSim v1.19.0. DRAM counters cover device kernel traffic. They exclude host uploads and downloads. The counters measure work and bytes. They cannot establish hardware latency or percentage utilization.</small>
 
@@ -474,16 +486,21 @@ result = <em>run</em>(profile_path=<b>"shards.json"</b>)
 <p>Consider a 512 × 512 feature map with 128 FP32 channels, one image and a padded 3 × 3 filter. Each chip keeps 16 rows, or 4 MiB. A convolution needs one additional row from each adjacent chip. These boundary rows are called a halo.</p>
 <div id="mapgrid">
 <div>
-<div id="mesh" role="group" aria-label="Galaxy route, select a physical chip"></div>
-<div class="legend"><span class="key"></span> Selected chip <span class="key near"></span> Direct neighbors</div>
-<p class="note">Select a chip. The lines follow the 31 links used by the compiler’s folded route. Numbers identify physical chips. Rank is the position along the route, starting at zero.</p>
+<div id="mesh" role="group" aria-label="Galaxy route in rank order" inert>
+<div><button>0</button><button>1</button><button>2</button><button class="near">3</button><button aria-pressed="true">27</button><button class="near">26</button><button>25</button><button>24</button></div>
+<div><button>28</button><button>29</button><button>30</button><button>31</button><button>7</button><button>6</button><button>5</button><button>4</button></div>
+<div><button>12</button><button>13</button><button>14</button><button>15</button><button>23</button><button>22</button><button>21</button><button>20</button></div>
+<div><button>16</button><button>17</button><button>18</button><button>19</button><button>11</button><button>10</button><button>9</button><button>8</button></div>
+</div>
+<div class="legend"><span class="key">Selected chip</span><span class="key near">Direct neighbors</span></div>
+<p class="note"><span class="interactive">Select a chip. </span>The lines follow the 31 links used by the compiler’s folded route. Numbers identify physical chips. Rank is the position along the route, starting at zero.</p>
 </div>
 <div aria-live="polite">
-<div class="label" id="rank"></div><h3 id="chiptitle"></h3>
-<div class="bands"><span id="above"></span><span class="own" id="own"></span><span id="below"></span></div>
-<p id="explain"></p></div>
+<div class="label" id="rank">Physical chip 27 · Rank 4</div><h3 id="chiptitle">Rows 64–79</h3>
+<div class="bands"><span id="above">Row 63 from chip 3</span><span class="own" id="own">16 local rows · 8,192 pixels</span><span id="below">Row 80 from chip 26</span></div>
+<p id="explain">This chip receives 512 KiB and sends 512 KiB for this convolution.</p></div>
 </div>
-<details><summary>Inspect the selected chip’s links over the full decoder</summary>
+<details class="interactive"><summary>Inspect the selected chip’s links over the full decoder</summary>
 <div id="linkinfo"></div>
 <p class="note">Each row counts the payload on one physical link, summed over both directions and every operation. These values come from the two compiled schedules. The green chips above illustrate just one convolution.</p></details>
 </div>
@@ -573,7 +590,6 @@ tabs.forEach((tab, i) => {
 $('prev').onclick = () => showStep(step - 1);
 $('next').onclick = () => showStep(step + 1);
 showStep(0);
-document.documentElement.classList.add('js');
 
 // Stock TTSim profiles. Per-core samples are [run length, value]
 // pairs in worker index order, for MMA count, DRAM bytes read and written.
@@ -651,50 +667,47 @@ function showProfile() {
 }
 $('example').onchange = $('workerchip').onchange = $('metric').onchange = showProfile;
 
-// Each link lists both physical endpoints and ports, followed by the
-// earlier and current scheduled payload summed over both directions.
-const links = [[0,4,1,2,176521216,25541632],
-[1,4,2,2,342818816,26426368],
-[2,4,3,2,515407872,27311104],
-[3,4,27,4,700579840,55458816],
-[27,2,26,4,866353152,52149248],
-[26,2,25,4,1013252096,50936832],
-[25,2,24,4,1174831104,49724416],
-[24,6,28,0,1317535744,48512000],
-[28,4,29,2,1474920448,47299584],
-[29,4,30,2,1613430784,46087168],
-[30,4,31,2,1766621184,44874752],
-[31,4,7,4,1900937216,43662336],
-[7,2,6,4,2082439168,42449920],
-[6,2,5,4,2221998080,41237504],
-[5,2,4,4,2353168384,40025088],
-[4,6,12,6,2475950080,38812672],
-[12,4,13,2,2590343168,37600256],
-[13,4,14,2,2696347648,36387840],
-[14,4,15,2,2825420800,35175424],
-[15,4,23,4,2790916096,33963008],
-[23,2,22,4,2798354560,32750592],
-[22,2,21,4,2872901632,31538176],
-[21,2,20,4,2796454016,30325760],
-[20,0,16,6,2837446656,29113344],
-[16,4,17,2,2475786240,27900928],
-[17,4,18,2,2063794176,26688512],
-[18,4,19,2,1735688192,25476096],
-[19,4,11,4,1592131584,24263680],
-[11,2,10,4,1146585088,23051264],
-[10,2,9,4,935919616,21838848],
-[9,2,8,4,423264256,20626432]];
-const order = [0, ...links.map(l => l[2])];
-const chips = order.map((chip,rank) => {
-  const btn = document.createElement('button');
+// The diagram lists chips in route order. Each consecutive pair has two
+// ports and two payload counts (earlier and current, both directions).
+const chips = Array.from($('mesh').querySelectorAll('button'));
+const order = chips.map(btn => Number(btn.textContent));
+const links = [
+  [4,2,176521216,25541632],
+  [4,2,342818816,26426368],
+  [4,2,515407872,27311104],
+  [4,4,700579840,55458816],
+  [2,4,866353152,52149248],
+  [2,4,1013252096,50936832],
+  [2,4,1174831104,49724416],
+  [6,0,1317535744,48512000],
+  [4,2,1474920448,47299584],
+  [4,2,1613430784,46087168],
+  [4,2,1766621184,44874752],
+  [4,4,1900937216,43662336],
+  [2,4,2082439168,42449920],
+  [2,4,2221998080,41237504],
+  [2,4,2353168384,40025088],
+  [6,6,2475950080,38812672],
+  [4,2,2590343168,37600256],
+  [4,2,2696347648,36387840],
+  [4,2,2825420800,35175424],
+  [4,4,2790916096,33963008],
+  [2,4,2798354560,32750592],
+  [2,4,2872901632,31538176],
+  [2,4,2796454016,30325760],
+  [0,6,2837446656,29113344],
+  [4,2,2475786240,27900928],
+  [4,2,2063794176,26688512],
+  [4,2,1735688192,25476096],
+  [4,4,1592131584,24263680],
+  [2,4,1146585088,23051264],
+  [2,4,935919616,21838848],
+  [2,4,423264256,20626432]
+].map(([p,q,before,after],i) => [order[i],p,order[i+1],q,before,after]);
+chips.forEach((btn,rank) => {
   const row = Math.floor(rank/8);
   const column = row%2 ? 7-rank%8 : rank%8;
-  btn.style.gridColumn = column+1;
-  btn.style.gridRow = row+1;
-  btn.textContent = chip;
-  btn.setAttribute('aria-label','Chip ' + chip + ', rank ' + rank);
-  if (column < 7) btn.className = 'x';
-  if (rank%8 === 7 && rank < 31) btn.classList.add('y');
+  btn.setAttribute('aria-label','Chip ' + order[rank] + ', rank ' + rank);
   btn.onclick = () => chooseChip(rank);
   btn.onkeydown = e => {
     let r = row + (e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0);
@@ -706,8 +719,6 @@ const chips = order.map((chip,rank) => {
     chooseChip(next);
     chips[next].focus();
   };
-  $('mesh').append(btn);
-  return btn;
 });
 function chooseChip(rank) {
   chips.forEach((btn,i) => {
@@ -722,7 +733,6 @@ function chooseChip(rank) {
   $('below').textContent = rank < 31 ? 'Row ' + (end+1) + ' from chip ' + order[rank+1] : 'Bottom edge · zero padding';
   $('above').classList.toggle('padrow',rank===0);
   $('below').classList.toggle('padrow',rank===31);
-  $('own').textContent = '16 local rows · 8,192 pixels';
   const adjacent = links.filter((l,i) => i===rank-1 || i===rank);
   const size = adjacent.length*256;
   $('explain').textContent = 'This chip receives ' + size + ' KiB and sends ' + size + ' KiB for this convolution.';
@@ -732,6 +742,8 @@ function chooseChip(rank) {
 }
 showProfile();
 chooseChip(4);
+$('mesh').removeAttribute('inert');
+document.documentElement.classList.add('js');
 const panels = Array.from(document.querySelectorAll('details'));
 let expanded;
 window.addEventListener('beforeprint', () => {

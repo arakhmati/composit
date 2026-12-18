@@ -718,13 +718,7 @@ The patch removes the outer torus connections and joins the adjacent
 edges on channels 2 and 3. Each adjacent chip pair has two bidirectional
 links. Eight of the 216 links cross the chassis boundary.
 
-```text
-                 Galaxy A                 Galaxy B
-   0   1   2   3  27  26  25  24  ⇄  32  33  34  35  59  58  57  56
-   4   5   6   7  31  30  29  28  ⇄  36  37  38  39  63  62  61  60
-  12  13  14  15  23  22  21  20  ⇄  44  45  46  47  55  54  53  52
-   8   9  10  11  19  18  17  16  ⇄  40  41  42  43  51  50  49  48
-```
+![Two 8×4 Galaxy grids with two bidirectional links per chip pair across chassis. Chips 24, 28, 20 and 16 connect to 32, 36, 44 and 40 respectively.](../images/dual-galaxy.svg)
 
 The [test](../../tests/mosaic/backends/sonic/test_blackhole_galaxy.py)
 launches four independent rows of sixteen GEMMs. Each chip multiplies an

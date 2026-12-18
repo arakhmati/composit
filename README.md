@@ -393,31 +393,7 @@ glibc when available and a scalar implementation elsewhere.
 
 ### Backends
 
-```mermaid
-flowchart TD
-    T[PyTorch model] --> F[Flashlight trace]
-    F --> G[Composit graph]
-    M[Model zoo or Composit code] --> G
-    G --> R[Composit NumPy reference]
-    G --> C{mosaic.compile}
-    C -->|x86, default| X[Plan x86 tensor layouts]
-    C -->|sonic| S[Emit one C++26 lazy expression graph]
-    S -->|cpu| FUSE[Choose kernels and materialization at compile time]
-    S -->|blackhole, quietbox, galaxy| H[Plan fusion, cores, SRAM and DRAM in C++]
-    V4[V4-Pro layer zero] --> C
-    C -->|sonic, stateful decoder| V[Specialize the four-chip decoder and KV cache]
-    V --> TT
-    H --> TT[Generate one BRISC and Tensix assembly file]
-    TT --> SIM[Run on Blackhole in TTSim]
-    X --> B[Assign x86 buffers]
-    FUSE --> P[Compute arena size and offsets in C++]
-    B --> N[Build one specialized C++ model]
-    P --> N
-    N --> L[Compile and load a shared library]
-    L -->|sonic| D[Bind an owned or caller-supplied arena]
-    D --> A[Run with current inputs and reusable workers]
-    L -->|x86| A
-```
+![Mosaic compiles a Composit graph with x86 or Sonic. Both can run on the CPU. Sonic also targets Blackhole in TTSim.](docs/images/composit-backends.svg)
 
 Mosaic selects one backend for the whole graph. `backend="x86"` uses its
 built-in x86 kernel generators. `backend="sonic"` uses Sonic's C++ tensor
