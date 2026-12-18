@@ -104,6 +104,13 @@ struct gemm {
 
   static constexpr auto baseline = select(false);
   static constexpr auto plan = Tune ? select(true) : baseline;
+  static constexpr auto roofline = [] consteval {
+    Roofline roof;
+    // The compact entry point dispatches a single worker on one chip.
+    roof.add(plan.cost, 1, 1, rates);
+    roof.aggregate(plan.cost, 1, 1, 120, rates);
+    return roof;
+  }();
   static constexpr auto memory = plan.storage;
   static_assert(memory.fits, "SONIC_MEMORY_BUDGET_EXCEEDED");
 
@@ -116,6 +123,7 @@ struct gemm {
         << ",\"dram_read_bytes_per_bank\":[" << plan.a_read_bytes << ',' << plan.b_read_bytes << ",0,0,0,0,0,0]"
         << ",\"dram_write_bytes_per_bank\":[0,0," << plan.cost.dram_write_bytes << ",0,0,0,0,0],";
     write_cost(out, plan.cost);
+    write_roofline(out, roofline);
     out << ",\"candidates\":[";
     bool first = true;
     for (const auto& s : options) {

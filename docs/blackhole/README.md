@@ -420,6 +420,55 @@ The model favors lower estimated latency and can trade more DRAM reads
 for less work on the busiest worker or link. Hardware timing is still
 needed to verify a speedup.
 
+#### Comparing the model with a roofline
+
+For general graphs and compact GEMM, `p["roofline"]` contains the
+[compile-time lower bounds](../../src/extensions/sonic/include/sonic/blackhole_roofline.hpp)
+for that same schedule and its estimated DRAM traffic. Each graph
+candidate also has its own roofline. A smaller score is better.
+
+```python
+roof = p["roofline"]
+traffic = p["dram_read_bytes"] + p["dram_write_bytes"]
+if traffic and p["estimated_cycles"]:
+    print("Tile FLOP per DRAM byte", roof["tile_flops"] / traffic)
+    print("Model cycles per ideal placed cycle", p["estimated_cycles"] / roof["placed_cycles"])
+```
+
+One tile MMA accounts for 4,096 issued FLOPs, including padding and
+counting a multiply-add as two FLOPs. This measure excludes scalar work.
+With the default rates a Galaxy has an assumed ceiling of
+32 × 130 × 4,096 / 16 = 1,064,960 tile FLOP per model cycle. The raw
+DRAM ceiling is 32 × 8 × 48 = 12,288 bytes per cycle. Their ratio is
+86.67 FLOP/byte. All four examples below fall on the bandwidth side of
+that idealized roofline.
+
+* `system_cycles` takes the larger of `system_compute_cycles` and
+  `system_dram_cycles`, allowing the whole graph to balance perfectly
+  across the entire target. `system_noc_fed_cycles` also caps each
+  bank at the NoC endpoint rate, giving 8,192 bytes per cycle on Galaxy.
+* `active_cycles` restricts the raw roof to launched chips.
+  `placed_cycles` sums each operation's raw roofline time at its chosen
+  chip and worker counts. These floors still assume perfect balance.
+* `with_hotspots_cycles`, `with_scalar_cycles` and `with_noc_cycles`
+  successively restore the busiest worker and bank, scalar work and NoC
+  pressure. Add `p["ethernet_cycles"]` and `p["sync_cycles"]` to the
+  last value to recover the full score. The differences depend on this
+  order because local resources can overlap.
+
+| Model | FLOP/byte | All 32 chips, raw | Selected placement, raw | Full model | Model / placed floor |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BERT | 55.45 | 32,801 | 1,067,785 | 10,556,868 | 9.89× |
+| BERT QA | 55.51 | 32,769 | 1,067,532 | 10,564,340 | 9.90× |
+| ResNet-50 | 61.38 | 11,256 | 471,758 | 4,831,268 | 10.24× |
+| VAE decoder | 12.59 | 16,309,741 | 17,350,354 | 37,901,609 | 2.18× |
+
+All times in the table use **model cycles**. The all-chip floor ignores
+dependencies, placement and Ethernet. Its ratio to the full model is
+especially optimistic when a program uses one chip. The VAE reaches
+43.0% of the raw system roof and 64.5% of the tighter NoC-fed roof under
+these assumptions. Neither percentage measures hardware utilization.
+
 ### Model zoo checks
 
 The [model tests](../../tests/mosaic/backends/sonic/test_blackhole_zoo.py)

@@ -1,6 +1,7 @@
 """Check that Sonic's compile-time scores determine the emitted Blackhole firmware."""
 
 import json
+from math import ceil
 import os
 import shutil
 
@@ -58,6 +59,25 @@ def _check_cost(run):
         )
         local = max(op["compute_cycles"], op["noc_cycles"], op["dram_cycles"])
         assert op["estimated_cycles"] == local + op["sync_cycles"] + op["ethernet_cycles"]
+    r, rates = p["roofline"], p["rates"]
+    assert best["roofline"] == r
+    assert r["tile_flops"] == p["mma"] * 4096
+
+    def ideal(work, chips, workers, bandwidth=rates["dram_bytes_per_cycle"]):
+        compute = ceil(work["mma"] * rates["mma_cycles"] / (chips * workers))
+        dram = ceil((work["dram_read_bytes"] + work["dram_write_bytes"]) / (8 * chips * bandwidth))
+        return max(compute, dram)
+
+    chips = run.plan["chips"]
+    cores = 130 if chips == 32 else 120
+    assert r["system_cycles"] == ideal(p, chips, cores)
+    bandwidth = min(rates["dram_bytes_per_cycle"], rates["noc_bytes_per_cycle"])
+    assert r["system_noc_fed_cycles"] == ideal(p, chips, cores, bandwidth)
+    assert r["active_cycles"] == ideal(p, run.plan["stages"], cores)
+    assert r["placed_cycles"] == sum(ideal(op, op["chips"], op["workers"]) for op in p["operations"])
+    assert r["system_cycles"] <= r["active_cycles"] <= r["placed_cycles"] <= r["with_hotspots_cycles"]
+    assert r["with_hotspots_cycles"] <= r["with_scalar_cycles"] <= r["with_noc_cycles"]
+    assert r["with_noc_cycles"] + p["ethernet_cycles"] + p["sync_cycles"] == p["estimated_cycles"]
     return p
 
 

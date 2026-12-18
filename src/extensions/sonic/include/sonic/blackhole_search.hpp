@@ -13,6 +13,7 @@ struct Candidate {
   Policy policy;
   Estimate total{}, operations[Plan::size]{};
   Traffic network{};
+  Roofline roofline{};
 
   static constexpr const char* name(Policy policy) {
     constexpr const char* names[]{"baseline", "blocked", "streaming", "single_stage", "pipeline", "separate_norm", "wider_shards"};
@@ -94,8 +95,10 @@ struct Candidate {
         winner.alternatives = trials;
       }
       total.accumulate(winner);
+      roofline.add(winner, chips, a.workers, rates);
     }
     total.busiest_link_bytes = network.busiest_link_bytes;
+    roofline.aggregate(total, std::size(plan.workers), plan.stages, Plan::cores, rates);
   }
 };
 
@@ -149,6 +152,7 @@ struct Search {
     std::ostringstream out;
     out << "{";
     write_cost(out, best.total);
+    write_roofline(out, best.roofline);
     out << ",\"selected\":\"" << best.name(best.policy) << "\",\"baseline_cycles\":";
     if (feasible(*options[0])) out << options[0]->total.estimated_cycles;
     else out << "null";
@@ -168,8 +172,10 @@ struct Search {
           << ",\"sram_bytes_per_core\":" << c->plan.sram_bytes << ",\"dram_bytes\":" << c->plan.dram_bytes
           << ",\"feasible\":" << (feasible(*c) ? "true," : "false,");
       if (Rejected & bit(*c)) out << "\"rejected\":\"l1_bytes\",";
-      if (c->plan.fits) write_cost(out, c->total);
-      else out << "\"estimated_cycles\":null";
+      if (c->plan.fits) {
+        write_cost(out, c->total);
+        write_roofline(out, c->roofline);
+      } else out << "\"estimated_cycles\":null";
       out << "}";
     }
     out << "],\"links\":[";

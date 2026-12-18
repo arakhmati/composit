@@ -1,6 +1,6 @@
 #pragma once
 
-#include "blackhole_cost.hpp"
+#include "blackhole_roofline.hpp"
 #include <sstream>
 
 namespace sonic::blackhole {
@@ -27,5 +27,18 @@ inline void write_cost(std::ostringstream& out, const Cost& cost) {
       << ",\"ethernet_cycles\":" << cost.ethernet_cycles
       << ",\"sync_cycles\":" << cost.sync_cycles
       << ",\"estimated_cycles\":" << cost.estimated_cycles;
+}
+
+inline void write_roofline(std::ostringstream& out, const Roofline& roof) {
+  out << ",\"roofline\":{\"tile_flops\":" << roof.tile_flops
+      << ",\"system_compute_cycles\":" << roof.system_compute_cycles
+      << ",\"system_dram_cycles\":" << roof.system_dram_cycles
+      << ",\"system_noc_fed_cycles\":" << roof.system_noc_fed_cycles
+      << ",\"system_cycles\":" << roof.system_cycles()
+      << ",\"active_cycles\":" << roof.active_cycles
+      << ",\"placed_cycles\":" << roof.placed_cycles
+      << ",\"with_hotspots_cycles\":" << roof.hotspot_cycles
+      << ",\"with_scalar_cycles\":" << roof.scalar_cycles
+      << ",\"with_noc_cycles\":" << roof.noc_cycles << "}";
 }
 }  // namespace sonic::blackhole

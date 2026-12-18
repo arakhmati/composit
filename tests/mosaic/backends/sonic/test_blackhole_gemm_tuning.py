@@ -29,6 +29,12 @@ def test_gemm_tuning_uses_burst_cost_and_l1_limit(tmp_path):
     assert base["dram_reads"] == 32 and tuned["dram_reads"] == 2
     assert tuned["dram_read_bytes"] == base["dram_read_bytes"] == a.nbytes + b.nbytes
     assert tuned["estimated_cycles"] < tuned["baseline_cycles"] == base["estimated_cycles"]
+    roof = tuned["roofline"]
+    assert roof["tile_flops"] == 2 * 8 * 256 * 16
+    assert roof["system_cycles"] == 66
+    assert roof["system_noc_fed_cycles"] == 98
+    assert roof["placed_cycles"] == 16 * 16
+    assert roof["with_noc_cycles"] + tuned["sync_cycles"] == tuned["estimated_cycles"]
     assert tuned["estimated_cycles"] == min(c["estimated_cycles"] for c in tuned["candidates"])
     assert run.plan["PANEL_BYTES"] and run.plan["INNER_BYTES"]
     assert "estimated_cycles" not in run.assembly
