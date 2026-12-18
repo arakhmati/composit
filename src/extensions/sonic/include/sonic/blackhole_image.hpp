@@ -6,8 +6,15 @@ namespace sonic::blackhole {
 
 // NHWC pixels and OHWI filters stay in their original DRAM layout. Only
 // one depth slice of the implicit patch matrix is packed into L1 at a time.
-struct Image : BlockedProduct<96, 64, 128> {
+template <unsigned Rows, unsigned Columns>
+struct ImageBlock : BlockedProduct<Rows, Columns, 128> {
   static constexpr unsigned depth = 128;
+  using Base = BlockedProduct<Rows, Columns, depth>;
+  static_assert(sizeof(Base) <= sizeof(BlockedProduct<96, 64, depth>));
+  using Base::line;
+  using Base::tile;
+  using Base::smaller;
+  using Base::split;
 
   // Gather a slice of one flattened kh x kw x channels patch. Adjacent
   // horizontal taps can share a read even for a three-channel input.
@@ -43,7 +50,8 @@ struct Image : BlockedProduct<96, 64, 128> {
       patch(io, base, height, width, channels, pixel / ow % oh * sh - ph, pixel % ow * sw - pw,
             kw, start, count);
     };
-    multiply<true>(io, load, weight, output + first * oc * 4, smaller(pixels, batch * oh * ow - first), kh * kw * channels, oc, index, cores);
+    this->template multiply<true>(io, load, weight, output + first * oc * 4,
+                                  smaller(pixels, batch * oh * ow - first), kh * kw * channels, oc, index, cores);
   }
 
   template <class IO>
@@ -90,5 +98,7 @@ struct Image : BlockedProduct<96, 64, 128> {
     }
   }
 };
+
+using Image = ImageBlock<96, 64>;
 
 }  // namespace sonic::blackhole

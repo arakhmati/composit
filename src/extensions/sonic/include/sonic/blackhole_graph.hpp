@@ -18,8 +18,13 @@ struct Action {
   bool split{}, distributed{};  // Compute on all ranks, keep the result in slices.
   unsigned groups{};  // Nonzero for spatial GroupNorm, before the affine transform.
   int load_before{-1};
+  unsigned blocking{};  // Index into the product kernel block shapes.
   unsigned preload{};  // DRAM source for a shared SRAM input, plus one.
 };
+
+// Each policy rebuilds ownership, lifetimes and addresses before scoring.
+// Single-stage and pipeline policies execute all operations locally per stage.
+enum class Policy { baseline, blocked, streaming, single_stage, pipeline, separate_norm, wider_shards };
 
 template <const auto& Model, unsigned Chips, bool Reuse, std::size_t Limit>
 struct Graph {
@@ -33,7 +38,7 @@ struct Graph {
   unsigned consumers[size]{};
   int first_reader[size]{};
   unsigned stages{}, length{}, first_stage{};
-  bool collective{};
+  bool collective{}, fits{};
   std::array<arena::node, size> slots{};
   static constexpr unsigned cores = Chips == 32 ? 130 : 120;
   static constexpr unsigned local = 0xf0000000u, stripe = 4096;
@@ -78,7 +83,7 @@ struct Graph {
     return actions[i].groups ? actions[i].groups * width(i) : width(i);
   }
 
-  constexpr bool can_split(int i) const {
+  constexpr bool can_split(int i, bool wider = false) const {
     if constexpr (Chips != 32) return false;
     if (actions[i].groups) return true;
     const auto& op = nodes[i];
@@ -90,7 +95,12 @@ struct Graph {
       if (rows != m && m % 8) return false;
     }
     const auto strips = (rows + 7) / 8;
-    if (strips < Chips || strips * ((n + 15) / 16) < Chips * cores) return false;
+    const auto tiles = strips * ((n + 15) / 16);
+    if (strips < Chips) return false;
+    // A full grid on every chip is a heuristic. The tuner can also try
+    // partial grids and price any extra data movement explicitly.
+    if (wider) return tiles > cores;
+    if (tiles < Chips * cores) return false;
     // Count potential scatters and gathers before eliding compatible ones.
     // Require at least four depth tiles per exchange. Direct host inputs
     // and terminal result slices never cross an Ethernet link.
@@ -100,6 +110,13 @@ struct Graph {
         (rhs != lhs && nodes[rhs].kind != Op::Input) + (a.readers != 0);
     const auto depth = width(a.args[0]) * std::size_t(op.kh) * op.kw;
     return depth >= 64 * transfers;
+  }
+
+  constexpr bool has_wider_shards() const {
+    if constexpr (Chips == 32)
+      for (int i = 0; i < size; ++i)
+        if (!skip[i] && !actions[i].split && can_split(i, true)) return true;
+    return false;
   }
 
   constexpr unsigned shard_count(int i) const { return actions[i].split ? Chips : 1; }
@@ -227,10 +244,10 @@ struct Graph {
     return true;
   }
 
-  consteval void partition() {
+  consteval void partition(bool wider) {
     if constexpr (Chips == 32) {
       for (int i = 0; i < size; ++i) {
-        if (skip[i] || !can_split(i)) continue;
+        if (skip[i] || !can_split(i, wider)) continue;
         collective = actions[i].split = true;
       }
       if (!collective) return;
@@ -442,7 +459,9 @@ struct Graph {
         reserve(stage, top);
       }
     }
-    const auto dram = arena::plan<local>(spilled, inputs, Reuse);
+    const auto dram = arena::detail::try_plan<local>(spilled, inputs, Reuse);
+    fits = dram.fits;
+    if (!fits) return;
     dram_bytes = dram.required_bytes;
     for (int i = 0; i < size; ++i) {
       if (spilled[i].bytes) actions[i].address = inputs + dram.offsets[i];
@@ -557,9 +576,16 @@ struct Graph {
     actions[i] = {{q, k, v, scale, mask}, true, divide, transpose, causal};
   }
 
-  consteval Graph() {
+  consteval Graph() : Graph(Policy::baseline) {
+    if (!fits) arena::detail::SONIC_MEMORY_BUDGET_EXCEEDED();
+  }
+
+  consteval explicit Graph(Policy policy) {
+    const bool shard = policy != Policy::single_stage && policy != Policy::pipeline;
     for (int i = 0; i < size; ++i) {
       volumes[i] = nodes[i].volume();
+      // GCC 14 can zero these sentinels on repeated constexpr construction.
+      actions[i] = Action{};
       const auto& step = steps[i];
       skip[i] = !step.materialized();
       for (int j = 0; j < step.count; ++j) {
@@ -568,9 +594,10 @@ struct Graph {
       }
     }
     if (Model.fused) for (int i = 0; i < size; ++i) attention(i);
-    if constexpr (Chips == 32 && Model.fused) for (int i = 0; i < size; ++i) group_norm(i);
+    if constexpr (Chips == 32 && Model.fused)
+      if (shard && policy != Policy::separate_norm) for (int i = 0; i < size; ++i) group_norm(i);
     for (bool erased : skip) length += !erased;
-    stages = std::max(1u, std::min(Chips, length));
+    stages = policy == Policy::single_stage ? 1 : std::max(1u, std::min(Chips, length));
     // More than one stage shares a firmware image. Its stage ID selects a
     // statically compiled sequence, connected to the next by Ethernet.
     for (auto& n : workers) n = 1;
@@ -605,8 +632,9 @@ struct Graph {
     }
     // Integer embedding IDs are bounds checked and stored as one word on chip.
     // All other tensors contain FP32 words. Inputs have fixed independent slots.
-    partition();
+    if (shard) partition(policy == Policy::wider_shards);
     reduce_traffic();
+    if (policy == Policy::streaming) for (bool& cache : shared) cache = false;
     allocate(inputs);
   }
 

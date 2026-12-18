@@ -2,6 +2,7 @@
 
 import ctypes as ct
 from functools import cached_property
+import json
 from types import MappingProxyType
 from uuid import uuid4
 
@@ -13,17 +14,23 @@ from extensions.sonic import INCLUDE_DIR
 from mosaic.backends.x86.passes.generate_and_compile import _compile
 from . import matmul, ttsim
 from .blackhole_compiler import assemble, instructions
+from .blackhole_performance import cpp_rates, rates
 
 
 class _Symbol(ct.Structure):
     _fields_ = [("name", ct.c_char_p), ("value", ct.c_uint64)]
 
 
-def _plan(path, m, k, n, limit, reuse):
+def _plan(path, m, k, n, limit, reuse, autotune, performance_model):
     source = f"""
 #include <sonic/blackhole.hpp>
-using Program = sonic::blackhole::gemm<{m}, {k}, {n}, {limit}ULL, {int(reuse)}>;
+using Program = sonic::blackhole::gemm<{m}, {k}, {n}, {limit}ULL, {int(reuse)},
+                                      {int(autotune)}, {cpp_rates(performance_model)}>;
 extern "C" const sonic::blackhole::symbol* sonic_layout() {{ return Program::symbols; }}
+extern "C" const char* sonic_performance() {{
+    static const auto report = Program::report();
+    return report.c_str();
+}}
 """
     library = _compile(source, path, backend="sonic")
     library.sonic_layout.restype = ct.POINTER(_Symbol)
@@ -32,7 +39,12 @@ extern "C" const sonic::blackhole::symbol* sonic_layout() {{ return Program::sym
         if not item.name:
             break
         symbols[item.name.decode("ascii")] = item.value
-    return MappingProxyType(symbols)
+    library.sonic_performance.restype = ct.c_char_p
+    report = json.loads(library.sonic_performance())
+    report.update(scope="gemm", rates=rates(performance_model), autotune=autotune, links=())
+    report["operations"] = tuple(report["operations"])
+    report["candidates"] = tuple(report["candidates"])
+    return symbols, report
 
 
 def _tiles(array, left):
@@ -49,7 +61,7 @@ def _tiles(array, left):
 class BlackholeGemm:
     """FP32 host tensors, TF32 matrix inputs, four fidelity phases and FP32 output."""
 
-    def __init__(self, graph, outputs, frozen, path, limit, reuse):
+    def __init__(self, graph, outputs, frozen, path, limit, reuse, *, autotune=False, performance_model=None):
         if len(outputs) != 1 or class_name(graph.nodes[outputs[0]]["operation"]) != "matmul":
             raise NotImplementedError("Blackhole requires a single matmul output")
         self.operands = tuple(node for node, _ in get_operands(graph, outputs[0]))
@@ -63,18 +75,19 @@ class BlackholeGemm:
         self.k = a[1]
         matmul.validate(a, b, self.shape)
         path.mkdir(parents=True, exist_ok=True)
-        self.plan = _plan(path, *a, b[1], limit, reuse)
-        self.arena_bytes = self.required_bytes = self.plan["L1_BYTES"]
+        symbols, report = _plan(path, *a, b[1], limit, reuse, autotune, performance_model)
+        self.arena_bytes = self.required_bytes = symbols["L1_BYTES"]
         self.assembly_path = path / f"blackhole_{uuid4().hex}.S"
         include = INCLUDE_DIR / "sonic"
         self._preamble = (
             f"# Sonic Blackhole GEMM {a} @ {b}\n"
-            + "".join(f".equ {name}, {value}\n" for name, value in self.plan.items())
+            + "".join(f".equ {name}, {value}\n" for name, value in symbols.items())
             + instructions()
         )
         self.plan = MappingProxyType(
             {
-                **self.plan,
+                **symbols,
+                "performance": report,
                 "chips": 1,
                 "stages": 1,
                 "cores_per_stage": (1,),

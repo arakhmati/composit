@@ -1,6 +1,7 @@
 #pragma once
 
 #include "blackhole_graph.hpp"
+#include "blackhole_blocking.hpp"
 #include <set>
 #include <sstream>
 #include <vector>
@@ -36,6 +37,20 @@ class Emitter {
   std::ostringstream code;
   std::set<std::string> scratch;
 
+  // Instantiate just the selected block shapes. Different shapes share
+  // the same union storage and need no schedule lookup on the device.
+  std::string product(int i) {
+    const bool image = nodes[i].kind == Op::convolution;
+    std::string type = image ? "Image" : "Product", field = image ? "image" : "product";
+    if (const unsigned index = actions[i].blocking) {
+      const auto b = blocking::block(index, image);
+      type += "Block<" + std::to_string(b.rows) + "," + std::to_string(b.columns) + ">";
+      field += "_" + std::to_string(index);
+    }
+    scratch.insert(type + " " + field);
+    return "work." + field;
+  }
+
   // Batch dimensions of the RHS and any mask may be broadcast independently.
   std::string head_address(int id, const Shape& shape) {
     if (id < 0) return "~0u";
@@ -59,16 +74,16 @@ class Emitter {
     if (task.split) {
       // A rank can start or end partway through a batch of matrices. Preserve
       // the original strides (including broadcast operands) between heads.
-      scratch.insert("Product product");
+      const auto kernel = product(i);
       if (heads == 1) {
         code << "constexpr unsigned head=0;\n"
-             << "work.product.run(io," << head_address(q, shape) << "+first*" << depth*4 << ","
+             << kernel << ".run(io," << head_address(q, shape) << "+first*" << depth*4 << ","
              << head_address(k, shape) << "," << head_address(i, shape) << "+first*" << width*4
              << ",last-first," << depth << "," << width << ",index," << task.workers << ");\n";
       } else {
         code << "pipeline::for_heads<" << rows << "," << task.workers << ">(first,last,index,"
              << "[&](unsigned head,unsigned offset,unsigned count,unsigned worker,unsigned workers){\n"
-             << "work.product.run(io," << head_address(q, shape) << "+offset*" << depth*4 << ","
+             << kernel << ".run(io," << head_address(q, shape) << "+offset*" << depth*4 << ","
              << head_address(k, shape) << "," << head_address(i, shape) << "+offset*" << width*4
              << ",count," << depth << "," << width << ",worker,workers);\n});\n";
       }
@@ -98,8 +113,7 @@ class Emitter {
         if (task.divide) code << ")";
       }
     } else {
-      scratch.insert("Product product");
-      code << "work.product.run(io," << lhs << "," << rhs << "," << out << ","
+      code << product(i) << ".run(io," << lhs << "," << rhs << "," << out << ","
            << rows << "," << depth << "," << width;
     }
     // Partition independent heads first, then split the tiles of a head
@@ -128,10 +142,11 @@ class Emitter {
     if (node.kind == Op::embedding) {
       code << "io.embedding(" << a << "," << b << "," << out << "," << Plan.volumes[first] << "," << shape.back();
     } else if (node.kind == Op::convolution || node.kind == Op::pool || node.kind == Op::interpolate) {
-      scratch.insert("Image image");
-      if (node.kind == Op::convolution) code << "work.image.convolution(io," << a << "," << b;
-      else if (node.kind == Op::pool) code << "work.image.pool(io," << a;
-      else code << "work.image.interpolate(io," << a;
+      if (node.kind == Op::convolution) code << product(i) << ".convolution(io," << a << "," << b;
+      else {
+        scratch.insert("Image image");
+        code << (node.kind == Op::pool ? "work.image.pool(io," : "work.image.interpolate(io,") << a;
+      }
       code << "," << out;
       for (auto d : source.shape) code << "," << d;
       if (node.kind != Op::interpolate) {

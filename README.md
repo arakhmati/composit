@@ -471,6 +471,12 @@ can use the same SRAM as weights in subsequent layers. If an intermediate
 doesn't fit, the compiler assigns it a DRAM slot. An image that exceeds the
 L1 budget fails compilation.
 
+Set `autotune=True` to compare schedules during C++26 compilation.
+Inspect `run.plan["performance"]` for the chosen schedule, estimated
+costs and per-link traffic. The [performance model and autotuner](docs/blackhole/README.md#compile-time-performance-model-and-autotuning)
+accept rate overrides through `performance_model`. The default rates
+are uncalibrated, so the scores only rank schedules under those assumptions.
+
 [FlashAttention](docs/blackhole/README.md#compile-and-run-flashattention)
 uses online softmax over 16 keys at a time and keeps just eight query rows
 per tile. Requesting the scores or probabilities as outputs preserves

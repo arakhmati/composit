@@ -1,6 +1,7 @@
 #pragma once
 
 #include "arena.hpp"
+#include "blackhole_report.hpp"
 
 #include <array>
 #include <cstdint>
@@ -27,10 +28,10 @@ constexpr auto noc0(unsigned bank) {
 }
 
 // A panel holds all K blocks of an A block-row or a B block-column.
-// Keep the panel that saves the most DRAM reads among the schedules that
-// fit. Ties prefer the smaller footprint. A single streaming tile per
-// operand still suffices when neither panel fits.
-template <std::size_t M, std::size_t K, std::size_t N, std::size_t Limit, bool Reuse>
+// The original policy minimizes DRAM bytes then SRAM use. Tuning also
+// accounts for transfer count, so it can favor fewer, longer bursts.
+template <std::size_t M, std::size_t K, std::size_t N, std::size_t Limit, bool Reuse,
+          bool Tune = false, Rates rates = {}>
 struct gemm {
   static_assert(M && K && N);
   static constexpr auto rows = (M - 1) / 8 + 1;
@@ -52,36 +53,84 @@ struct gemm {
   }
 
   struct schedule {
+    const char* name;
     bool b_outer;
-    std::size_t panel_bytes, inner_bytes, read_bytes;
+    std::size_t panel_bytes, inner_bytes;
     arena::layout<3> storage;
+    Cost cost;
+    std::size_t a_read_bytes, b_read_bytes, requests;
   };
 
-  static consteval auto select() {
-    const auto streamed = rows * cols * depth * (a_bytes + b_bytes);
-    schedule best{false, 0, 0, streamed, allocate(0, 0)};
-    auto consider = [&](bool b_outer, std::size_t tiles_a, std::size_t tiles_b, std::size_t reads) {
-      const auto storage = allocate(tiles_a, tiles_b);
-      if (!storage.fits || reads > best.read_bytes ||
-          (reads == best.read_bytes && storage.required_bytes >= best.storage.required_bytes))
-        return;
-      const auto a = tiles_a * a_bytes;
-      const auto b = tiles_b * b_bytes;
-      best = {b_outer, b_outer ? b : a, b_outer ? a : b, reads, storage};
+  // bh_prefetch splits each panel into bursts of up to 16 KiB. An uncached
+  // operand instead needs a blocking read for every (possibly padded) MMA.
+  static consteval schedule candidate(const char* name, bool b_outer, std::size_t tiles_a, std::size_t tiles_b) {
+    constexpr auto mma = rows * cols * depth;
+    const auto a = tiles_a * a_bytes, b = tiles_b * b_bytes;
+    const auto reads_a = (tiles_a ? rows * depth : mma) * a_bytes;
+    const auto reads_b = (tiles_b ? cols * depth : mma) * b_bytes;
+    auto bursts = [](std::size_t bytes) { return round_up_div(bytes, 16384); };
+    const auto requests = (a ? bursts(a) * (b_outer ? 1 : rows) : mma) +
+                          (b ? bursts(b) * (b_outer ? cols : 1) : mma);
+    Cost cost{};
+    cost.mma = cost.max_mma_per_core = mma;
+    cost.dram_read_bytes = reads_a + reads_b;
+    cost.dram_write_bytes = rows * cols * c_bytes;
+    cost.busiest_bank_bytes = std::max({reads_a, reads_b, rows * cols * c_bytes});
+    cost.noc_bytes = cost.busiest_noc_bytes = cost.dram_read_bytes + cost.dram_write_bytes;
+    cost.sync_events = requests + rows * cols;
+    cost.score(rates);
+    return {name, b_outer, b_outer ? b : a, b_outer ? a : b, allocate(tiles_a, tiles_b),
+            cost, reads_a, reads_b, requests};
+  }
+
+  static constexpr std::array options{
+      candidate("stream", false, 0, 0),
+      candidate("panel_a", false, depth, 0),
+      candidate("panel_b", true, 0, depth),
+      candidate("panel_a_cache_b", false, depth, depth * cols),
+      candidate("panel_b_cache_a", true, depth * rows, depth),
+  };
+
+  static consteval schedule select(bool tune) {
+    auto key = [=](const schedule& s) {
+      return std::array<std::uint64_t, 3>{tune ? s.cost.estimated_cycles : 0, s.cost.dram_read_bytes,
+                                         s.storage.required_bytes};
     };
-    consider(false, depth, 0, streamed - (cols - 1) * rows * depth * a_bytes);
-    consider(true, 0, depth, streamed - (rows - 1) * cols * depth * b_bytes);
-    // An entire inner operand plus one outer panel reaches the lower
-    // bound of one DRAM read per input tile. Try both traversal orders.
-    const auto once = depth * (rows * a_bytes + cols * b_bytes);
-    consider(false, depth, depth * cols, once);
-    consider(true, depth * rows, depth, once);
+    auto best = options[0];
+    for (const auto& s : options)
+      if (s.storage.fits && (!best.storage.fits || key(s) < key(best))) best = s;
     return best;
   }
 
-  static constexpr auto plan = select();
+  static constexpr auto baseline = select(false);
+  static constexpr auto plan = Tune ? select(true) : baseline;
   static constexpr auto memory = plan.storage;
   static_assert(memory.fits, "SONIC_MEMORY_BUDGET_EXCEEDED");
+
+  // Only the compile host inspects these counters. The firmware consumes the
+  // selected offsets and panel dimensions in symbols, with no search code.
+  static std::string report() {
+    std::ostringstream out;
+    out << "{\"selected\":\"" << plan.name << "\",\"baseline_cycles\":" << baseline.cost.estimated_cycles
+        << ",\"dram_reads\":" << plan.requests << ",\"dram_writes\":" << rows * cols
+        << ",\"dram_read_bytes_per_bank\":[" << plan.a_read_bytes << ',' << plan.b_read_bytes << ",0,0,0,0,0,0]"
+        << ",\"dram_write_bytes_per_bank\":[0,0," << plan.cost.dram_write_bytes << ",0,0,0,0,0],";
+    write_cost(out, plan.cost);
+    out << ",\"candidates\":[";
+    bool first = true;
+    for (const auto& s : options) {
+      if (!s.storage.fits) continue;
+      if (!first) out << ',';
+      first = false;
+      out << "{\"name\":\"" << s.name << "\",\"l1_bytes\":" << s.storage.required_bytes
+          << ",\"dram_reads\":" << s.requests << ",\"dram_read_bytes\":" << s.cost.dram_read_bytes
+          << ",\"estimated_cycles\":" << s.cost.estimated_cycles << '}';
+    }
+    out << "],\"operations\":[{\"index\":2,\"method\":\"projection\",\"workers\":1,\"chips\":1,";
+    write_cost(out, plan.cost);
+    out << "}]}";
+    return out.str();
+  }
 
   // K is the innermost tile dimension for both inputs. Each tensor gets
   // a separate bank. C follows the traversal order for sequential stores.
@@ -90,8 +139,8 @@ struct gemm {
       {"L1_BYTES", memory.required_bytes}, {"DONE", boot - 4},
       {"A_L1", boot + memory.offsets[0]}, {"B_L1", boot + memory.offsets[1]},
       {"C_L1", boot + memory.offsets[2]}, {"PANEL_BYTES", plan.panel_bytes},
-      {"INNER_BYTES", plan.inner_bytes}, {"DRAM_READ_BYTES", plan.read_bytes},
-      {"DRAM_WRITE_BYTES", rows * cols * c_bytes},
+      {"INNER_BYTES", plan.inner_bytes}, {"DRAM_READ_BYTES", plan.cost.dram_read_bytes},
+      {"DRAM_WRITE_BYTES", plan.cost.dram_write_bytes},
       {"B_OUTER", plan.b_outer}, {"OUTER_TILES", plan.b_outer ? cols : rows},
       {"INNER_TILES", plan.b_outer ? rows : cols}, {"OUTER_STEP", plan.b_outer ? b_bytes : a_bytes},
       {"INNER_STEP", plan.b_outer ? a_bytes : b_bytes}, {"C_STEP", c_bytes},

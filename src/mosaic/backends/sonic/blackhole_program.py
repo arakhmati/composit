@@ -1,6 +1,7 @@
 """Compile Sonic's expression table into a single stage-selectable Blackhole program."""
 
 import ctypes as ct
+import json
 from functools import cached_property
 from math import prod
 from types import MappingProxyType
@@ -16,6 +17,7 @@ from mosaic.backends.x86.passes.generate_and_compile import _compile
 from . import blackhole_worker, program
 from .blackhole import BlackholeGemm
 from .blackhole_compiler import build
+from .blackhole_performance import cpp_rates
 
 
 def _input_ranges(library, i, stages, size):
@@ -54,17 +56,30 @@ def _output_ranges(library, i, stages, size):
         raise ValueError("Incomplete Blackhole graph output ranges")
 
 
-def _lower(graph, outputs, frozen, path, chips, reuse, fuse, limit):
+def _lower(graph, outputs, frozen, path, chips, reuse, fuse, limit, autotune, performance_model, rejected):
     table, _, _, inputs, weights, order = program.expressions(graph, outputs, frozen)
     source = f"""
 #include <sonic/blackhole_emit.hpp>
+#include <sonic/blackhole_search.hpp>
 using sonic::graph::Op;
 using sonic::graph::Packing;
 constexpr sonic::graph::Node expressions[] = {{
     {table}
 }};
 constexpr sonic::graph::model model(expressions, 1, {int(fuse)}, true);
-constexpr sonic::blackhole::Graph<model, {chips}, {int(reuse)}, {limit}ULL> plan;
+// Keep constexpr candidates local to this model. GNU unique template
+// statics would otherwise be shared between separately loaded programs.
+namespace {{
+using Base = sonic::blackhole::Graph<model, {chips}, {int(reuse)}, {limit}ULL>;
+struct Graph : Base {{ using Base::Base; }};
+using Search = sonic::blackhole::Search<Graph, {cpp_rates(performance_model)}, {int(autotune)}, {rejected}u>;
+constexpr auto& plan = Search::best.plan;
+}}
+extern "C" unsigned sonic_next_search() {{ return Search::next_search(); }}
+extern "C" const char* sonic_performance() {{
+    static const auto text = Search::report();
+    return text.c_str();
+}}
 extern "C" const char* sonic_program() {{
     static const auto text = sonic::blackhole::Emitter<plan>{{}}.generate({chips});
     return text.c_str();
@@ -88,7 +103,11 @@ extern "C" unsigned sonic_address(int i) {{
 extern "C" unsigned sonic_readers(int i) {{ return plan.actions[i].readers; }}
 """
     library = _compile(source, path, backend="sonic")
-    library.sonic_program.restype = library.sonic_method.restype = ct.c_char_p
+    library.sonic_program.restype = library.sonic_method.restype = library.sonic_performance.restype = ct.c_char_p
+    performance = json.loads(library.sonic_performance())
+    performance.update(scope="graph", rates=performance_model, autotune=autotune)
+    for field in ("links", "operations", "candidates"):
+        performance[field] = tuple(performance[field])
     for name in (
         "stages",
         "dram_bytes",
@@ -108,6 +127,7 @@ extern "C" unsigned sonic_readers(int i) {{ return plan.actions[i].readers; }}
     work = sum(prod(graph.nodes[node]["shapes"][0]) for node in order)
     plan = dict(
         chips=chips,
+        performance=performance,
         stages=library.sonic_stages(),
         methods=methods,
         dram_bytes=library.sonic_dram_bytes(),
@@ -131,10 +151,10 @@ extern "C" unsigned sonic_readers(int i) {{ return plan.actions[i].readers; }}
         i = position[node]
         uploads[node] = library.sonic_address(i), _input_ranges(library, i, plan["stages"], size(node))
     reads = [span for node in outputs for span in _output_ranges(library, position[node], plan["stages"], size(node))]
-    return library.sonic_program().decode(), plan, uploads, reads
+    return library.sonic_program().decode(), plan, uploads, reads, library.sonic_next_search()
 
 
-def compile_program(graph, outputs, frozen, path, limit, reuse, fuse, target):
+def compile_program(graph, outputs, frozen, path, limit, reuse, fuse, target, *, autotune, performance_model):
     chips = {"blackhole": 1, "quietbox": 4, "galaxy": 32}[target]
     if any(graph.nodes[node]["dtypes"][0] != np.float32 for node in outputs):
         raise NotImplementedError("Blackhole graph outputs must be float32")
@@ -146,22 +166,32 @@ def compile_program(graph, outputs, frozen, path, limit, reuse, fuse, target):
         if all(isinstance(data["operation"], Input) and len(data["shapes"][0]) == 2 for data in args) and (
             (shape[0] + 7) // 8 * ((shape[1] + 15) // 16) < 120 or limit < 131072
         ):
-            return BlackholeGemm(graph, outputs, frozen, path, limit, reuse)
-    return BlackholeProgram(graph, outputs, frozen, path, limit, reuse, fuse, chips)
+            return BlackholeGemm(
+                graph, outputs, frozen, path, limit, reuse, autotune=autotune, performance_model=performance_model
+            )
+    return BlackholeProgram(graph, outputs, frozen, path, limit, reuse, fuse, chips, autotune, performance_model)
 
 
 class BlackholeProgram:
-    def __init__(self, graph, outputs, frozen, path, limit, reuse, fuse, chips):
+    def __init__(self, graph, outputs, frozen, path, limit, reuse, fuse, chips, autotune, performance_model):
         self._limits = _embedding_limits(graph)
         path.mkdir(parents=True, exist_ok=True)
-        self._source, plan, self._bindings, self._outputs = _lower(
-            graph, outputs, frozen, path, chips, reuse, fuse, limit
-        )
         self.assembly_path = path / f"blackhole_{uuid4().hex}.S"
-        self.firmware, self._layout = self._build(False)
-        self.arena_bytes = self.required_bytes = self._layout["reserved"] + ((len(self.firmware) + 63) & ~63)
-        if self.required_bytes > limit:
-            raise MemoryError(f"Blackhole firmware and scratch require {self.required_bytes} L1 bytes")
+        rejected = 0
+        while True:
+            self._source, plan, self._bindings, self._outputs, rejected = _lower(
+                graph, outputs, frozen, path, chips, reuse, fuse, limit, autotune, performance_model, rejected
+            )
+            try:
+                self.firmware, self._layout = self._build(False)
+                self.arena_bytes = self.required_bytes = self._layout["reserved"] + ((len(self.firmware) + 63) & ~63)
+                if self.required_bytes > limit:
+                    raise MemoryError(f"Blackhole firmware and scratch require {self.required_bytes} L1 bytes")
+                break
+            except MemoryError:
+                # Feed the failed policy back to the compile-time search.
+                if not rejected:
+                    raise
         self.plan = MappingProxyType({**plan, **self._layout, "l1_bytes": self.required_bytes})
         self._inputs = {key: graph.nodes[key] for key in self._bindings}
         self._frozen = {key: self._value(key).copy() for key in self._inputs if key in frozen}

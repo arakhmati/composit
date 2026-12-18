@@ -99,15 +99,20 @@ struct alignas(64) BlockedProduct {
   }
 };
 
-struct Product : BlockedProduct<128, 32, 256> {
+template <unsigned Rows, unsigned Columns>
+struct ProductBlock : BlockedProduct<Rows, Columns, 256> {
+  static_assert(sizeof(BlockedProduct<Rows, Columns, 256>) <= sizeof(BlockedProduct<128, 32, 256>));
+
   template <class IO>
   void run(IO& io, unsigned a, unsigned b, unsigned c, unsigned m, unsigned k, unsigned n,
            unsigned index = 0, unsigned cores = 1) {
     auto load = [&](unsigned row, unsigned start, unsigned count) {
-      io.read(a + (row * k + start) * 4, line, count * 4);
+      io.read(a + (row * k + start) * 4, this->line, count * 4);
     };
-    multiply<false>(io, load, b, c, m, k, n, index, cores);
+    this->template multiply<false>(io, load, b, c, m, k, n, index, cores);
   }
 };
+
+using Product = ProductBlock<128, 32>;
 
 }  // namespace sonic::blackhole

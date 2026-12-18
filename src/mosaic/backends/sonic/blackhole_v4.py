@@ -9,11 +9,13 @@ import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import MappingProxyType
 from uuid import uuid4
 
 import numpy as np
 
 from .blackhole_compiler import _SOURCE, build
+from .blackhole_performance import cpp_rates, rates
 from mosaic.backends.sonic.blackhole_links import ethernet_peer
 from mosaic.backends.sonic.blackhole_profile import SonicDevice
 from mosaic.backends.sonic.blackhole_requests import Requests
@@ -41,14 +43,63 @@ _COMPRESSOR = {
 }
 
 
-def _build(path, *, profile=False, galaxy=False):
-    return build(
+def _projection(layout, name):
+    """Unpack the compile-time projection counters from the 32-bit ELF entries."""
+
+    def get(field):
+        return layout[f"{name}.{field}"]
+
+    def cycles(field):
+        return get(field) | get(field + "+") << 32
+
+    def mode(prefix):
+        return dict(
+            baseline_cycles=cycles(prefix + "base"),
+            estimated_cycles=cycles(prefix + "cycles"),
+            noc_bytes=get(prefix + "noc"),
+            busiest_noc_bytes=get(prefix + "busy"),
+            sync_events=get(prefix + "sync"),
+            noc_cycles=cycles(prefix + "noc_cycles"),
+            sync_cycles=cycles(prefix + "sync_cycles"),
+        )
+
+    return dict(
+        k=get("k"),
+        n=get("n"),
+        resident=bool(get("resident")),
+        baseline_workers=get("baseline_workers"),
+        workers=get("workers"),
+        mma=get("mma"),
+        max_mma_per_core=get("max_mma"),
+        dram_read_bytes=get("dram"),
+        busiest_bank_bytes=get("bank"),
+        compute_cycles=cycles("compute_cycles"),
+        dram_cycles=cycles("dram_cycles"),
+        single=mode("s."),
+        batch=mode("b."),
+    )
+
+
+def _build(path, *, profile=False, galaxy=False, autotune=False, performance_model=None):
+    defines = ["SONIC_TUNE=" + str(int(autotune)), "SONIC_RATES=" + cpp_rates(performance_model)]
+    if galaxy:
+        defines.append("SONIC_GALAXY")
+    firmware, layout = build(
         path,
         _SOURCE / "blackhole_v4.cpp",
         profile=profile,
-        defines=("SONIC_GALAXY",) if galaxy else (),
+        defines=defines,
         kernels=("blackhole_matvec.inc", "blackhole_tile.inc"),
     )
+    names = (key.removesuffix(".workers") for key in layout if key.endswith(".workers"))
+    plan = {key: value for key, value in layout.items() if "." not in key}
+    plan["performance"] = dict(
+        scope="v4_projections",
+        autotune=autotune,
+        rates=rates(performance_model),
+        projections={name: _projection(layout, name) for name in names},
+    )
+    return firmware, MappingProxyType(plan)
 
 
 def _install(device, p, w, experts):
@@ -224,16 +275,26 @@ class _Session(Requests):
 
 
 class DecoderBlock:
-    """Compiled V4-Pro layer 0 with four-way attention and per-request KV caching."""
+    """Compiled V4-Pro layer 0 with four-way attention and per-request KV caching.
 
-    def __init__(self, output_path, *, target="blackhole", memory_limit_bytes=None):
+    plan["performance"]["projections"] describes one invocation on one chip.
+    The kv plan also handles both compressor projections, mhc handles both
+    residual projections and gate/up/down apply to shared and routed experts.
+    """
+
+    def __init__(
+        self, output_path, *, target="blackhole", memory_limit_bytes=None, autotune=False, performance_model=None
+    ):
         if target not in ("blackhole", "quietbox", "galaxy"):
             raise ValueError("Expected a Blackhole topology")
+        if type(autotune) is not bool:
+            raise TypeError("autotune must be a bool")
         self._galaxy = target == "galaxy"
+        self._options = dict(galaxy=self._galaxy, autotune=autotune, performance_model=rates(performance_model))
         directory = Path(output_path)
         directory.mkdir(parents=True, exist_ok=True)
         self.assembly_path = directory / f"v4_pro_{uuid4().hex}.S"
-        self.firmware, self.plan = _build(self.assembly_path, galaxy=self._galaxy)
+        self.firmware, self.plan = _build(self.assembly_path, **self._options)
         self.arena_bytes = self.required_bytes = self.plan["l1_bytes"]
         if memory_limit_bytes is not None and self.required_bytes > memory_limit_bytes:
             raise MemoryError(f"V4 requires {self.required_bytes} bytes per Tensix core")
@@ -245,7 +306,7 @@ class DecoderBlock:
 
     @cached_property
     def profile_firmware(self):
-        firmware, layout = _build(self.assembly_path.with_suffix(".profile.S"), profile=True, galaxy=self._galaxy)
+        firmware, layout = _build(self.assembly_path.with_suffix(".profile.S"), profile=True, **self._options)
         if layout != self.plan:
             raise RuntimeError("Sonic profiling changed the V4 memory layout")
         return firmware
@@ -300,7 +361,8 @@ class DecoderBlock:
         with TemporaryDirectory() as tmp:
             path = Path(tmp)
             (path / "firmware").write_bytes(self.firmware if profile_path is None else self.profile_firmware)
-            (path / "layout.json").write_text(json.dumps([dict(self.plan), session.experts, cached, compression]))
+            layout = {key: value for key, value in self.plan.items() if key != "performance"}
+            (path / "layout.json").write_text(json.dumps([layout, session.experts, cached, compression]))
             for key in shapes:
                 np.save(path / (key + ".npy"), weights[key])
             args = [sys.executable, "-m", __name__, path, library]

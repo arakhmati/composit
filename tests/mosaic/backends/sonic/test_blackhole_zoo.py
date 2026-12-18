@@ -120,7 +120,8 @@ def test_galaxy_model_zoo_compile(tmp_path, name, shape, attention_layers):
 
 @pytest.mark.skipif(not os.environ.get("TT_METAL_SIMULATOR"), reason="requires stock Blackhole TTSim")
 @pytest.mark.parametrize("name", ["bert", "qa", "resnet50", "vae"])
-def test_blackhole_model_zoo_inference(tmp_path, monkeypatch, name):
+@pytest.mark.parametrize("autotune", [False, True])
+def test_blackhole_model_zoo_inference(tmp_path, monkeypatch, name, autotune):
     from ..x86.benchmark_model_zoo import as_numpy
 
     with torch.inference_mode():
@@ -134,8 +135,16 @@ def test_blackhole_model_zoo_inference(tmp_path, monkeypatch, name):
         monkeypatch.setattr(operation, "__call__", unexpected_python_operation)
 
     run = mosaic.compile(
-        model, constants=parameters.values(), backend="sonic", target="blackhole", output_path=tmp_path
+        model,
+        constants=parameters.values(),
+        backend="sonic",
+        target="blackhole",
+        output_path=tmp_path,
+        autotune=autotune,
     )
+    perf = run.plan["performance"]
+    assert perf["autotune"] is autotune
+    assert perf["estimated_cycles"] <= perf["baseline_cycles"]
     assert run.plan["chips"] == 1
     assert run.plan["methods"].count("flash_attention") == {"bert": 2, "qa": 2, "resnet50": 0, "vae": 1}[name]
     actual = run()

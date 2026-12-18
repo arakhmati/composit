@@ -1,6 +1,7 @@
 #pragma once
 
 #include "blackhole_ethernet.hpp"
+#include "blackhole_protocol.hpp"
 
 namespace sonic::blackhole::pipeline {
 struct Edge {
@@ -37,7 +38,6 @@ static_assert(valid(quietbox) && valid(galaxy));
 
 // Reserve one independent source/destination slot per outstanding packet
 // in Ethernet SRAM. Only the current packet occupies the BRISC stack.
-constexpr unsigned chunk_bytes = 8192, window = 32;
 constexpr unsigned slot_bytes = ethernet::packet_bytes(chunk_bytes);
 static_assert(ethernet::ack_mailbox + 16 + window * slot_bytes <= ethernet::mailbox_end);
 struct alignas(64) Packet {

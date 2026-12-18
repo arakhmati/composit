@@ -167,7 +167,7 @@ bands of eight rows. For convolutions the rows are output pixels in batch
 order. Each chip accumulates the entire reduction dimension for its band,
 so there is no cross-chip sum. FlashAttention stays on its pipeline stage.
 
-The current compile-time heuristic requires at least 32 row strips and
+The default compile-time heuristic requires at least 32 row strips and
 4,160 output tiles of 8×16 across the product. A partial last strip counts.
 For batched products, each matrix must have a multiple of eight rows.
 The planner also requires 64 elements of reduction depth per potential
@@ -271,6 +271,125 @@ and 129 acknowledgments for that transfer. The tests also check a
 256×64 by 64×512 projection between pointwise chains. Moving the middle
 boundary before the projection cuts payload across the three links from
 1,114,112 to 655,360 bytes.
+
+### Compile-time performance model and autotuning
+
+Sonic scores the default schedule on every Blackhole, QuietBox and Galaxy
+compile. Set `autotune=True` to compare schedules for **one forward pass**.
+The [C++26 search](../../src/extensions/sonic/include/sonic/blackhole_search.hpp)
+runs during constant evaluation. It needs neither a simulator nor example
+tensor values. Python passes the graph and rates to C++, reads the report
+and assembles the selected program. The device executes direct calls with
+fixed block sizes and worker counts.
+
+```python
+run = mosaic.compile(
+    logits, backend="sonic", target="galaxy", output_path="build/tuned",
+    autotune=True, performance_model={"ethernet_bytes_per_cycle": 12},
+)
+p = run.plan["performance"]
+print(p["selected"], p["baseline_cycles"], p["estimated_cycles"])
+for c in p["candidates"]:
+    print(c["name"], c["feasible"], c["estimated_cycles"])
+for op in sorted(p["operations"], key=lambda op: -op["estimated_cycles"])[:5]:
+    print(op["index"], op["method"], op["chips"], op["workers"],
+          op.get("block"), op["estimated_cycles"])
+```
+
+The current rates are **uncalibrated**. Use scores to rank schedules under
+the same assumptions. TTSim can check output values, tile counts and byte
+counts. It cannot determine hardware cycles, latency or peak utilization.
+
+#### What the search changes
+
+The baseline is the original schedule. The search compares it with applicable
+alternatives. It breaks ties in favor of the first candidate.
+
+| Graph policy | Decision |
+| --- | --- |
+| `blocked` | Keep placement and tune local matrix products and convolutions. |
+| `streaming` | Read operands directly from DRAM and keep the intermediate arena. |
+| `single_stage` | Run on one active chip and remove inter-chip transfers. |
+| `pipeline` | Use stage-local kernels in place of Galaxy collectives. |
+| `separate_norm` | Keep the normal sharding heuristic and evaluate GroupNorm as separate operations. |
+| `wider_shards` | Try all 32 chips for products with more tiles than one chip has workers, including partial grids. Keep at least 32 row strips and the batched alignment requirement. |
+
+Each alternative rebuilds lifetimes, placements, transfers and SRAM/DRAM
+allocations. Each product tries four output block shapes. Stage-local
+products can also use the original worker count, half, or a quarter,
+rounded up. The launch grid stays fixed for barriers and SRAM ownership.
+Sharded kernels use the entire grid. K slices and accumulation order stay
+fixed. The search respects `fuse_kernels` and keeps the chosen FlashAttention
+semantics, including the behavior of fully masked rows.
+
+The compiler excludes plans that fail allocation. Firmware size becomes
+known at link time. If the selected image exceeds L1, Sonic excludes that
+policy and repeats the compile-time choice. The final report marks these
+candidates with `rejected="l1_bytes"`. Compilation fails if no schedule fits.
+The search covers a bounded set of policies. It does not exhaust all
+possible partitions or optimize throughput across independent requests.
+
+#### Reading a score
+
+For each materialized operation, the [cost model](../../src/extensions/sonic/include/sonic/blackhole_cost.hpp)
+uses integer arithmetic and rounds transfer times up.
+
+```text
+compute  = peak tile MMAs on a worker × mma_cycles + scalar work per worker × scalar_cycles
+DRAM     = busiest bank bytes / dram_bytes_per_cycle
+NoC      = busiest endpoint bytes / noc_bytes_per_cycle
+Ethernet = busiest directed link bytes / ethernet_bytes_per_cycle
+sync     = synchronization events × sync_cycles + acknowledgments × ack_cycles
+score    = max(compute, DRAM, NoC) + Ethernet + sync
+```
+
+The graph sums **operation scores**. It also sums each component across
+operations, so different layers can have different limiting resources.
+`max_mma_per_core` for a graph sums the operation peaks. The busiest
+worker can change from one operation to the next. `idle_mma_slots` counts
+unused tile slots relative to each operation's grid and busiest worker.
+`links` lists active directions by logical stage. Match them to physical
+ports with `run.plan["routes"]`. Graph-level `busiest_link_bytes` is the
+maximum cumulative wire traffic over those directions.
+
+| Optional rate override | Default | Unit |
+| --- | ---: | --- |
+| `mma_cycles` | 16 | cycles per 8×16×16 tile MMA |
+| `scalar_cycles` | 1 | cycles per scalar work unit |
+| `dram_bytes_per_cycle` | 48 | bytes per bank per cycle |
+| `noc_bytes_per_cycle` | 32 | bytes per endpoint per cycle |
+| `ethernet_bytes_per_cycle` | 20 | bytes per directed link per cycle |
+| `sync_cycles` | 32 | cycles per blocking event |
+| `ack_cycles` | 128 | cycles per Ethernet acknowledgment |
+
+Pass any subset as `performance_model` to `mosaic.compile`,
+`mosaic.compile_graph` or `mosaic.evaluate`. Use positive 32-bit integers.
+The two synchronization rates may also be zero. The effective rates appear
+in `p["rates"]`. Changing rates without enabling tuning rescores the default
+schedule. Cached evaluation includes the rate values and tuning flag in its key.
+
+Tile counts include edge padding and causal FlashAttention skips. The
+[traffic model](../../src/extensions/sonic/include/sonic/blackhole_traffic.hpp)
+follows packet windows, ACKs, forwarding, halo exchanges and reductions.
+The [local estimates](../../src/extensions/sonic/include/sonic/blackhole_estimate.hpp)
+approximate partial blocks, SRAM locality, scalar work, synchronization and
+accesses to the eight DRAM banks. They exclude host transfers, instruction
+fetch, routing contention and launch time. Compare the selected plan with
+`run(profile_path=...)` to check actual counters for a given workload.
+
+Two specialized schedules have separate reports.
+
+* `scope="gemm"` compares streaming, single-operand panels and both
+  whole-operand cache orders that fit the L1 limit. The model counts
+  padded transfers and 16 KiB bursts. For 8×256 by 256×16, the tuned
+  program reads the same 24,576 bytes in two requests instead of 32.
+* `scope="v4_projections"` reports entries such as
+  `p["projections"]["gate"]["batch"]` for one projection invocation on
+  one chip. The [projection search](../../src/extensions/sonic/include/sonic/blackhole_v4_cost.hpp)
+  chooses worker counts for both single-token and eight-row execution.
+  It scores producers and consumers of resident inputs together and
+  requires each mode to score at least as well as its baseline. The decoder
+  has no single static score because cache lengths and expert routes vary.
 
 ### Model zoo checks
 

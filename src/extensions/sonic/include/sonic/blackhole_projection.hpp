@@ -98,12 +98,12 @@ struct alignas(64) Projection {
   }
 
   template <class Matrix>
-  void run(unsigned count, unsigned lanes, const float* x, Matrix w, float* y, float* panel, bool resident) {
+  void run(unsigned count, unsigned lanes, const float* x, Matrix w, float* y, float* panel) {
     if (!count || count > Capacity) __builtin_trap();
     const unsigned strips = w.n / 16;
-    const unsigned active = count < strips ? count : strips;
+    const unsigned active = count < w.workers ? count : w.workers;
     job = {reinterpret_cast<unsigned>(x), reinterpret_cast<unsigned>(y), lanes, active,
-           {w.offset, w.offset + w.stripe()}, w.k, strips, resident};
+           {w.offset, w.offset + w.stripe()}, w.k, strips, w.resident};
     for (unsigned i = 1; i < active; ++i) complete[i] = 0;
     asm volatile("fence iorw, iorw" ::: "memory");
     workers(0x47000);

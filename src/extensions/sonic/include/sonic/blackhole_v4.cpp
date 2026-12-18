@@ -2,7 +2,7 @@
 // All linear projections run through the Tensix matrix unit. BRISC handles
 // normalization, nonlinearities, reduction and dispatch to the projections.
 #include "blackhole_pipeline.hpp"
-#include "blackhole_projection.hpp"
+#include "blackhole_v4_cost.hpp"
 #include "blackhole_cache.hpp"
 
 namespace sonic::blackhole {
@@ -36,11 +36,36 @@ constexpr unsigned heads_per_chip = heads / chips, groups_per_chip = groups / ch
 constexpr unsigned group_width = (heads / groups) * head_dim;
 constexpr unsigned all_chips = (1u << chips) - 1;
 
+// A physical Tensix tile holds eight token rows. An incomplete batch
+// stores only real residuals, KV entries and network payloads. A single
+// row retains the broadcast matvec path without any DRAM spill.
+constexpr unsigned batch_size = 8;
+#ifdef SONIC_GALAXY
+constexpr unsigned cores = 130;
+#else
+constexpr unsigned cores = 120;
+#endif
+
+namespace plans {
+using Plan = ProjectionPlan<cores, batch_size>;
+constexpr auto query = Plan::pair(hidden, q_rank, head_dim);
+constexpr Plan q_a = query.producer, kv = query.consumer;
+constexpr Plan q_b(q_rank, heads_per_chip * head_dim);
+constexpr Plan o_a(group_width, o_rank);
+constexpr Plan o_b(groups_per_chip * o_rank, hidden);
+constexpr Plan router(hidden, experts);
+constexpr auto expert = Plan::pair(hidden, intermediate, intermediate);
+constexpr Plan gate = expert.producer, up = expert.consumer;
+constexpr Plan down(intermediate, hidden);
+constexpr Plan mhc(streams, 32);
+}  // namespace plans
+
 // Lay out the same address interval in every bank. The packed FP32
 // matrix consists of N/16 consecutive strips, each with its entire K.
 // A bank boundary always falls between complete 16 KiB NoC reads.
 struct Matrix {
-  unsigned offset, k, n;
+  unsigned offset, k, n, workers;
+  bool resident;
   constexpr unsigned stripe() const { return k * n * sizeof(float) / banks; }
   constexpr Matrix next(unsigned index) const {
     // The final routed slot and every dense allocation are checked at
@@ -48,28 +73,29 @@ struct Matrix {
     if consteval {
       if (offset + 1ull * index * stripe() > bank_limit) __builtin_trap();
     }
-    return {offset + index * stripe(), k, n};
+    return {offset + index * stripe(), k, n, workers, resident};
   }
 };
 
-template <unsigned K, unsigned N>
+template <const plans::Plan& plan>
 constexpr Matrix matrix(unsigned offset) {
+  constexpr unsigned K = plan.k, N = plan.n;
   static_assert(noc::max_transfer == 16384 && K && N && K % 256 == 0 && N % 16 == 0);
   static_assert(4ull * K * N <= bank_limit && 4ull * K * N % (banks * noc::max_transfer) == 0);
-  return {offset, K, N};
+  return {offset, K, N, plan.selected.workers, plan.resident};
 }
 
 // q_b partitions output columns by head. o_a keeps whole groups local,
 // and o_b partitions input rows so only the hidden-width sum crosses chips.
-constexpr auto q_a = matrix<hidden, q_rank>(weights_base);
-constexpr auto q_b = matrix<q_rank, heads_per_chip * head_dim>(q_a.next(1).offset);
-constexpr auto kv = matrix<hidden, head_dim>(q_b.next(1).offset);
-constexpr auto o_a = matrix<group_width, o_rank>(kv.next(1).offset);
-constexpr auto o_b = matrix<groups_per_chip * o_rank, hidden>(o_a.next(groups_per_chip).offset);
-constexpr auto router = matrix<hidden, experts>(o_b.next(1).offset);
-constexpr auto shared = matrix<hidden, intermediate>(router.next(1).offset);
-constexpr auto attn_fn = matrix<streams, 32>(shared.next(3).offset), ffn_fn = attn_fn.next(1);
-constexpr auto compress_kv = matrix<hidden, head_dim>(ffn_fn.next(1).offset), compress_gate = compress_kv.next(1);
+constexpr auto q_a = matrix<plans::q_a>(weights_base);
+constexpr auto q_b = matrix<plans::q_b>(q_a.next(1).offset);
+constexpr auto kv = matrix<plans::kv>(q_b.next(1).offset);
+constexpr auto o_a = matrix<plans::o_a>(kv.next(1).offset);
+constexpr auto o_b = matrix<plans::o_b>(o_a.next(groups_per_chip).offset);
+constexpr auto router = matrix<plans::router>(o_b.next(1).offset);
+constexpr auto shared = matrix<plans::gate>(router.next(1).offset);
+constexpr auto attn_fn = matrix<plans::mhc>(shared.next(3).offset), ffn_fn = attn_fn.next(1);
+constexpr auto compress_kv = matrix<plans::kv>(ffn_fn.next(1).offset), compress_gate = compress_kv.next(1);
 // Raw bias rows and the cache remain local to bank 2.
 constexpr auto compress_bias_offset = compress_gate.next(1).offset;
 static_assert(cache::bank < banks && head_dim == cache::width);
@@ -78,7 +104,7 @@ static_assert(compress_bias_offset >= weights_base &&
               "Dense projection overlaps the KV cache");
 
 constexpr Matrix expert(unsigned id) {
-  return matrix<hidden, intermediate>(expert_base + (id % per_chip) * expert_stride);
+  return matrix<plans::gate>(expert_base + (id % per_chip) * expert_stride);
 }
 static_assert(expert(per_chip - 1).next(3).offset <= weights_base);
 static_assert(expert_stride == 3 * shared.stripe());
@@ -117,10 +143,6 @@ consteval bool valid_tree() {
 }
 static_assert(valid_tree());
 
-// A physical Tensix tile holds eight token rows. An incomplete batch
-// stores only real residuals, KV entries and network payloads. A single
-// row retains the broadcast matvec path without any DRAM spill.
-constexpr unsigned batch_size = 8;
 static_assert(cache::base + 1ull * cache::max_requests * sizeof(cache::Slot) <= bank_limit);
 
 struct Token {
@@ -182,12 +204,6 @@ struct Experts {
   float projected[batch_size * hidden], gate[batch_size * intermediate], up[batch_size * intermediate];
 };
 
-#ifdef SONIC_GALAXY
-constexpr unsigned cores = 130;
-#else
-constexpr unsigned cores = 120;
-#endif
-
 // The controller streams through its residual array. Each active row of a
 // multirow batch lives in the same array on a different projection worker.
 constexpr unsigned residual_first_core = 1;
@@ -231,6 +247,23 @@ struct Entry {
 };
 #define FIELD(name) {#name, memory_base + __builtin_offsetof(Memory, name)}
 #define MATRIX(name) {#name "_offset", name.offset}, {#name "_stripe", name.stripe()}
+// The host extracts .layout separately and never installs it in L1. Cycle
+// estimates can exceed 32 bits when callers override the default rates.
+#define CYCLES(key, value) {key, unsigned(value)}, {key "+", unsigned((value) >> 32)}
+#define MODE(key, base, cost) \
+    CYCLES(key "base", base.estimated_cycles), CYCLES(key "cycles", cost.estimated_cycles), \
+    {key "noc", cost.noc_bytes}, {key "busy", cost.busiest_noc_bytes}, {key "sync", cost.sync_events}, \
+    CYCLES(key "noc_cycles", cost.noc_cycles), CYCLES(key "sync_cycles", cost.sync_cycles)
+#define PROJECTION(name) \
+    {#name ".k", plans::name.k}, {#name ".n", plans::name.n}, {#name ".resident", plans::name.resident}, \
+    {#name ".baseline_workers", plans::name.baseline.workers}, {#name ".workers", plans::name.selected.workers}, \
+    {#name ".mma", plans::name.selected.single.mma}, {#name ".max_mma", plans::name.selected.single.max_mma_per_core}, \
+    {#name ".dram", plans::name.selected.single.dram_read_bytes}, \
+    {#name ".bank", plans::name.selected.single.busiest_bank_bytes}, \
+    CYCLES(#name ".compute_cycles", plans::name.selected.single.compute_cycles), \
+    CYCLES(#name ".dram_cycles", plans::name.selected.single.dram_cycles), \
+    MODE(#name ".s.", plans::name.baseline.single, plans::name.selected.single), \
+    MODE(#name ".b.", plans::name.baseline.batch, plans::name.selected.batch)
 extern "C" [[gnu::section(".layout"), gnu::used]] const Entry layout[] = {
     {"chips", chips}, {"per_chip", per_chip}, {"done", done}, {"l1_bytes", memory_base + sizeof(Memory) + 16384},
     {"max_requests", cache::max_requests}, {"max_length", cache::max_length}, {"window", cache::window},
@@ -246,7 +279,12 @@ extern "C" [[gnu::section(".layout"), gnu::used]] const Entry layout[] = {
     {"scratch", memory_base + __builtin_offsetof(Memory, moe.scratch)},
     FIELD(attn_norm), FIELD(attn_base), FIELD(attn_scale), FIELD(ffn_norm), FIELD(ffn_base), FIELD(ffn_scale),
     FIELD(q_norm), FIELD(kv_norm), FIELD(sinks), MATRIX(q_a), MATRIX(q_b), MATRIX(kv), MATRIX(o_a),
-    MATRIX(o_b), MATRIX(router), MATRIX(attn_fn), MATRIX(ffn_fn), MATRIX(shared)};
+    MATRIX(o_b), MATRIX(router), MATRIX(attn_fn), MATRIX(ffn_fn), MATRIX(shared),
+    PROJECTION(q_a), PROJECTION(q_b), PROJECTION(kv), PROJECTION(o_a), PROJECTION(o_b),
+    PROJECTION(router), PROJECTION(gate), PROJECTION(up), PROJECTION(down), PROJECTION(mhc)};
+#undef PROJECTION
+#undef MODE
+#undef CYCLES
 #undef FIELD
 #undef MATRIX
 
@@ -282,9 +320,9 @@ struct Storage {
   void write(unsigned offset, void* data, unsigned bytes) { copy<true>(base + offset, data, bytes); }
 };
 
-inline void project(Memory& s, const float* x, Matrix w, float* y, bool resident = false) {
+inline void project(Memory& s, const float* x, Matrix w, float* y) {
   // A zero count also supports a controller-only launch without a grid.
-  s.projection.run(s.grid.count ? s.grid.count : 1, s.lanes(), x, w, y, s.panel, resident);
+  s.projection.run(s.grid.count ? s.grid.count : 1, s.lanes(), x, w, y, s.panel);
 }
 
 // Packed matrices are [columns / 16, lanes, 16]. Keep intermediate
@@ -406,10 +444,10 @@ void attention_input(Memory& s) {
   project(s, input.hidden_rows, q_a, input.latent);
   // All following projections read the same immutable activation, and
   // their worker sets are subsets of the query projection's worker set.
-  project(s, input.hidden_rows, kv, input.keys, true);
+  project(s, input.hidden_rows, kv, input.keys);
   if (s.compression) {
-    project(s, input.hidden_rows, compress_kv, input.values, true);
-    project(s, input.hidden_rows, compress_gate, input.gates, true);
+    project(s, input.hidden_rows, compress_kv, input.values);
+    project(s, input.hidden_rows, compress_gate, input.gates);
   }
   unsigned groups_ready = 0;
   for (unsigned row = 0; row < s.count; ++row) {
@@ -504,7 +542,7 @@ void swiglu(Memory& s, unsigned id) {
     selected[row] = i;
   }
   project(s, work.input, gate, work.gate);
-  project(s, work.input, gate.next(1), work.up, true);
+  project(s, work.input, matrix<plans::up>(gate.next(1).offset), work.up);
   for (unsigned row = 0; row < s.count; ++row) {
     if (selected[row] == 6) continue;
     for (unsigned i = row * 16; i < intermediate * s.lanes(); i += s.lanes() * 16) {
@@ -515,7 +553,7 @@ void swiglu(Memory& s, unsigned id) {
       }
     }
   }
-  project(s, work.gate, matrix<intermediate, hidden>(gate.next(2).offset), work.projected);
+  project(s, work.gate, matrix<plans::down>(gate.next(2).offset), work.projected);
   for (unsigned row = 0; row < s.count; ++row) {
     if (selected[row] == 6) continue;
     const float weight = id == experts ? 1.f : s.dispatch.rows[row].scores[selected[row]];

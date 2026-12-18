@@ -1,0 +1,197 @@
+"""Check that Sonic's compile-time scores determine the emitted Blackhole firmware."""
+
+import json
+import os
+import shutil
+
+import numpy as np
+import pytest
+
+import composit as cnp
+import mosaic
+
+compiler = pytest.mark.skipif(
+    not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),
+    reason="requires the RISC-V C++26 cross-compiler",
+)
+simulator = pytest.mark.skipif(not os.environ.get("TT_METAL_SIMULATOR"), reason="requires stock Blackhole TTSim")
+
+
+def _compile(path, *outputs, **kwargs):
+    return mosaic.compile(*outputs, output_path=path, backend="sonic", target="blackhole", **kwargs)
+
+
+def test_performance_inputs(tmp_path):
+    x = cnp.nn.relu(cnp.asarray(np.ones(2, dtype=np.float32)))
+    for backend in ("sonic", "x86"):
+        with pytest.raises(ValueError, match="Blackhole target"):
+            mosaic.compile(x, output_path=tmp_path, backend=backend, autotune=True)
+    with pytest.raises(TypeError, match="autotune"):
+        _compile(tmp_path, x, autotune=1)
+    with pytest.raises(TypeError, match="mapping"):
+        _compile(tmp_path, x, performance_model=42)
+    with pytest.raises(ValueError, match="Unknown Blackhole rate"):
+        _compile(tmp_path, x, performance_model={"not_a_rate": 1})
+    for rate in (False, 1.5, -1, 0, 2**32, "1"):
+        with pytest.raises(ValueError, match="mma_cycles"):
+            _compile(tmp_path, x, performance_model={"mma_cycles": rate})
+
+
+def _check_cost(run):
+    p = run.plan["performance"]
+    assert p["scope"] == "graph"
+    assert p["estimated_cycles"] <= p["baseline_cycles"]
+    feasible = [c for c in p["candidates"] if c["feasible"]]
+    best = min(feasible, key=lambda c: c["estimated_cycles"])
+    assert best["name"] == p["selected"]
+    assert best["stages"] == run.plan["stages"]
+    for key in ("dram_bytes", "sram_bytes_per_core"):
+        assert best[key] == run.plan[key]
+    for key in ("estimated_cycles", "mma", "dram_read_bytes", "dram_write_bytes", "wire_bytes"):
+        assert best[key] == p[key] == sum(op[key] for op in p["operations"])
+    for key in ("dram_read_bytes", "dram_write_bytes"):
+        assert sum(p[key + "_per_bank"]) == p[key]
+    for op in p["operations"]:
+        i = op["index"]
+        assert (op["method"], op["workers"], op["chips"], op["stage"]) == tuple(
+            run.plan[key][i] for key in ("methods", "op_cores", "op_chips", "op_stages")
+        )
+        local = max(op["compute_cycles"], op["noc_cycles"], op["dram_cycles"])
+        assert op["estimated_cycles"] == local + op["sync_cycles"] + op["ethernet_cycles"]
+    return p
+
+
+@compiler
+@simulator
+def test_autotune_changes_emitted_products(tmp_path):
+    rng = np.random.default_rng(99)
+    a, b = (rng.integers(-4, 5, size=shape).astype(np.float32) for shape in ((256, 32), (32, 480)))
+    gemm = cnp.asarray(a) @ cnp.asarray(b)
+    image = cnp.asarray(a.reshape(1, 16, 16, 32))
+    conv = cnp.nn.convolution(image, cnp.asarray(b.T[:, None, None, :].copy()), channels_last=True)
+
+    # Leave no space for shared preloads so the firmware exposes tile reuse in DRAM counters.
+    def execute(tune):
+        run = _compile(tmp_path, gemm, conv, memory_limit_bytes=524288, autotune=tune)
+        p = _check_cost(run)
+        assert run.required_bytes <= 524288 and not run.plan["cached_input_bytes"]
+        path = tmp_path / f"products-{tune}.json"
+        for result in run(profile_path=path):
+            np.testing.assert_array_equal(result.reshape(256, 480), a @ b)
+        measured = json.loads(path.read_text())["totals"]
+        assert measured["mma"] == p["mma"] == 3840
+        assert measured["dram_write_bytes"] == p["dram_write_bytes"] == 2 * 256 * 480 * 4
+        assert measured["dram_read_bytes"] == p["dram_read_bytes"]
+        return p, measured["dram_read_bytes"]
+
+    base, before = execute(False)
+    tuned, after = execute(True)
+    assert before > after
+    assert tuned["estimated_cycles"] < tuned["baseline_cycles"] == base["estimated_cycles"]
+    assert tuned["selected"] == "blocked"
+    assert len(base["candidates"]) == 1
+    assert all(op["alternatives"] > 1 for op in tuned["operations"])
+    # Input order determines which tensors share a bank. Depending on
+    # the layout, changing the block, worker count or both can win.
+    assert any(
+        (a["workers"], a["block"]) != (b["workers"], b["block"])
+        for a, b in zip(base["operations"], tuned["operations"], strict=True)
+    )
+
+
+@compiler
+def test_independent_models_and_ties(tmp_path):
+    # Load two shared libraries with identical template options in one process.
+    # Their selected plans must stay local to each expression table.
+    x = cnp.asarray(np.ones((128, 64), dtype=np.float32))
+    y = cnp.asarray(np.ones((64, 128), dtype=np.float32))
+    relu = _compile(tmp_path, cnp.nn.relu(x), autotune=True)
+    dense = _compile(tmp_path, x @ y, autotune=True)
+    first, second = _check_cost(relu), _check_cost(dense)
+    assert first["mma"] == 0 and first["selected"] == "baseline"
+    assert second["mma"] == 16 * 8 * 4
+    assert second["dram_read_bytes"] == (128 * 64 + 64 * 128) * 4
+    assert any(c["name"] == "streaming" for c in second["candidates"])
+
+
+@compiler
+@simulator
+def test_cached_evaluate_with_rates(tmp_path):
+    a = np.arange(-32, 32, dtype=np.float32)
+    y = cnp.nn.relu(cnp.asarray(a))
+    for _ in range(2):
+        out = mosaic.evaluate(
+            y,
+            output_path=tmp_path,
+            backend="sonic",
+            target="blackhole",
+            autotune=True,
+            performance_model={"sync_cycles": 0},
+        )
+        np.testing.assert_array_equal(out, np.maximum(a, 0))
+        a += 1
+
+
+@compiler
+def test_partial_galaxy_grids(tmp_path):
+    # One output strip per rank, 128 columns of tiles per strip. This falls
+    # short of the original 130-tile threshold by two tiles on each chip.
+    a = cnp.asarray(np.ones((256, 128), dtype=np.float32))
+    b = cnp.asarray(np.ones((128, 2048), dtype=np.float32))
+    run = mosaic.compile_graph(
+        a @ b,
+        backend="sonic",
+        target="galaxy",
+        output_path=tmp_path,
+        autotune=True,
+        performance_model={"mma_cycles": 4096},
+    ).bind()
+    p = _check_cost(run)
+    assert p["selected"] == "wider_shards"
+    assert p["mma"] == 32 * 128 * 8
+    assert p["max_mma_per_core"] == 8
+    assert p["idle_mma_slots"] == 32 * 2 * 8
+    assert p["operations"][0]["chips"] == 32 and p["payload_bytes"] == 0
+    assert p["estimated_cycles"] < p["baseline_cycles"]
+    if os.getenv("COMPOSIT_BLACKHOLE_X32_SIMULATOR"):
+        path = tmp_path / "shards.json"
+        np.testing.assert_array_equal(run(profile_path=path), np.full((256, 2048), 128, dtype=np.float32))
+        counters = json.loads(path.read_text())["phases"][0]
+        assert counters["totals"]["mma"] == p["mma"]
+        assert max(core["mma"] for core in counters["cores"]) == p["max_mma_per_core"]
+
+
+@compiler
+def test_causal_flash_peak_includes_the_last_query_strip(tmp_path):
+    q, k, v = (cnp.asarray(np.full((1, 1, 512, 64), i, dtype=np.float32)) for i in range(1, 4))
+    y = cnp.nn.scaled_dot_product_attention(q, k, v, is_causal=True)
+    run = _compile(tmp_path, y, autotune=True)
+    p = _check_cost(run)
+    assert p["operations"][0]["method"] == "flash_attention"
+    assert p["mma"] == 2 * sum(range(1, 33)) * 8
+    assert p["max_mma_per_core"] == 32 * 8
+
+
+@compiler
+def test_linker_can_reject_winning_schedule(tmp_path, monkeypatch):
+    from mosaic.backends.sonic import blackhole_program
+
+    original_build = blackhole_program.build
+    attempts = 0
+
+    def limited_link(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise MemoryError("image does not fit")
+        return original_build(*args, **kwargs)
+
+    monkeypatch.setattr(blackhole_program, "build", limited_link)
+    x = cnp.asarray(np.ones(1024, dtype=np.float32))
+    run = mosaic.compile(cnp.nn.relu(x) + x, backend="sonic", target="quietbox", output_path=tmp_path, autotune=True)
+    p = _check_cost(run)
+    assert attempts == 2
+    assert p["selected"] == "baseline"
+    assert run.plan["stages"] == 2
+    (rejected,) = [c for c in p["candidates"] if not c["feasible"]]
+    assert rejected["name"] == "single_stage" and rejected["rejected"] == "l1_bytes"
