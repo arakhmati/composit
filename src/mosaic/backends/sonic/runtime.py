@@ -166,6 +166,7 @@ def compile_graph(
     *output_vars,
     output_path,
     backend="sonic",
+    target="cpu",
     constants=(),
     num_threads=1,
     reuse_buffers=True,
@@ -177,19 +178,36 @@ def compile_graph(
     """Compile a Sonic graph without allocating its intermediate tensor storage."""
     if backend != "sonic":
         raise ValueError("Separate arena binding requires backend='sonic'")
+    if target not in ("cpu", "blackhole", "quietbox", "galaxy"):
+        raise ValueError(f"Unknown Sonic target {target!r}")
     if not output_vars:
         raise ValueError("Expected at least one output")
     threads = _thread_count(num_threads)
     limit = np.iinfo(np.intp).max if memory_limit_bytes is None else _capacity(memory_limit_bytes)
     options = (limit, *map(_capacity, arena_sizes))
+    if target != "cpu":
+        from model_zoo.deepseek_v4 import DecoderLayer
+
+        if threads != 1 or len(options) != 1:
+            raise ValueError("Blackhole selects cores automatically. Only memory_limit_bytes applies")
+        if any(isinstance(var, DecoderLayer) for var in output_vars):
+            if len(output_vars) != 1 or constants or input_var_to_scheme or not reuse_buffers or not fuse_kernels:
+                raise ValueError("V4 requires a standalone fused decoder. Bind its weights with session()")
+            from .blackhole_v4 import DecoderBlock
+
+            return DecoderBlock(output_path, target=target, memory_limit_bytes=limit)
     frozen = set()
     for var in constants:
         if not isinstance(var.graph.nodes[var.node]["operation"], Input):
             raise ValueError(f"Expected an input tensor for constant {var.node.name}")
         frozen.add(var.node)
     graph = compose_outputs(output_vars)
-    validate_graph(graph, input_var_to_scheme)
+    validate_graph(graph, input_var_to_scheme, blackhole=target != "cpu")
     outputs = [var.node for var in output_vars]
+    if target != "cpu":
+        from .blackhole_program import compile_program
+
+        return compile_program(graph, outputs, frozen, Path(output_path), limit, reuse_buffers, fuse_kernels, target)
     requested = set(outputs)
     graph = matmul.mark_frozen_panels(graph, frozen, requested)
     graph = image.mark_frozen_filters(graph, frozen, requested)

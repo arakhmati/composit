@@ -1,0 +1,119 @@
+Experimental dual Blackhole Galaxy topology for Tenstorrent ttsim v1.19.0
+SPDX-License-Identifier: Apache-2.0
+Base files copyright 2025-2026 Tenstorrent USA, Inc.
+Modified for Composit to add a 16x4 mesh and a shared PCI domain.
+The instruction implementations and the Ethernet transfer model are unchanged.
+
+--- a/src/rules.py
++++ b/src/rules.py
+@@ -16,6 +16,7 @@
+     (1, 'bh_x2',  'bh',  2,  2, None),
+     (1, 'bh_x4',  'bh',  4,  4, None), # QuietBox 2: two P300 cards, 2x2 mesh, all MMIO
+     (1, 'bh_x32', 'bh', 32, 32, None), # BH Galaxy: 32 BH chips, 8x4 torus xy, all MMIO (BDF)
++    (1, 'bh_x64', 'bh', 64, 64, None), # dual Blackhole Galaxy, 16x4 mesh
+ ]
+
+ def rules(ctx):
+@@ -100,7 +101,7 @@
+     build_targets = []
+     old_path_targets = []
+     for (tt_arch_version, chip, data_chip, num_chips, num_mmio_chips, num_mem_chips) in CONFIGS:
+-        if chip == 'bh_x32' and ctx.host.arch != 'x86_64':
++        if chip in ('bh_x32', 'bh_x64') and ctx.host.arch != 'x86_64':
+             continue # -mcmodel=medium is x86_64 only; bh_x32 BSS of ~6.9GB is too large for aarch64
+
+         for flavor in flavors:
+--- a/src/libttsim.cpp
++++ b/src/libttsim.cpp
+@@ -105,6 +105,11 @@
+     uint32_t bus = (bus_device_function >> 8) & 0xFF;
+     if (function) {
+         return g_num_mmio_chips; // single-function endpoints; functions 1-7 are absent
++    }
++    if (g_num_chips == 64) {
++        // Present the two hosts in one synthetic PCI domain, buses 1..32 and 33..64.
++        TTSIM_ASSERT(g_num_mmio_chips == 64);
++        return (!bdf_device && bus && bus <= 64) ? bus - 1 : g_num_mmio_chips;
+     }
+     if (g_num_chips == 32) {
+         // Galaxy: chip N sits at the bus its cluster descriptor gives it. As on silicon,
+--- a/src/tile.cpp
++++ b/src/tile.cpp
+@@ -59,7 +59,8 @@
+         case 2: return P300[chip_id];
+         case 4: return QUIETBOX_2[chip_id];
+         case 8: return LOUDBOX[chip_id];
+-        case 32: return BH_GALAXY[chip_id];
++        case 32:
++        case 64: return BH_GALAXY[chip_id % 32];
+         default: TTSIM_ERROR(ConfigurationError, "unsupported Blackhole topology: num_chips=%d", g_num_chips);
+     }
+ #endif
+@@ -391,7 +392,8 @@
+         case 1: return (uint64_t(0x400) << 32) | 1; // P150
+         case 4: return ((uint64_t(0x440) << 32) | 1) + (chip_id / 2); // QuietBox 2: two P300 cards
+         case 8: return (uint64_t(0x400) << 32) | (1 + chip_id); // LoudBox: eight P150 cards
+-        case 32: return (uint64_t(0x470) << 32) | 1; // BH Galaxy
++        case 32:
++        case 64: return (uint64_t(0x470) << 32) | (1 + chip_id / 32); // BH Galaxy
+         default: return (uint64_t(0x440) << 32) | 1; // P300
+     }
+ #endif
+@@ -407,7 +409,8 @@
+     switch (g_num_chips) {
+         case 8: return 0; // each P150 card has one ASIC
+         case 4: return 1 - (chip_id & 1);
+-        case 32: return 1 + (chip_id % 8); // BH Galaxy: 1-based slot within the tray (see pci_device_from_bdf)
++        case 32:
++        case 64: return 1 + (chip_id % 8); // BH Galaxy: 1-based slot within the tray (see pci_device_from_bdf)
+         default: return chip_id;
+     }
+ #endif
+--- a/src/topology.h
++++ b/src/topology.h
+@@ -150,6 +150,37 @@
+     {30, 0, 26, 6}, {30, 1, 26, 7}, {30, 2, 29, 4}, {30, 3, 29, 5}, {30, 4, 31, 2}, {30, 5, 31, 3}, {30, 6, 22, 6}, {30, 7, 22, 7},
+     {31, 0, 27, 6}, {31, 1, 27, 7}, {31, 2, 30, 4}, {31, 3, 30, 5}, {31, 4, 7, 4}, {31, 5, 7, 5}, {31, 6, 23, 6}, {31, 7, 23, 7},
+ };
++
++// Experimental logical 16x4 LINE x LINE mesh, matching tt-metal's
++// 16x4_dual_bh_galaxy_2d_mesh_graph_descriptor.textproto. Derive the cabling
++// from the existing 8x4 torus. Each adjacent pair has two full-duplex links.
++struct DualGalaxy {
++    EthLink links[4 * (15 * 4 + 16 * 3)]{};
++    unsigned count = 0;
++
++    constexpr DualGalaxy() {
++        for (unsigned galaxy = 0; galaxy < 2; galaxy++) {
++            for (EthLink link : ETH_PEER_TABLE_BH_GALAXY) {
++                if (link.src_tile < 2 && link.dst_tile < 2) {
++                    continue; // remove vertical wrap
++                }
++                unsigned peer = galaxy;
++                if ((link.src_tile == 2 || link.src_tile == 3) && link.dst_tile == link.src_tile) {
++                    // Replace only the inward horizontal wraps with inter-Galaxy links.
++                    if ((link.src_chip < 16) != (galaxy == 1)) {
++                        continue;
++                    }
++                    peer = 1 - galaxy;
++                }
++                link.src_chip += 32 * galaxy;
++                link.dst_chip += 32 * peer;
++                links[count++] = link;
++            }
++        }
++    }
++};
++static constexpr DualGalaxy DUAL_GALAXY{};
++static_assert(DUAL_GALAXY.count == std::size(DUAL_GALAXY.links));
+ #endif
+
+ // The peer table of the simulated system (empty for a single chip)
+@@ -164,6 +195,7 @@
+         case 4: return ETH_PEER_TABLE_QUIETBOX_2;
+         case 8: return ETH_PEER_TABLE_LOUDBOX;
+         case 32: return ETH_PEER_TABLE_BH_GALAXY;
++        case 64: return DUAL_GALAXY.links;
+ #endif
+         default: return {};
+     }

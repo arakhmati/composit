@@ -383,7 +383,8 @@ unsupported.
 
 ## `mosaic`
 
-Mosaic compiles fixed-shape Composit graphs to native x86 kernels. It needs
+Mosaic compiles fixed-shape Composit graphs for x86 CPUs and simulated
+Tenstorrent Blackhole systems. The host build needs
 an AVX2/FMA CPU and GCC 14 or newer (`g++` by default, configurable with
 `CXX`). Both backends compile with `-std=c++26`. The model zoo uses float32 tensors and int64 embedding indices.
 On CPUs with AVX-512, Mosaic uses wider vectors for suitable convolutions
@@ -400,8 +401,14 @@ flowchart TD
     G --> R[Composit NumPy reference]
     G --> C{mosaic.compile}
     C -->|x86, default| X[Plan x86 tensor layouts]
-    C -->|sonic| S[Emit one C++ lazy expression graph]
-    S --> FUSE[Choose kernels and materialization at compile time]
+    C -->|sonic| S[Emit one C++26 lazy expression graph]
+    S -->|cpu| FUSE[Choose kernels and materialization at compile time]
+    S -->|blackhole, quietbox, galaxy| H[Plan fusion, cores, SRAM and DRAM in C++]
+    V4[V4-Pro layer zero] --> C
+    C -->|sonic, stateful decoder| V[Specialize the four-chip decoder and KV cache]
+    V --> TT
+    H --> TT[Generate one BRISC and Tensix assembly file]
+    TT --> SIM[Run on Blackhole in TTSim]
     X --> B[Assign x86 buffers]
     FUSE --> P[Compute arena size and offsets in C++]
     B --> N[Build one specialized C++ model]
@@ -414,8 +421,10 @@ flowchart TD
 
 Mosaic selects one backend for the whole graph. `backend="x86"` uses its
 built-in x86 kernel generators. `backend="sonic"` uses Sonic's C++ tensor
-library on the CPU. The backends share the C++ toolchain and worker pool
-implementation. An unsupported operation fails at compile time. Sonic never
+library on the CPU by default. Select `target="blackhole"`, `"quietbox"` or
+`"galaxy"` for [simulation](#compile-a-model-for-blackhole). The CPU paths
+share the C++ toolchain and worker pool implementation. An unsupported
+operation fails at compile time. Sonic never
 delegates individual operations to the x86 kernel generator or to Python.
 
 Use `mosaic.evaluate(output, output_path=...)` for a single forward. For
@@ -452,6 +461,140 @@ run_sonic = mosaic.compile(
 )
 np.testing.assert_allclose(run_sonic(), run(), atol=1e-5)
 ```
+
+### Compile a model for Blackhole
+
+For the BERT example above, this emits one assembly file with a stage
+dispatcher for the 32-chip Galaxy simulator.
+
+```python
+run = mosaic.compile(
+    logits, backend="sonic", target="galaxy", constants=weights.values(),
+    output_path=Path("build/galaxy"),
+)
+print(run.assembly_path, run.plan["cores_per_stage"], run.plan["sram_bytes_per_core"])
+```
+
+The graph compiler also targets one Blackhole and the four-chip QuietBox.
+It supports the BERT encoder and QA head, ResNet-50 and the Stable Diffusion
+AutoencoderKL decoder. For the stateful DeepSeek-V4-Pro decoder, pass
+`model_zoo.deepseek_v4.DecoderLayer()` to the same API. This selects a
+specialized layer-zero program on four adjacent chips. Bind its per-request
+KV cache and weights with [a session](docs/blackhole/README.md#prefill-and-decode).
+
+The [C++26 scheduler](src/extensions/sonic/include/sonic/blackhole_graph.hpp)
+divides large operations over up to 120 workers per Blackhole or QuietBox
+chip and 130 per Galaxy chip. On Galaxy it can
+[shard a single matmul or convolution across all 32 chips](docs/blackhole/README.md#work-distribution-and-memory)
+and keep compatible pointwise operations on the same chips. It places
+pipeline boundaries where fewer bytes need to cross Ethernet and sends
+up to 32 packets per acknowledgment. Inspect `run.plan["op_chips"]`
+for the placement of each operation. Workers share SRAM through the NoC, reusing
+space after a tensor's last reader. Weights needed by only one operation
+can use the same SRAM as weights in subsequent layers. If an intermediate
+doesn't fit, the compiler assigns it a DRAM slot. An image that exceeds the
+L1 budget fails compilation.
+
+[FlashAttention](docs/blackhole/README.md#compile-and-run-flashattention)
+uses online softmax over 16 keys at a time and keeps just eight query rows
+per tile. Requesting the scores or probabilities as outputs preserves
+those tensors. For model compilation on Linux, install GNU RISC-V binutils
+and a RISC-V cross-compiler with C++26 support (`g++-14-riscv64-linux-gnu`).
+See [the simulator setup and profiles](docs/blackhole/README.md) for the
+required environment variables and per-core counters.
+
+### Run a GEMM on simulated Blackhole
+
+Small standalone rank-two products can use a compact single-core program.
+The host packs float32 data, the unpackers convert it to TF32, and four
+`MVMUL` fidelity phases accumulate into FP32. Expect differences from full
+FP32 multiplication.
+
+On x86-64 Linux, install the usual Mosaic build dependencies. Generating
+assembly for this compact example only needs the host C++26 compiler. To run the program, install
+RISC-V GNU binutils and the [Blackhole simulator](https://github.com/tenstorrent/ttsim/releases/tag/v1.19.0).
+
+```bash
+sudo apt-get install binutils-riscv64-linux-gnu
+mkdir -p build/ttsim
+export TT_METAL_SIMULATOR="$PWD/build/ttsim/libttsim_bh.so"
+curl -fL https://github.com/tenstorrent/ttsim/releases/download/v1.19.0/libttsim_bh.so -o "$TT_METAL_SIMULATOR"
+echo "8213c41249872cfc7f582b4cf6fa4a85df4958d337fb6f4e9dfdd34e7501a215  $TT_METAL_SIMULATOR" | sha256sum -c -
+```
+
+```python
+import numpy as np
+import composit as cnp
+import mosaic
+
+rng = np.random.default_rng(11)
+a = rng.integers(-4, 5, (16, 32)).astype(np.float32)
+b = rng.integers(-4, 5, (32, 32)).astype(np.float32)
+weight = cnp.asarray(b)
+run = mosaic.compile(
+    cnp.asarray(a) @ weight, constants=[weight], output_path="build/blackhole",
+    backend="sonic", target="blackhole",
+)
+print(run.assembly_path, run.arena_bytes, run.plan)
+np.testing.assert_array_equal(run(), a @ b)
+```
+
+For this compact path, the [C++26 planner](src/extensions/sonic/include/sonic/blackhole.hpp)
+chooses the loop order and L1 SRAM offsets at compile time. It reserves
+4 KiB for firmware and its completion word. Within the remaining space it
+chooses a schedule that minimizes input bytes read from DRAM, breaking
+ties by SRAM use. It tries caching a full operand plus one panel of the
+other, caching just a panel, and streaming both operands. A panel spans K
+for one block row of A or one block column of B. The output can overwrite
+a streamed input only after the matrix unit finishes.
+
+For the 16×32 by 32×32 example, `memory_limit_bytes` selects among these
+plans. Each writes 2,048 bytes of output. A budget below 5,632 bytes fails
+at compile time. The numbers include the firmware reservation.
+
+| L1 bytes used | Kept in L1 between output tiles | Planned DRAM read bytes |
+| ---: | --- | ---: |
+| 8,704 | All of A and one B panel | 6,144 |
+| 6,656 | One B panel | 8,192 |
+| 6,144 | One A panel | 10,240 |
+| 5,632 | Neither operand | 12,288 |
+
+Each tensor uses a separate DRAM bank. A is stored in row-block then K-block
+order, B in column-block then K-block order. Individual blocks are row-major,
+so both inputs can be read sequentially along K. Cached panels use NoC reads
+of up to 16 KiB. The output follows the chosen traversal order. The host pads
+partial tiles with zeros and trims the result to its original shape.
+
+The generated `.S` includes BRISC control code and encoded Tensix instructions.
+Accessing `run.firmware` assembles it once. Each call uploads the program and
+packed inputs to a fresh simulator process. The device moves tiles through
+the NoC, computes the product, and writes the result to DRAM. This path tests
+functional correctness. It does not drive a physical card or predict its timing.
+Run `python -m pytest tests/mosaic/backends/sonic/test_blackhole.py` with
+`TT_METAL_SIMULATOR` set to include device execution tests.
+Use `run(profile_path="gemm.json")` for [Sonic firmware counters on stock
+TTSim](docs/blackhole/README.md#profile-sonic-on-stock-ttsim), including
+tile MMAs, DRAM traffic per bank and Ethernet bytes per active link.
+
+### Multi-chip Blackhole experiments
+
+* The [V4-Pro decoder](src/mosaic/backends/sonic/blackhole_v4.py) runs layer
+  zero on the stock four-chip simulator. Its [persistent session](docs/blackhole/README.md#prefill-and-decode)
+  batches up to eight prompt and decode tokens in one set of projections.
+  A callback-driven decode loop keeps a separate KV cache for each request.
+  Each chip handles
+  [32 attention heads and four output groups](docs/blackhole/README.md#attention-sharding)
+  and reserves space for 96 routed experts. The sample uses synthetic FP32
+  weights for the selected experts and shared projections.
+  Sonic firmware broadcasts inputs and combines partial outputs over
+  simulated Ethernet. The host reads the final residual.
+* The [Ethernet firmware](src/extensions/sonic/include/sonic/blackhole_link.S)
+  chains single-tile GEMMs directly between chips. The tests cover four
+  Blackholes and an experimental 64-chip build with two Blackhole Galaxies.
+  The largest stock Blackhole simulator has 32 chips.
+
+See [setup, memory layouts and verification](docs/blackhole/README.md)
+for both experiments, including the simulator patch and its limitations.
 
 ### How the default x86 backend compiles a graph
 

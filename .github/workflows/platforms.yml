@@ -39,8 +39,15 @@ jobs:
       - name: Install Linux tools
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update && sudo apt-get install -y g++-14 graphviz
+          sudo apt-get update && sudo apt-get install -y g++-14 graphviz binutils-riscv64-linux-gnu g++-14-riscv64-linux-gnu
           echo "CXX=g++-14" >> "$GITHUB_ENV"
+      - name: Set up Blackhole simulation
+        if: runner.os == 'Linux'
+        run: |
+          sim="$RUNNER_TEMP/libttsim_bh.so"
+          curl -fsSL --retry 3 https://github.com/tenstorrent/ttsim/releases/download/v1.19.0/libttsim_bh.so -o "$sim"
+          echo "8213c41249872cfc7f582b4cf6fa4a85df4958d337fb6f4e9dfdd34e7501a215  $sim" | sha256sum --check
+          echo "TT_METAL_SIMULATOR=$sim" >> "$GITHUB_ENV"
       - name: Install Graphviz on Windows
         if: runner.os == 'Windows'
         shell: pwsh

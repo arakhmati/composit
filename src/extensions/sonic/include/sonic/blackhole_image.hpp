@@ -1,0 +1,94 @@
+#pragma once
+
+#include "blackhole_product.hpp"
+
+namespace sonic::blackhole {
+
+// NHWC pixels and OHWI filters stay in their original DRAM layout. Only
+// one depth slice of the implicit patch matrix is packed into L1 at a time.
+struct Image : BlockedProduct<96, 64, 128> {
+  static constexpr unsigned depth = 128;
+
+  // Gather a slice of one flattened kh x kw x channels patch. Adjacent
+  // horizontal taps can share a read even for a three-channel input.
+  template <class IO>
+  void patch(IO& io, unsigned input, unsigned height, unsigned width, unsigned channels,
+             unsigned y, unsigned x, unsigned kw, unsigned start, unsigned count) {
+    const unsigned pitch = kw * channels;
+    for (unsigned i = 0; i < count;) {
+      const unsigned k = start + i, iy = y + k / pitch, offset = k % pitch;
+      const unsigned ix = x + offset / channels, c = offset % channels;
+      unsigned size = smaller(count - i, pitch - offset);
+      // Coordinates wrap on the top and left padded edges.
+      if (iy < height && ix < width) {
+        size = smaller(size, (width - ix) * channels - c);
+        io.read(input + ((iy * width + ix) * channels + c) * 4, line + i, size * 4);
+      } else {
+        if (iy < height) size = smaller(size, channels - c);
+        for (unsigned j = 0; j < size; ++j) line[i + j] = 0;
+      }
+      i += size;
+    }
+  }
+
+  template <class IO>
+  void convolution(IO& io, unsigned input, unsigned weight, unsigned output, unsigned batch,
+                   unsigned height, unsigned width, unsigned channels, unsigned oh, unsigned ow,
+                   unsigned oc, unsigned kh, unsigned kw, unsigned sh, unsigned sw, unsigned ph, unsigned pw,
+                   unsigned index = 0, unsigned cores = 1,
+                   unsigned first = 0, unsigned pixels = ~0u) {
+    auto load = [&](unsigned pixel, unsigned start, unsigned count) {
+      pixel += first;
+      const unsigned base = input + (pixel / (oh * ow)) * height * width * channels * 4;
+      patch(io, base, height, width, channels, pixel / ow % oh * sh - ph, pixel % ow * sw - pw,
+            kw, start, count);
+    };
+    multiply<true>(io, load, weight, output + first * oc * 4, smaller(pixels, batch * oh * ow - first), kh * kw * channels, oc, index, cores);
+  }
+
+  template <class IO>
+  void pool(IO& io, unsigned input, unsigned output, unsigned batch, unsigned height, unsigned width,
+            unsigned channels, unsigned oh, unsigned ow, unsigned kh, unsigned kw, unsigned sh, unsigned sw,
+            unsigned ph, unsigned pw, unsigned index = 0, unsigned cores = 1) {
+    const auto [begin, end] = split(batch * oh * ow, index, cores);
+    for (unsigned pixel = begin; pixel < end; ++pixel) {
+      const unsigned b = pixel / (oh * ow), y = pixel / ow % oh * sh - ph, x = pixel % ow * sw - pw;
+      for (unsigned c = 0; c < channels; c += depth) {
+        const unsigned count = smaller(depth, channels - c);
+        for (unsigned i = 0; i < count; ++i) tile[i] = -__builtin_inff();
+        for (unsigned dy = 0; dy < kh; ++dy) {
+          for (unsigned dx = 0; dx < kw; ++dx) {
+            if (y + dy >= height || x + dx >= width) continue;
+            const unsigned src = ((b * height + y + dy) * width + x + dx) * channels;
+            io.read(input + (src + c) * 4, line, count * 4);
+            for (unsigned i = 0; i < count; ++i)
+              if (line[i] > tile[i] || line[i] != line[i]) tile[i] = line[i];
+          }
+        }
+        io.write(output + (pixel * channels + c) * 4, tile, count * 4);
+      }
+    }
+  }
+
+  template <class IO>
+  void interpolate(IO& io, unsigned input, unsigned output, unsigned batch, unsigned height,
+                   unsigned width, unsigned channels, unsigned index = 0, unsigned cores = 1,
+                   unsigned first = 0, unsigned pixels = ~0u) {
+    // The planner cuts only at complete input rows. Each pixel produces
+    // four outputs, so each worker still reads its input only once.
+    const unsigned start = first / 4;
+    const auto [begin, end] = split(smaller(pixels / 4, batch * height * width - start), index, cores);
+    for (unsigned pixel = start + begin; pixel < start + end; ++pixel) {
+      const unsigned top = 2 * (pixel / width) * (2 * width) + 2 * (pixel % width);
+      for (unsigned c = 0; c < channels; c += depth) {
+        const unsigned bytes = smaller(depth, channels - c) * 4;
+        io.read(input + (pixel * channels + c) * 4, line, bytes);
+        for (unsigned y = 0; y < 2; ++y)
+          for (unsigned x = 0; x < 2; ++x)
+            io.write(output + ((top + y * 2 * width + x) * channels + c) * 4, line, bytes);
+      }
+    }
+  }
+};
+
+}  // namespace sonic::blackhole

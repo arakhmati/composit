@@ -1,0 +1,237 @@
+#pragma once
+
+#include "blackhole_online.hpp"
+#include "graph_op.hpp"
+
+namespace sonic::blackhole {
+using graph::Op;
+
+// Byte addresses refer to DRAM. Shapes and strides are in elements, with
+// zero strides for broadcast axes. Only two strips occupy L1 regardless of
+// tensor size or the length of a reduced dimension.
+struct Elementwise {
+  static constexpr unsigned block = 512;
+  alignas(64) float scratch[2 * block];
+
+  struct Range {
+    unsigned begin, end;
+  };
+
+  // Balance whole cache lines (or whole rows for softmax). For tiny
+  // outputs with fewer lines than workers, assign individual elements.
+  static constexpr Range partition(unsigned size, unsigned index, unsigned cores, unsigned unit = 16) {
+    if (index >= cores) return {size, size};
+    if ((size + unit - 1) / unit < cores) unit = 1;
+    const unsigned n = (size + unit - 1) / unit;
+    const unsigned quotient = n / cores, remainder = n % cores;
+    const unsigned begin = (index * quotient + (index < remainder ? index : remainder)) * unit;
+    const unsigned end = begin + (quotient + (index < remainder)) * unit;
+    return {begin, end < size ? end : size};
+  }
+
+  // Avoid floating-point comparisons to infinity. GCC may otherwise emit
+  // FFLAGS CSR reads and writes that BRISC does not implement.
+  static bool positive_infinity(float x) { return __builtin_bit_cast(unsigned, x) == 0x7f800000u; }
+
+  static float divide(float x, float y) {
+    float magnitude = __builtin_fabsf(y);
+    if (magnitude == 0) return x * __builtin_copysignf(__builtin_inff(), y);
+    if (positive_infinity(magnitude)) return x * __builtin_copysignf(0.0f, y);
+    // Keep the Newton seed and reciprocal in the normal range.
+    if (magnitude >= 0x1p125f) {
+      magnitude *= 0x1p-32f;
+      x *= 0x1p-32f;
+    }
+    return x * __builtin_copysignf(reciprocal(magnitude), y);
+  }
+
+  static float gelu(float x) {
+    // Standard normal upper tail (Abramowitz and Stegun 26.2.17).
+    // Evaluate the small tail directly for negative inputs.
+    const float t = __builtin_fabsf(x);
+    if (t > 14) return x < 0 ? x * 0.0f : x;
+    const float u = reciprocal(1.0f + 0.2316419f * t);
+    float p = 1.330274429f * u - 1.821255978f;
+    p = p * u + 1.781477937f;
+    p = p * u - 0.356563782f;
+    p = p * u + 0.319381530f;
+    const float tail = (0.3989422804f * u * p) * exp(-0.5f * t * t);
+    return x * (x < 0 ? tail : 1.0f - tail);
+  }
+
+  static float unary(Op op, float x) {
+    switch (op) {
+      case Op::abs: return __builtin_fabsf(x);
+      case Op::relu: return x < 0 ? 0 : x;
+      case Op::exp: return exp(x);
+      case Op::sqrt:
+        if (x == 0 || positive_infinity(x)) return x;
+        return x < 0 ? __builtin_nanf("") : x * rsqrt(x);
+      case Op::silu: return x * sigmoid(x);
+      case Op::gelu: return gelu(x);
+      default: return x;  // Transpose changes only the indexing.
+    }
+  }
+
+  // Flatten the largest suffix with a constant input stride. Most
+  // elementwise expressions collapse to a single contiguous traversal.
+  static unsigned span(unsigned rank, const unsigned* shape, const unsigned* strides, unsigned& step) {
+    unsigned width = 1;
+    step = 0;
+    while (rank) {
+      --rank;
+      if (shape[rank] == 1) continue;
+      if (width == 1) step = strides[rank];
+      if (strides[rank] != step * width) break;
+      width *= shape[rank];
+    }
+    return width;
+  }
+
+  static unsigned offset(unsigned index, unsigned rank, const unsigned* shape, const unsigned* strides) {
+    unsigned result = 0;
+    while (index) {
+      --rank;
+      result += (index % shape[rank]) * strides[rank];
+      index /= shape[rank];
+    }
+    return result;
+  }
+
+  template <class IO>
+  static void load(IO& io, unsigned address, float* data, unsigned n, unsigned step) {
+    if (step == 1) io.read(address, data, n * sizeof(float));
+    else if (!step) {
+      const float x = io.get(address);
+      for (unsigned i = 0; i < n; ++i) data[i] = x;
+    } else {
+      for (unsigned i = 0; i < n; ++i) data[i] = io.get(address + i * step * sizeof(float));
+    }
+  }
+
+  template <class IO>
+  void pointwise(IO& io, Op op, unsigned a, unsigned b, unsigned out, unsigned size, unsigned rank,
+                 const unsigned* shape, const unsigned* strides_a, const unsigned* strides_b,
+                 unsigned index = 0, unsigned cores = 1, unsigned first = 0, unsigned rows = 0) {
+    // Partition only this chip's rows but keep global indices for broadcasts.
+    const unsigned pitch = rows ? shape[rank - 1] : 0;
+    auto [begin, end] = partition(rows ? rows * pitch : size, index, cores);
+    begin += first * pitch;
+    end += first * pitch;
+    float* left = scratch;
+    float* right = scratch + block;
+    const bool binary = op == Op::add || op == Op::subtract || op == Op::multiply || op == Op::divide;
+    unsigned da, db = 0;
+    const unsigned wa = span(rank, shape, strides_a, da);
+    const unsigned wb = binary ? span(rank, shape, strides_b, db) : size;
+    const unsigned width = wa < wb ? wa : wb;
+    // The first and last strips can be partial when a partition cuts
+    // through a broadcast row. Preserve the row's original stride origin.
+    unsigned cached = ~0u, available = 0;
+    for (unsigned base = begin - begin % width; base < end; base += width) {
+      const unsigned x = a + offset(base, rank, shape, strides_a) * sizeof(float);
+      const unsigned y = binary ? b + offset(base, rank, shape, strides_b) * sizeof(float) : 0;
+      const unsigned stop = end - base < width ? end - base : width;
+      for (unsigned j = base < begin ? begin - base : 0; j < stop; j += block) {
+        const unsigned n = stop - j < block ? stop - j : block;
+        const unsigned lhs = x + j * da * sizeof(float), rhs = y + j * db * sizeof(float);
+        load(io, lhs, left, n, da);
+        // A square uses the same strip twice. A broadcast bias can stay
+        // resident across consecutive rows while its address is unchanged.
+        const bool same = lhs == rhs && da == db;
+        if (binary && !same && (rhs != cached || n > available)) {
+          load(io, rhs, right, n, db);
+          cached = rhs;
+          available = n;
+        }
+        const float* operand = same ? left : right;
+        for (unsigned i = 0; i < n; ++i) {
+          switch (op) {
+            case Op::causal_mask: {
+              const unsigned pos = base + j + i;
+              const unsigned col = pos % shape[rank - 1];
+              if (col > pos / shape[rank - 1] % shape[rank - 2]) left[i] = -__builtin_inff();
+              break;
+            }
+            case Op::add: left[i] += operand[i]; break;
+            case Op::subtract: left[i] -= operand[i]; break;
+            case Op::multiply: left[i] *= operand[i]; break;
+            case Op::divide: left[i] = divide(left[i], operand[i]); break;
+            default: left[i] = unary(op, left[i]);
+          }
+        }
+        io.write(out + (base + j) * sizeof(float), left, n * sizeof(float));
+      }
+    }
+  }
+
+  template <class IO>
+  void reduce(IO& io, Op op, unsigned a, unsigned out, unsigned size, unsigned rank,
+              const unsigned* shape, const unsigned* strides_a, unsigned reduced_size,
+              unsigned reduced_rank, const unsigned* reduced_shape, const unsigned* reduced_strides,
+              unsigned index = 0, unsigned cores = 1) {
+    const auto [begin, end] = partition(size, index, cores);
+    float* left = scratch;
+    float* right = scratch + block;
+    unsigned step;
+    const unsigned width = span(reduced_rank, reduced_shape, reduced_strides, step);
+    const float factor = op == Op::mean ? reciprocal(static_cast<float>(reduced_size)) : 1;
+    for (unsigned base = begin; base < end; base += block) {
+      const unsigned count = end - base < block ? end - base : block;
+      for (unsigned i = 0; i < count; ++i) {
+        const unsigned x = a + offset(base + i, rank, shape, strides_a) * sizeof(float);
+        float value = op == Op::max ? -__builtin_inff() : 0;
+        for (unsigned j = 0; j < reduced_size; j += width) {
+          const unsigned start = x + offset(j, reduced_rank, reduced_shape, reduced_strides) * sizeof(float);
+          for (unsigned k = 0; k < width; k += block) {
+            const unsigned n = width - k < block ? width - k : block;
+            load(io, start + k * step * sizeof(float), left, n, step);
+            if (op == Op::max) {
+              for (unsigned t = 0; t < n; ++t)
+                if (left[t] > value || left[t] != left[t]) value = left[t];
+            } else {
+              for (unsigned t = 0; t < n; ++t) value += left[t];
+            }
+          }
+        }
+        right[i] = op == Op::mean ? value * factor : value;
+      }
+      io.write(out + base * sizeof(float), right, count * sizeof(float));
+    }
+  }
+
+  template <class IO>
+  void softmax(IO& io, unsigned a, unsigned out, unsigned rows, unsigned width,
+               unsigned index = 0, unsigned cores = 1) {
+    const auto [begin, end] = partition(rows, index, cores, 1);
+    // Keep the final 4 KiB of weights in L1. For long rows only the
+    // earlier, cache-line-aligned prefix has to be read a second time.
+    constexpr unsigned capacity = 2 * block;
+    const unsigned prefix = width > capacity ? (width - capacity + 15) & ~15u : 0;
+    const unsigned tail = width - prefix;
+    for (unsigned row = begin; row < end; ++row) {
+      OnlineSoftmax state{-__builtin_inff(), 0};
+      const unsigned start = row * width * sizeof(float);
+      for (unsigned i = 0; i < prefix; i += capacity) {
+        const unsigned n = prefix - i < capacity ? prefix - i : capacity;
+        io.read(a + start + i * sizeof(float), scratch, n * sizeof(float));
+        state.update(scratch, n);
+      }
+      io.read(a + start + prefix * sizeof(float), scratch, tail * sizeof(float));
+      state.update(scratch, tail);
+      // Composit's standalone softmax propagates invalid rows.
+      const float scale =
+          state.mass == 0 || positive_infinity(state.maximum) ? __builtin_nanf("") : state.inverse();
+      for (unsigned t = 0; t < tail; ++t) scratch[t] *= scale;
+      io.write(out + start + prefix * sizeof(float), scratch, tail * sizeof(float));
+      for (unsigned i = 0; i < prefix; i += capacity) {
+        const unsigned n = prefix - i < capacity ? prefix - i : capacity;
+        io.read(a + start + i * sizeof(float), scratch, n * sizeof(float));
+        for (unsigned t = 0; t < n; ++t) scratch[t] = exp(scratch[t] - state.maximum) * scale;
+        io.write(out + start + i * sizeof(float), scratch, n * sizeof(float));
+      }
+    }
+  }
+};
+
+}  // namespace sonic::blackhole

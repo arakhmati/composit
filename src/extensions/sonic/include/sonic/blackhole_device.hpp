@@ -1,0 +1,66 @@
+#pragma once
+
+#include "blackhole_flash.hpp"
+#include "blackhole_image.hpp"
+#include "blackhole_grid.hpp"
+#include "blackhole_io.hpp"
+#include "blackhole_pipeline.hpp"
+#include "blackhole_pointwise.hpp"
+
+namespace sonic::blackhole {
+template <unsigned... Dims>
+inline constexpr unsigned dims[] = {Dims..., 0};
+
+struct GraphIO : DeviceIO {
+  unsigned bias, row_stride, col_stride;
+
+  float mask(unsigned row, unsigned col) {
+    return bias == ~0u ? 0.0f : get(bias + 4 * (row * row_stride + col * col_stride));
+  }
+
+  // Each core owns every core_count-th stripe. The read destination is
+  // already its final local address, so prefetch needs no extra copies.
+  [[gnu::noinline]] void preload(unsigned addr, unsigned src, unsigned bytes) {
+    const unsigned first = addr - sram_base;
+    const unsigned first_page = first / sram_stripe;
+    const unsigned skip = (core_index + core_count - first_page % core_count) % core_count;
+    for (unsigned page = first_page + skip; page * sram_stripe < first + bytes; page += core_count) {
+      const unsigned inside = page == first_page ? first % sram_stripe : 0;
+      const unsigned used = page * sram_stripe + inside - first;
+      const unsigned available = sram_stripe - inside;
+      const unsigned count = available < bytes - used ? available : bytes - used;
+      const unsigned offset = page / core_count * sram_stripe + inside;
+      read(src + used, arena + offset / sizeof(float), count);
+    }
+  }
+
+  // IDs are checked on the host before conversion to unsigned device words.
+  void embedding(unsigned indices, unsigned table, unsigned out, unsigned count, unsigned width, unsigned index, unsigned cores) {
+    alignas(64) float strip[256];
+    for (unsigned i = index; i < count; i += cores) {
+      const unsigned row = __builtin_bit_cast(unsigned, get(indices + 4 * i));
+      for (unsigned col = 0; col < width; col += 256) {
+        const unsigned bytes = 4 * (width - col > 256 ? 256 : width - col);
+        read(table + (row * width + col) * 4, strip, bytes);
+        write(out + (i * width + col) * 4, strip, bytes);
+      }
+    }
+  }
+};
+
+// The linker checks the generated image below this data reservation. Scratch
+// is a union of just the kernels selected by the expression compiler.
+template <class Scratch, unsigned Elements>
+struct alignas(64) DeviceMemory {
+  grid::Grid grid;
+  unsigned stage;
+  GraphIO io;
+  Scratch work;
+  alignas(64) float sram[Elements];
+};
+
+struct Entry {
+  char name[24];
+  unsigned value;
+};
+}  // namespace sonic::blackhole
