@@ -100,6 +100,7 @@ extern "C" unsigned sonic_address(int i) {{
     const auto& action = plan.actions[i];
     return action.preload ? action.preload - 1 : action.address;
 }}
+extern "C" unsigned sonic_packed_input(int i) {{ return plan.packed_input[i]; }}
 extern "C" unsigned sonic_readers(int i) {{ return plan.actions[i].readers; }}
 """
     library = _compile(source, path, backend="sonic")
@@ -137,6 +138,7 @@ extern "C" unsigned sonic_readers(int i) {{ return plan.actions[i].readers; }}
         cores_per_stage=tuple(library.sonic_cores(i) for i in range(plan["stages"])),
         sram_bytes_per_core=library.sonic_sram(),
         cached_input_bytes=library.sonic_cached_inputs(),
+        packed_inputs=tuple(i for i in range(len(order)) if library.sonic_packed_input(i)),
         op_cores=tuple(library.sonic_parallelism(i) for i in range(len(order))),
         op_chips=tuple(library.sonic_shard_count(i) for i in range(len(order))),
         op_stages=tuple(library.sonic_stage(i) for i in range(len(order))),
@@ -149,7 +151,11 @@ extern "C" unsigned sonic_readers(int i) {{ return plan.actions[i].readers; }}
     uploads = {}
     for node in inputs + weights:
         i = position[node]
-        uploads[node] = library.sonic_address(i), _input_ranges(library, i, plan["stages"], size(node))
+        uploads[node] = (
+            library.sonic_address(i),
+            _input_ranges(library, i, plan["stages"], size(node)),
+            i in plan["packed_inputs"],
+        )
     reads = [span for node in outputs for span in _output_ranges(library, position[node], plan["stages"], size(node))]
     return library.sonic_program().decode(), plan, uploads, reads, library.sonic_next_search()
 
@@ -227,10 +233,17 @@ class BlackholeProgram:
             if np.any(value < 0) or np.any(value >= limit):
                 raise IndexError(f"Embedding index outside [0, {limit}) in {node.name}")
             return value.astype("<u4", order="C")
+        # C++ selects the upload layout. One physical panel holds all K
+        # rows of 16 output channels. Frozen inputs are converted only once.
+        if self._bindings[node][2]:
+            if value.ndim == 4:  # OHWI filter
+                value = value.reshape(value.shape[0], -1).T
+            k, n = value.shape
+            value = value.reshape(k, n // 16, 16).transpose(1, 0, 2)
         return np.ascontiguousarray(value, dtype="<f4")
 
     def _uploads(self):
-        for key, (address, ranges) in self._bindings.items():
+        for key, (address, ranges, _) in self._bindings.items():
             if not ranges:
                 continue
             value = self._frozen[key] if key in self._frozen else self._value(key)

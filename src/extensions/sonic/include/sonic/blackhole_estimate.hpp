@@ -3,6 +3,7 @@
 #include "blackhole_blocking.hpp"
 #include "blackhole_cost.hpp"
 #include "blackhole_graph.hpp"
+#include "blackhole_pointwise.hpp"
 #include "blackhole_traffic.hpp"
 #include <bit>
 
@@ -167,7 +168,11 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, unsigned workers,
     // valid tap fraction to reads, preserving all packing work and MMAs.
     const auto& input = p.nodes[a.args[0]];
     const Count h = valid_taps(input.dim(1), op.dim(1), op.kh, op.sh, op.ph);
-    const Count w = valid_taps(input.dim(2), op.dim(2), op.kw, op.sw, op.pw);
+    // One read per center pixel plus one halo pixel on each side of
+    // every interior strip boundary. Image borders are synthesized zeros.
+    const Count width = op.dim(2);
+    const Count w = blocking::patch_channels(p, i, block) ? width + 2 * (width / 8 - 1)
+                                                         : valid_taps(input.dim(2), width, op.kw, op.sw, op.pw);
     const Count pixels = Count(op.dim(1)) * op.dim(2), valid = h * w;
     const Count channels = lhs / 4 / op.kh / op.kw, tail = channels % pixels;
     const Count extra = tail * (valid / pixels) + tail * (valid % pixels) / pixels;
@@ -175,8 +180,10 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, unsigned workers,
   }
   e.access(p, a.args[0], lhs);
   e.access(p, a.args[1], times(reads.rhs, pieces));
-  // BRISC packs operands and merges partial sums after each K slice.
-  e.scalar_ops = plus(times(plus(reads.lhs, reads.rhs) / 4, pieces),
+  // Packed panels go directly into the tile buffer. This removes only
+  // the RHS packing loop, preserving transfer bytes and K-slice merges.
+  const Count pack = plus(reads.lhs, a.packed_rhs ? 0 : reads.rhs);
+  e.scalar_ops = plus(times(pack / 4, pieces),
                       times(p.volumes[i], round_up_div(k, blocking::block(block, image).depth)));
 }
 
@@ -200,7 +207,20 @@ constexpr void flash_cost(Estimate& e, const auto& p, int i) {
   const Count qt = round_up_div(rows, 8), kt = round_up_div(keys, 16);
   const Count pairs = a.causal ? causal_pairs(qt, kt, 1) : qt * kt;
   const Count team = std::max(1ull, a.workers / heads);
-  const Count peak = a.causal ? causal_pairs(qt, kt, team) : round_up_div(qt, team) * kt;
+  // Each query band starts a fresh team. Its last strip belongs to a
+  // busiest worker, whose previous strips are spaced one team apart.
+  Count peak = 0;
+  for (unsigned r = 0; r < p.shard_count(i); ++r) {
+    const Count first = a.split ? p.row_cut(i, r) / 8 : 0;
+    const Count last = a.split ? round_up_div(p.row_cut(i, r + 1), 8) : qt;
+    const Count strips = round_up_div(last - first, team);
+    Count work = strips * kt;
+    if (a.causal) {
+      work = causal_pairs(last, kt, team);
+      if (last > strips * team) work -= causal_pairs(last - strips * team, kt, team);
+    }
+    peak = std::max(peak, work);
+  }
   const Count per_pair = round_up_div(depth, 16) + round_up_div(width, 16);
   e.mma = times(times(heads, pairs), per_pair);
   e.max_mma_per_core = times(times(round_up_div(heads, a.workers), peak), per_pair);
@@ -255,5 +275,36 @@ constexpr void other_cost(Estimate& e, const auto& p, int i) {
   if (pointwise && op.rank() && count == p.width(i))
     count = count > 512 ? n : std::min(n, count * a.workers * p.shard_count(i));
   e.access(p, second, 4 * count);
+}
+
+// Try a second traversal for dense rows and a single trailing channel
+// vector. Only use uncached DRAM vectors so the bank model can price
+// their fan-out without assuming uniform SRAM ownership.
+constexpr void try_bias_tiles(Estimate& winner, Estimate trial, auto& p, int i, const Traffic& t, Rates rates) {
+  auto& a = p.actions[i];
+  const auto& op = p.nodes[i];
+  const int lhs = a.args[0], rhs = a.args[1];
+  if (a.split || a.groups || p.steps[i].method != Method::pointwise || op.rank() < 2 || rhs < 0 ||
+      !op.same_shape(p.nodes[lhs]) || !p.nodes[rhs].rank() || p.nodes[p.root(rhs)].kind != Op::Input ||
+      p.actions[rhs].address >= p.local) return;
+  const unsigned width = p.width(i);
+  constexpr unsigned tile = Elementwise::bias_columns;
+  if (width % tile || p.width(rhs) != width || p.volumes[rhs] != width) return;
+  const unsigned columns = width / tile, rows = p.volumes[i] / width;
+  const unsigned teams = std::min(rows, a.workers / columns);
+  if (!teams || teams == rows) return;
+  const unsigned workers = teams * columns;
+  trial.access(p, lhs, p.volumes[i] * 4);
+  trial.access(p, rhs, Count(width) * teams * 4);
+  // finish divides scalar work by the worker count. Charge the longest
+  // row band even when the last team has one fewer row.
+  trial.scalar_ops = round_up_div(rows, teams) * tile * workers;
+  trial.finish(t, workers, 1, rates);
+  if (trial.estimated_cycles < winner.estimated_cycles) {
+    winner = trial;
+    a.bias_tiles = true;
+    a.workers = workers;
+  }
+  winner.alternatives = 2;
 }
 }  // namespace sonic::blackhole

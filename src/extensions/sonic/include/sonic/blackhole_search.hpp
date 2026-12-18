@@ -16,7 +16,7 @@ struct Candidate {
   Roofline roofline{};
 
   static constexpr const char* name(Policy policy) {
-    constexpr const char* names[]{"baseline", "blocked", "streaming", "single_stage", "pipeline", "separate_norm", "wider_shards"};
+    constexpr const char* names[]{"baseline", "blocked", "streaming", "single_stage", "pipeline", "separate_norm", "wider_shards", "shard_flash"};
     return names[static_cast<unsigned>(policy)];
   }
 
@@ -36,7 +36,7 @@ struct Candidate {
       if (a.split && input.load_before == i) ++barriers;
       else barriers = std::max(barriers, 1u);
       const Count span = plan.volumes[id] * 4;
-      if (a.split && input.load_before == i && plan.row_source(i) == id && plan.common_source(i) != id) {
+      if (a.split && input.load_before == i && plan.row_source(i) == id && plan.row_only(i)) {
         for (unsigned r = 0; r < plan.stages; ++r) {
           const auto band = plan.source_slice(i, r);
           const auto bytes = band.end - band.begin;
@@ -74,11 +74,14 @@ struct Candidate {
         if (a.flash) flash_cost(winner, plan, i);
         else other_cost(winner, plan, i);
         winner.finish(t, a.workers, chips, rates);
+        if (policy != Policy::baseline && !a.flash) try_bias_tiles(winner, initial, plan, i, t, rates);
       } else {
         const auto original = a.workers;
+        const unsigned blocks = policy == Policy::baseline ? 1 :
+                                a.packed_rhs ? blocking::count : blocking::ordinary_count;
         unsigned trials = 0;
         for (unsigned w = original; ; w = (w + 1) / 2) {
-          for (unsigned b = 0; b < (policy == Policy::baseline ? 1 : blocking::count); ++b) {
+          for (unsigned b = 0; b < blocks; ++b) {
             auto trial = initial;
             product_cost(trial, plan, i, w, b);
             trial.finish(t, w, chips, rates);
@@ -111,7 +114,7 @@ struct Search {
 
   static constexpr auto options = [] consteval {
     constexpr auto& base = trial<Policy::baseline>;
-    std::array<const Candidate<Plan>*, 7> list{&base};
+    std::array<const Candidate<Plan>*, 8> list{&base};
     if constexpr (Tune) {
       list[1] = &trial<Policy::blocked>;
       if constexpr (base.plan.cached_input_bytes) list[2] = &trial<Policy::streaming>;
@@ -120,6 +123,7 @@ struct Search {
       if constexpr (std::ranges::any_of(base.plan.actions, [](const auto& a) { return a.groups != 0; }))
         list[5] = &trial<Policy::separate_norm>;
       if constexpr (base.plan.has_wider_shards()) list[6] = &trial<Policy::wider_shards>;
+      if constexpr (base.plan.has_sharded_flash()) list[7] = &trial<Policy::shard_flash>;
     }
     return list;
   }();
@@ -201,10 +205,15 @@ struct Search {
       out << "{\"index\":" << i << ",\"method\":\"" << plan.method(i) << "\",\"workers\":" << a.workers
           << ",\"chips\":" << plan.shard_count(i) << ",\"stage\":" << a.stage
           << ",\"grid_workers\":" << op.grid << ",\"alternatives\":" << op.alternatives << ",\"idle_mma_slots\":" << op.idle_mma_slots;
+      out << ",\"band_bytes\":" << a.band_bytes
+          << ",\"bias_tiles\":" << (a.bias_tiles ? "true" : "false");
       const auto kind = plan.nodes[i].kind;
       if (!a.flash && (kind == Op::matmul || kind == Op::convolution)) {
+        out << ",\"packed_rhs\":" << (a.packed_rhs ? "true" : "false");
         const auto b = blocking::block(a.blocking, kind == Op::convolution);
         out << ",\"block\":[" << b.rows << "," << b.columns << "," << b.depth << "]";
+        if (kind == Op::convolution)
+          out << ",\"patch_cache_bytes\":" << b.rows * blocking::patch_channels(plan, i, a.blocking) * 4;
       }
       out << ",";
       write_cost(out, op);

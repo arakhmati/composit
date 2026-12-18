@@ -19,12 +19,14 @@ struct Action {
   unsigned groups{};  // Nonzero for spatial GroupNorm, before the affine transform.
   int load_before{-1};
   unsigned blocking{};  // Index into the product kernel block shapes.
+  bool packed_rhs{}, bias_tiles{};
+  unsigned band_bytes{};  // Rank-relative SRAM origin for distributed intermediates.
   unsigned preload{};  // DRAM source for a shared SRAM input, plus one.
 };
 
 // Each policy rebuilds ownership, lifetimes and addresses before scoring.
 // Single-stage and pipeline policies execute all operations locally per stage.
-enum class Policy { baseline, blocked, streaming, single_stage, pipeline, separate_norm, wider_shards };
+enum class Policy { baseline, blocked, streaming, single_stage, pipeline, separate_norm, wider_shards, shard_flash };
 
 template <const auto& Model, unsigned Chips, bool Reuse, std::size_t Limit>
 struct Graph {
@@ -83,11 +85,11 @@ struct Graph {
     return actions[i].groups ? actions[i].groups * width(i) : width(i);
   }
 
-  constexpr bool can_split(int i, bool wider = false) const {
+  constexpr bool can_split(int i, bool wider = false, bool flash = false) const {
     if constexpr (Chips != 32) return false;
     if (actions[i].groups) return true;
     const auto& op = nodes[i];
-    if (actions[i].flash || (op.kind != Op::matmul && op.kind != Op::convolution)) return false;
+    if (op.kind != Op::matmul && op.kind != Op::convolution) return false;
     const auto n = width(i);
     const auto rows = volumes[i] / n;
     if (op.kind == Op::matmul) {
@@ -95,6 +97,9 @@ struct Graph {
       if (rows != m && m % 8) return false;
     }
     const auto strips = (rows + 7) / 8;
+    // Keep each softmax denominator on one worker. A single head with
+    // more query strips than local workers can benefit from extra chips.
+    if (actions[i].flash) return flash && rows == std::size_t(op.dim(op.rank() - 2)) && strips > cores;
     const auto tiles = strips * ((n + 15) / 16);
     if (strips < Chips) return false;
     // A full grid on every chip is a heuristic. The tuner can also try
@@ -116,6 +121,13 @@ struct Graph {
     if constexpr (Chips == 32)
       for (int i = 0; i < size; ++i)
         if (!skip[i] && !actions[i].split && can_split(i, true)) return true;
+    return false;
+  }
+
+  constexpr bool has_sharded_flash() const {
+    if constexpr (Chips == 32)
+      for (int i = 0; i < size; ++i)
+        if (!skip[i] && actions[i].flash && can_split(i, true, true)) return true;
     return false;
   }
 
@@ -143,6 +155,37 @@ struct Graph {
   constexpr int common_source(int i) const {
     const int other = actions[i].args[1 - row_arg(i)];
     return other < 0 ? -1 : root(other);
+  }
+
+  // A shared query/key or query/value buffer must stay complete on each
+  // rank. The same rule applies to a shared left and right product input.
+  constexpr bool row_only(int i) const {
+    const int row = row_source(i);
+    if (common_source(i) == row) return false;
+    if (actions[i].flash) {
+      for (int j = 2; j < 5; ++j) {
+        const int arg = actions[i].args[j];
+        if (arg >= 0 && root(arg) == row) return false;
+      }
+    }
+    return true;
+  }
+
+  // Preserve operand order and exchange each underlying tensor once,
+  // including Flash's value, scale and optional additive mask.
+  constexpr auto collective_sources(int i) const {
+    std::array<int, 5> ids{row_source(i), common_source(i), -1, -1, -1};
+    if (ids[0] == ids[1]) ids[1] = -1;
+    if (actions[i].flash) {
+      for (int j = 2; j < 5; ++j) {
+        const int arg = actions[i].args[j];
+        if (arg < 0) continue;
+        ids[j] = root(arg);
+        for (int k = 0; k < j; ++k)
+          if (ids[k] == ids[j]) ids[j] = -1;
+      }
+    }
+    return ids;
   }
 
   constexpr Window source_slice(int i, unsigned rank) const {
@@ -176,7 +219,7 @@ struct Graph {
   constexpr Window input_slice(int i, unsigned rank) const {
     const int use = first_reader[i];
     if (actions[use].split && slots[i].last_use == std::size_t(use) &&
-        row_source(use) == i && common_source(use) != i)
+        row_source(use) == i && row_only(use))
       return source_slice(use, rank);
     return {0, static_cast<unsigned>(volumes[i] * 4)};
   }
@@ -196,6 +239,17 @@ struct Graph {
 
   constexpr unsigned home(int i) const {
     return actions[i].split && direct(i) ? actions[first_reader[i]].stage : actions[i].stage;
+  }
+
+  // A sharded key or value used only by a sharded head can be assembled
+  // directly in every rank's full SRAM slot. Interior cuts are multiples
+  // of eight rows, so a 16-byte aligned tensor has no shared packet tails.
+  constexpr bool all_gather(int i) const {
+    const auto& a = actions[i];
+    if (!a.split || a.distributed || a.address < local || a.band_bytes || !direct(i) || volumes[i] % 4)
+      return false;
+    const auto& use = actions[first_reader[i]];
+    return use.flash && use.split && (i == root(use.args[1]) || i == root(use.args[2]));
   }
 
   constexpr bool rowwise(int i) const {
@@ -231,7 +285,7 @@ struct Graph {
   constexpr bool compatible(int i, int use) const {
     const bool row = row_source(use) == i;
     if (!row && (steps[use].method != Method::pointwise || volumes[i] != volumes[use])) return false;
-    if (common_source(use) == i && steps[use].method != Method::pointwise) return false;
+    if (row && !row_only(use) && steps[use].method != Method::pointwise) return false;
     // GroupNorm may expose [G,D] as a view of C. Equal pixel pitches
     // imply identical cuts because a reshape preserves the byte count.
     if (halo_bytes(use)) return row_width(i) == width(actions[use].args[0]);
@@ -244,10 +298,26 @@ struct Graph {
     return true;
   }
 
-  consteval void partition(bool wider) {
+  // Moving a singleton head axis around the sequence dimension leaves
+  // each contiguous row in place. Keep those transposes on the same ranks.
+  constexpr bool same_rows(int i) const {
+    const auto& op = nodes[i];
+    if (op.kind != Op::transpose || op.rank() < 2 || op.axes.begin()[op.rank()-1] != op.rank()-1)
+      return false;
+    int previous = -1;
+    for (int j = 0; j < op.rank(); ++j) {
+      if (op.dim(j) == 1) continue;
+      const int axis = op.axes.begin()[j];
+      if (axis <= previous) return false;
+      previous = axis;
+    }
+    return true;
+  }
+
+  consteval void partition(bool wider, bool flash) {
     if constexpr (Chips == 32) {
       for (int i = 0; i < size; ++i) {
-        if (skip[i] || !can_split(i, wider)) continue;
+        if (skip[i] || !can_split(i, wider, flash)) continue;
         collective = actions[i].split = true;
       }
       if (!collective) return;
@@ -266,7 +336,7 @@ struct Graph {
         const bool upsample = nodes[i].kind == Op::interpolate && whole_rows(nodes[i].input());
         const bool residual = steps[i].method == Method::pointwise && actions[i].args[1] >= 0 &&
             nodes[i].same_shape(nodes[actions[i].args[0]]) && nodes[i].same_shape(nodes[actions[i].args[1]]);
-        if (!rowwise(i) && !upsample && !residual) continue;
+        if (!rowwise(i) && !upsample && !residual && !(flash && same_rows(i))) continue;
         const int src = row_source(i);
         if (!actions[src].split || slots[src].last_use == size || !compatible(src, i)) continue;
         if (residual) {
@@ -295,6 +365,10 @@ struct Graph {
         auto& a = actions[i];
         if (!a.split) continue;
         a.workers = cores;
+        if (a.flash) {
+          const auto strips = (volumes[i] / width(i) + 7) / 8;
+          a.workers = std::min<std::size_t>(cores, (strips + Chips - 1) / Chips);
+        }
         // The small broadcast operand is reused by all local rows.
         // Only the row operand stays sliced across the chips.
         if (steps[i].method == Method::pointwise) {
@@ -382,9 +456,46 @@ struct Graph {
     }
   }
 
-  consteval void allocate(std::size_t inputs) {
+  bool packed_input[size]{};
+
+  // One input has one physical representation. A view, non-product
+  // consumer or requested result requires the original contiguous order.
+  consteval void pack_weights() {
+    bool original[size]{};
+    for (int i = 0; i < size; ++i) {
+      if (skip[i]) continue;
+      const auto& a = actions[i];
+      for (unsigned j = 0; j < std::size(a.args); ++j) {
+        const int id = a.args[j];
+        if (id < 0) continue;
+        const int src = root(id);
+        if (nodes[src].kind != Op::Input) continue;
+        const bool matrix = nodes[i].kind == Op::matmul && nodes[src].rank() == 2;
+        const bool filter = nodes[i].kind == Op::convolution && nodes[src].rank() == 4;
+        if (j == 1 && id == src && !a.flash && (matrix || filter) && width(i) % 16 == 0 &&
+            (volumes[src] / width(i)) % 16 == 0 && slots[src].last_use != size)
+          packed_input[src] = true;
+        else original[src] = true;
+      }
+    }
+    for (int i = 0; i < size; ++i)
+      if (original[i]) packed_input[i] = false;
+    for (auto& a : actions)
+      if (a.args[1] >= 0) a.packed_rhs = packed_input[a.args[1]];
+  }
+
+  consteval void allocate(std::size_t inputs, bool compact) {
     std::array<arena::node, size> live{}, spilled{};
-    std::size_t room[size]{}, high[Chips]{};
+    std::size_t room[size]{}, high[Chips]{}, halo[size]{}, band[size]{};
+    // A distributed value has only band-local readers. Reserve the largest
+    // overlap any consumer needs on each side of that rank's own rows.
+    if (compact && collective) {
+      for (int i = 0; i < size; ++i) {
+        if (skip[i] || !actions[i].split) continue;
+        const int src = row_source(i);
+        halo[src] = std::max(halo[src], arena::detail::align(halo_bytes(i)));
+      }
+    }
     for (int i = 0; i < size; ++i) {
       if (!slots[i].bytes) continue;
       const auto last = slots[i].last_use;
@@ -395,18 +506,28 @@ struct Graph {
         for (unsigned s = actions[i].stage; s <= actions[last].stage; ++s)
           room[i] = std::min(room[i], capacity * workers[s]);
       }
-      if (slots[i].bytes <= room[i]) live[i] = slots[i];
+      // Rebase only equally sized, cache-line aligned row bands. A
+      // requested output or a gathered value keeps its global address.
+      // Window endpoints still use global 32-bit byte offsets.
+      auto tile = slots[i];
+      if (compact && actions[i].distributed && last < size && tile.bytes <= local &&
+          volumes[i] / row_width(i) % (8 * Chips) == 0 && tile.bytes % (64 * Chips) == 0) {
+        band[i] = tile.bytes / Chips;
+        tile.bytes = band[i] + 2 * halo[i];
+      }
+      if (tile.bytes <= room[i]) live[i] = tile;
       else spilled[i] = slots[i];
     }
     const auto cache = arena::plan<~0uz>(live, 0, Reuse);
     for (int i = 0; i < size; ++i) {
       if (!live[i].bytes) continue;
-      auto end = cache.offsets[i] + arena::detail::align(slots[i].bytes);
+      auto end = cache.offsets[i] + arena::detail::align(live[i].bytes);
       if (end > room[i]) {
         spilled[i] = slots[i];
         continue;
       }
-      actions[i].address = local + cache.offsets[i];
+      actions[i].band_bytes = band[i];
+      actions[i].address = local + cache.offsets[i] + (band[i] ? halo[i] : 0);
       for (unsigned s = actions[i].stage; s <= actions[slots[i].last_use].stage; ++s)
         high[s] = std::max(high[s], end);
     }
@@ -594,6 +715,21 @@ struct Graph {
       }
     }
     if (Model.fused) for (int i = 0; i < size; ++i) attention(i);
+    // A singleton head may be moved in the same transpose that exchanges
+    // key columns and rows. Its original storage is still [keys,depth].
+    // Use that order directly so the producing projection stays sharded.
+    if (policy == Policy::shard_flash) for (int i = 0; i < size; ++i) {
+      auto& a = actions[i];
+      if (!a.flash || a.transpose_key || !can_split(i, true, true)) continue;
+      const int id = a.args[1];
+      const auto& k = nodes[id];
+      if (k.kind != Op::transpose || !private_result(id)) continue;
+      const auto rank = k.rank();
+      if (k.axes.begin()[rank-2] != rank-1 || volumes[id] / width(id) != std::size_t(k.dim(rank-2))) continue;
+      skip[id] = true;
+      a.args[1] = k.input();
+      a.transpose_key = true;
+    }
     if constexpr (Chips == 32 && Model.fused)
       if (shard && policy != Policy::separate_norm) for (int i = 0; i < size; ++i) group_norm(i);
     for (bool erased : skip) length += !erased;
@@ -632,10 +768,12 @@ struct Graph {
     }
     // Integer embedding IDs are bounds checked and stored as one word on chip.
     // All other tensors contain FP32 words. Inputs have fixed independent slots.
-    if (shard) partition(policy == Policy::wider_shards);
+    if (shard) partition(policy == Policy::wider_shards || policy == Policy::shard_flash,
+                         policy == Policy::shard_flash);
     reduce_traffic();
     if (policy == Policy::streaming) for (bool& cache : shared) cache = false;
-    allocate(inputs);
+    if (policy != Policy::baseline) pack_weights();
+    allocate(inputs, policy != Policy::baseline);
   }
 
   constexpr const char* method(int i) const {

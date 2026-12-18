@@ -109,6 +109,33 @@ struct Elementwise {
     }
   }
 
+  // A team covers one row in contiguous column tiles. Keep each worker's
+  // slice of the channel vector in private L1 for every row in its band.
+  static constexpr unsigned bias_columns = 64;
+
+  template <Op op, unsigned width, unsigned workers, class IO>
+  void bias_tiles(IO& io, unsigned a, unsigned b, unsigned out, unsigned rows, unsigned index) {
+    constexpr unsigned columns = width / bias_columns;
+    static_assert(width % bias_columns == 0 && workers % columns == 0);
+    static_assert(op == Op::add || op == Op::subtract || op == Op::multiply || op == Op::divide);
+    const unsigned col = index % columns * bias_columns;
+    const auto [begin, end] = partition(rows, index / columns, workers / columns, 1);
+    float* left = scratch;
+    float* right = scratch + block;
+    io.read(b + col * 4, right, bias_columns * 4);
+    for (unsigned row = begin; row < end; ++row) {
+      const unsigned offset = (row * width + col) * 4;
+      io.read(a + offset, left, bias_columns * 4);
+      for (unsigned j = 0; j < bias_columns; ++j) {
+        if constexpr (op == Op::add) left[j] += right[j];
+        if constexpr (op == Op::subtract) left[j] -= right[j];
+        if constexpr (op == Op::multiply) left[j] *= right[j];
+        if constexpr (op == Op::divide) left[j] = divide(left[j], right[j]);
+      }
+      io.write(out + offset, left, bias_columns * 4);
+    }
+  }
+
   template <class IO>
   void pointwise(IO& io, Op op, unsigned a, unsigned b, unsigned out, unsigned size, unsigned rank,
                  const unsigned* shape, const unsigned* strides_a, const unsigned* strides_b,

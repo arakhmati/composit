@@ -51,9 +51,12 @@ struct alignas(64) Flash {
   }
 
   template <class IO>
-  void run(IO& io, unsigned q, unsigned k, unsigned v, unsigned out, float scale, unsigned index = 0, unsigned cores = 1) {
-    for (unsigned first = index * 8; first < Rows; first += cores * 8) {
-      const unsigned rows = min(8, Rows - first);
+  void run(IO& io, unsigned q, unsigned k, unsigned v, unsigned out, float scale,
+           unsigned index = 0, unsigned cores = 1, unsigned begin = 0, unsigned limit = Rows) {
+    // Global row coordinates preserve the causal cutoff and bias matrix
+    // when the head is partitioned into query bands across chips.
+    for (unsigned first = begin + index * 8; first < limit; first += cores * 8) {
+      const unsigned rows = min(8, limit - first);
       queries(io, q + first * Depth * sizeof(float), rows);
       // Upper-left causal alignment. Do not fetch wholly masked future blocks.
       const unsigned end = Causal ? min(Keys, first + rows) : Keys;

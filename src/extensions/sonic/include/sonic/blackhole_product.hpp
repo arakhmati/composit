@@ -6,7 +6,7 @@ namespace sonic::blackhole {
 
 // A depth slice is shared across a rectangle of 8x16 output tiles.
 // Both GEMM and implicit convolution accumulate entirely in L1.
-template <unsigned Rows, unsigned Columns, unsigned Depth>
+template <unsigned Rows, unsigned Columns, unsigned Depth, bool PackedRHS = false>
 struct alignas(64) BlockedProduct {
   static_assert(Rows % 8 == 0 && Columns % 16 == 0 && Depth % 16 == 0 && Depth >= Columns);
   float rhs[Columns / 16][Depth * 16], lhs[Depth * 8];
@@ -18,7 +18,12 @@ struct alignas(64) BlockedProduct {
   void load_rhs(IO& io, unsigned b, unsigned k, unsigned n, unsigned col, unsigned nc,
                 unsigned start, unsigned count, unsigned padded) {
     const unsigned width = (nc + 15) / 16 * 16;
-    if constexpr (Transposed) {
+    if constexpr (PackedRHS) {
+      // Uploaded [N/16, K, 16] panels already match bh_tile. Both K
+      // and N are multiples of 16, so no slice needs zero padding.
+      for (unsigned j = 0; j < nc; j += 16)
+        io.read(b + ((col + j) * k + start * 16) * 4, rhs[j / 16], count * 16 * 4);
+    } else if constexpr (Transposed) {
       // Each OHWI filter is one contiguous row of the transposed RHS.
       for (unsigned j = 0; j < width; ++j) {
         if (j < nc) io.read(b + ((col + j) * k + start) * 4, line, count * 4);
@@ -55,9 +60,9 @@ struct alignas(64) BlockedProduct {
         load_rhs<Transposed>(io, b, k, n, col, nc, start, count, tiles * 16);
         for (unsigned r = 0; r < nr; r += 8) {
           for (unsigned lane = 0; lane < 8; ++lane) {
-            if (r + lane < nr) load_row(row + r + lane, start, count);
+            const float* source = r + lane < nr ? load_row(row + r + lane, start, count, r + lane) : nullptr;
             for (unsigned d = 0; d < 16 * tiles; ++d)
-              lhs[(d / 16 * 8 + lane) * 16 + d % 16] = r + lane < nr && d < count ? line[d] : 0;
+              lhs[(d / 16 * 8 + lane) * 16 + d % 16] = source && d < count ? source[d] : 0;
           }
           for (unsigned j = 0; j < nc; j += 16) {
             bh_tile(lhs, rhs[j / 16], tile, tiles);
@@ -99,15 +104,16 @@ struct alignas(64) BlockedProduct {
   }
 };
 
-template <unsigned Rows, unsigned Columns>
-struct ProductBlock : BlockedProduct<Rows, Columns, 256> {
-  static_assert(sizeof(BlockedProduct<Rows, Columns, 256>) <= sizeof(BlockedProduct<128, 32, 256>));
+template <unsigned Rows, unsigned Columns, bool PackedRHS = false>
+struct ProductBlock : BlockedProduct<Rows, Columns, 256, PackedRHS> {
+  static_assert(sizeof(BlockedProduct<Rows, Columns, 256, PackedRHS>) <= 144 * 1024);
 
   template <class IO>
   void run(IO& io, unsigned a, unsigned b, unsigned c, unsigned m, unsigned k, unsigned n,
            unsigned index = 0, unsigned cores = 1) {
-    auto load = [&](unsigned row, unsigned start, unsigned count) {
+    auto load = [&](unsigned row, unsigned start, unsigned count, unsigned) {
       io.read(a + (row * k + start) * 4, this->line, count * 4);
+      return this->line;
     };
     this->template multiply<false>(io, load, b, c, m, k, n, index, cores);
   }

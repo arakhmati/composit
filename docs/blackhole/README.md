@@ -289,6 +289,11 @@ run = mosaic.compile(
 )
 p = run.plan["performance"]
 print(p["selected"], p["baseline_cycles"], p["estimated_cycles"])
+# Illustrative conversion only. Use the same clock for every schedule.
+clock_ghz = 1.0
+for name, cycles in (("placed floor", p["roofline"]["placed_cycles"]), ("estimate", p["estimated_cycles"])):
+    us = cycles / (1_000 * clock_ghz)
+    print(f"{name} {us:.3f} µs ({us / 1_000:.6f} ms)")
 for c in p["candidates"]:
     print(c["name"], c["feasible"], c["estimated_cycles"])
 for op in sorted(p["operations"], key=lambda op: -op["estimated_cycles"])[:5]:
@@ -299,6 +304,8 @@ for op in sorted(p["operations"], key=lambda op: -op["estimated_cycles"])[:5]:
 The current rates are **uncalibrated**. Use scores to rank schedules under
 the same assumptions. TTSim can check output values, tile counts and byte
 counts. It cannot determine hardware cycles, latency or peak utilization.
+The illustrative clock rescales time with all rates held fixed per cycle.
+It does not change the schedule or predict how bandwidth varies with frequency.
 
 #### What the search changes
 
@@ -313,14 +320,42 @@ alternatives. It breaks ties in favor of the first candidate.
 | `pipeline` | Use stage-local kernels in place of Galaxy collectives. |
 | `separate_norm` | Keep the normal sharding heuristic and evaluate GroupNorm as separate operations. |
 | `wider_shards` | Try all 32 chips for products with more tiles than one chip has workers, including partial grids. Keep at least 32 row strips and the batched alignment requirement. |
+| `shard_flash` | Extend `wider_shards` to long single-head FlashAttention. Divide whole query strips across the chips. Keep the complete key sequence, value sequence and softmax denominator for each query on one worker. |
 
 Each alternative rebuilds lifetimes, placements, transfers and SRAM/DRAM
-allocations. Each product tries four output block shapes. Stage-local
-products can also use the original worker count, half, or a quarter,
-rounded up. The launch grid stays fixed for barriers and SRAM ownership.
-Sharded kernels use the entire grid. K slices and accumulation order stay
-fixed. The search respects `fuse_kernels` and keeps the chosen FlashAttention
-semantics, including the behavior of fully masked rows.
+allocations. Each product tries four output block shapes, plus two wider
+panels for eligible packed operands. Stage-local products can also use
+the original worker count, half, or a quarter, rounded up. The launch grid stays
+fixed for barriers and SRAM ownership.
+Sharded products use the full grid. FlashAttention assigns at most one
+worker per query strip and keeps the other cores in the barriers.
+K slices and accumulation order stay fixed. The search respects
+`fuse_kernels` and keeps the chosen FlashAttention semantics, including
+the behavior of fully masked rows.
+
+The alternative schedules can reduce work in four ways.
+
+* For an aligned matrix or OHWI filter consumed exclusively as a product
+  RHS, C++ selects the physical upload order `[N/16, K, 16]`. Each worker
+  reads panels directly into the tile buffer. `run.plan["packed_inputs"]`
+  lists the chosen inputs. The host packs frozen weights once and repacks
+  mutable inputs at each invocation. A requested output or a reader that
+  needs the ordinary layout prevents packing.
+* For 3×3 stride-one convolutions with one pixel of padding, 128 or 256
+  input channels and widths divisible by eight, a worker can reuse a
+  strip of eight pixels for all three horizontal taps. The scratch budget
+  for reuse is 96 KiB per worker. The compiler also compares a traversal
+  that keeps 64 columns of a broadcast channel vector in private L1.
+* For evenly distributed activations whose readers agree on the row
+  partition, each rank can reserve just its own band plus enough halo
+  rows on both sides for all readers. The report records `band_bytes`
+  for the local band, excluding the halo. Gathered results retain global
+  storage.
+* When a sharded key or value projection feeds only sharded attention
+  and has a complete SRAM slot, the ranks can retain forwarded packets
+  in two sweeps of the chain. Each band crosses each edge once. The
+  report charges this all-gather to the producer. Sharding a head can
+  still add traffic compared with running the head on one chip.
 
 The compiler excludes plans that fail allocation. Firmware size becomes
 known at link time. If the selected image exceeds L1, Sonic excludes that
@@ -373,8 +408,10 @@ Tile counts include edge padding and causal FlashAttention skips. The
 follows packet windows, ACKs, forwarding, halo exchanges and reductions.
 The [local estimates](../../src/extensions/sonic/include/sonic/blackhole_estimate.hpp)
 approximate partial blocks, SRAM locality, scalar work, synchronization and
-accesses to the eight DRAM banks. They exclude host transfers, instruction
-fetch, routing contention and launch time. Compare the selected plan with
+accesses to the eight DRAM banks. They exclude compilation, host packing
+and transfers, instruction fetch, routing contention and launch time.
+The graph model charges transfer bytes without a per-request startup
+cost, so a traversal with more short reads can look optimistic. Compare the selected plan with
 `run(profile_path=...)` to check actual counters for a given workload.
 
 Two specialized schedules have separate reports.
@@ -398,27 +435,31 @@ with the default rates produced these scores for one forward pass. All
 four builds targeted Galaxy. Active chips count the stages in the selected
 program. Exact scores can vary with tensor placement in the DRAM banks.
 
-| Model | Selected policy | Active chips | Baseline score | Tuned score | Tile MMAs |
+| Model | Selected policy | Active chips | Baseline cycles | Tuned cycles | Tile MMAs |
 | --- | --- | ---: | ---: | ---: | ---: |
-| BERT | `single_stage` | 1 | 11,674,838 | 10,556,868 | 5,455,872 |
-| BERT QA | `single_stage` | 1 | 11,685,160 | 10,564,340 | 5,456,640 |
-| ResNet-50 | `single_stage` | 1 | 8,650,426 | 4,831,268 | 2,072,704 |
-| VAE decoder | `wider_shards` | 32 | 40,802,563 | 37,901,609 | 615,825,408 |
+| BERT | `single_stage` | 1 | 11,674,838 | 2,779,656 | 5,455,872 |
+| BERT QA | `single_stage` | 1 | 11,685,160 | 2,787,300 | 5,456,640 |
+| ResNet-50 | `single_stage` | 1 | 8,649,994 | 1,863,898 | 2,072,704 |
+| VAE decoder | `shard_flash` | 32 | 40,802,563 | 14,197,858 | 615,825,408 |
 
 The first three programs avoided inter-chip transfers. The VAE kept
-215 of 222 operations distributed. A transport-only check on stock
-32-chip TTSim matched the predicted 988,233,728 payload bytes and
-990,348,128 wire bytes on all 62 directed links. It ran one controller
-per chip with synthetic data and skipped tensor arithmetic.
+219 of 221 operations distributed. For 4,096 queries, each chip uses
+16 workers for FlashAttention. Each worker computes eight query rows
+across the full key sequence.
 
-A separate host functional check ran the full VAE program across 4,160
-logical workers using synthetic weights, truncated TF32 operands and FP32
-fused multiply-add. The tuned and baseline outputs matched bit for bit,
-with 0.437% relative L2 error against PyTorch. Ethernet wire bytes fell
-11.54% while total DRAM traffic rose 5.59%, from 189.82 to 200.42 GB.
-The model favors lower estimated latency and can trade more DRAM reads
-for less work on the busiest worker or link. Hardware timing is still
-needed to verify a speedup.
+A host functional check ran the complete VAE program across 4,160
+logical workers using synthetic weights, truncated TF32 operands and
+FP32 fused multiply-add. The output matched the previous tuned program
+bit for bit, with 0.437% relative L2 error against PyTorch. Total DRAM
+traffic fell from 200.42 to 6.34 GB. Sharding attention raised Ethernet
+wire traffic from 990,348,128 to 1,076,504,544 bytes (+8.70%).
+
+A separate transport-only check on stock 32-chip TTSim matched the
+predicted 1,074,216,960 payload bytes and 1,076,504,544 wire bytes on
+all 62 directed links. The probe ran one controller per chip and skipped
+tensor arithmetic. It used the same 5,890 ordered transfers as the
+final kernels, whose wider panels shift scratch addresses by 6 KiB.
+Hardware timing is still needed to verify a speedup.
 
 #### Comparing the model with a roofline
 
@@ -456,18 +497,26 @@ that idealized roofline.
   last value to recover the full score. The differences depend on this
   order because local resources can overlap.
 
-| Model | FLOP/byte | All 32 chips, raw | Selected placement, raw | Full model | Model / placed floor |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| BERT | 55.45 | 32,801 | 1,067,785 | 10,556,868 | 9.89× |
-| BERT QA | 55.51 | 32,769 | 1,067,532 | 10,564,340 | 9.90× |
-| ResNet-50 | 61.38 | 11,256 | 471,758 | 4,831,268 | 10.24× |
-| VAE decoder | 12.59 | 16,309,741 | 17,350,354 | 37,901,609 | 2.18× |
+At an **illustrative 1 GHz**, one model cycle is 1 ns. The raw system
+floor uses all 32 chips. The placed floor uses the chosen placement.
+The previous column uses the tuned schedules from [efa765a](https://github.com/arakhmati/composit/commit/efa765ac38ae401563ba3e0f544c2db3c19732f8)
+with the same shapes and rates.
 
-All times in the table use **model cycles**. The all-chip floor ignores
-dependencies, placement and Ethernet. Its ratio to the full model is
-especially optimistic when a program uses one chip. The VAE reaches
-43.0% of the raw system roof and 64.5% of the tighter NoC-fed roof under
-these assumptions. Neither percentage measures hardware utilization.
+| Model | FLOP/byte | Raw floor (µs) | Placed floor (ms) | Previous (ms) | New estimate (ms) | Estimate / placed floor |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BERT | 64.85 | 28.04 | 0.916 | 10.557 | 2.780 | 3.04× |
+| BERT QA | 64.93 | 28.01 | 0.915 | 10.564 | 2.787 | 3.05× |
+| ResNet-50 | 78.11 | 8.85 | 0.395 | 4.831 | 1.864 | 4.72× |
+| VAE decoder | 397.99 | 2,368.56 | 2.674 | 37.902 | 14.198 | 5.31× |
+
+The raw floor ignores dependencies, placement and Ethernet. It is
+especially optimistic for a single-chip schedule. In the VAE, reducing
+DRAM traffic moves the raw roofline from the bandwidth limit to the
+compute limit. Its placed floor drops from 17.350 to 2.674 ms. The
+estimated gap above that floor shrinks from 20.551 to 11.523 ms even
+though the ratio grows. The largest contributions to the remaining gap are
+scalar work (8.195 ms), Ethernet (1.378 ms), synchronization (1.185 ms),
+NoC (0.632 ms) and uneven load (0.133 ms).
 
 ### Model zoo checks
 
@@ -486,6 +535,7 @@ to DRAM.
 
 ```bash
 python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{attention,ops,pipeline,sharding,spatial,zoo}.py
+python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{tuning,packing,patch,bias_tiles,flash_sharding}.py
 ```
 
 ## Profile Sonic on stock TTSim

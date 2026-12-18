@@ -215,3 +215,50 @@ def test_linker_can_reject_winning_schedule(tmp_path, monkeypatch):
     assert run.plan["stages"] == 2
     (rejected,) = [c for c in p["candidates"] if not c["feasible"]]
     assert rejected["name"] == "single_stage" and rejected["rejected"] == "l1_bytes"
+
+
+@compiler
+def test_compact_bands_include_both_convolution_halos(tmp_path):
+    # One complete image row per chip. Both neighbors exchange a halo
+    # equal to the full local band, including the first and last chip.
+    rng = np.random.default_rng(15)
+    x = rng.integers(-2, 3, (1, 32, 8, 64)).astype(np.float32)
+    left = rng.integers(-1, 2, (128, 1, 1, 64)).astype(np.float32)
+    right = rng.integers(-1, 2, (128, 3, 1, 128)).astype(np.float32)
+    hidden = cnp.nn.convolution(cnp.asarray(x), cnp.asarray(left), channels_last=True)
+    y = cnp.nn.convolution(hidden, cnp.asarray(right), channels_last=True, padding=(1, 0))
+    run = mosaic.compile(
+        y,
+        output_path=tmp_path,
+        backend="sonic",
+        target="galaxy",
+        autotune=True,
+        performance_model={"mma_cycles": 65536},
+        memory_limit_bytes=524288 + 4096,
+    )
+    perf = _check_cost(run)
+    first, last = perf["operations"]
+    assert first["chips"] == last["chips"] == 32
+    assert first["band_bytes"] == 8 * 128 * 4
+    assert last["band_bytes"] == 0
+    assert perf["payload_bytes"] == 2 * 31 * first["band_bytes"]
+    assert run.plan["sram_bytes_per_core"] == 4096
+    if os.getenv("COMPOSIT_BLACKHOLE_X32_SIMULATOR"):
+        padded = np.pad(x @ left[:, 0, 0].T, ((0, 0), (1, 1), (0, 0), (0, 0)))
+        expected = sum(padded[:, j : j + 32] @ right[:, j, 0].T for j in range(3))
+        path = tmp_path / "halo.json"
+        np.testing.assert_array_equal(run(profile_path=path), expected)
+        measured = json.loads(path.read_text())["totals"]
+        assert measured["dram_write_bytes"] == perf["dram_write_bytes"] == expected.nbytes
+        assert measured["ethernet_payload_bytes"] == perf["payload_bytes"]
+
+
+@compiler
+def test_distributed_intermediate_requires_representable_band_end(tmp_path):
+    # Each rank could store its 128 MiB slice in SRAM, but the final
+    # global byte offset of this 4 GiB intermediate would wrap to zero.
+    x = cnp.asarray(np.zeros((2097152, 1), dtype=np.float32))
+    first = cnp.asarray(np.zeros((1, 512), dtype=np.float32))
+    second = cnp.asarray(np.zeros((512, 1), dtype=np.float32))
+    with pytest.raises(MemoryError):
+        mosaic.compile(x @ first @ second, output_path=tmp_path, backend="sonic", target="galaxy", autotune=True)

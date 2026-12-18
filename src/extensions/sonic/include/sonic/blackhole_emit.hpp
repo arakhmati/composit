@@ -42,21 +42,42 @@ class Emitter {
   std::string product(int i) {
     const bool image = nodes[i].kind == Op::convolution;
     std::string type = image ? "Image" : "Product", field = image ? "image" : "product";
-    if (const unsigned index = actions[i].blocking) {
-      const auto b = blocking::block(index, image);
-      type += "Block<" + std::to_string(b.rows) + "," + std::to_string(b.columns) + ">";
-      field += "_" + std::to_string(index);
+    const auto& task = actions[i];
+    if (task.blocking || task.packed_rhs) {
+      const auto b = blocking::block(task.blocking, image);
+      type += "Block<" + std::to_string(b.rows) + "," + std::to_string(b.columns);
+      field += "_" + std::to_string(task.blocking);
+      if (task.packed_rhs) {
+        type += ",true";
+        field += "_packed";
+        const auto channels = image ? blocking::patch_channels(Plan, i, task.blocking) : 0;
+        if (channels) {
+          type += "," + std::to_string(channels);
+          field += "_patch" + std::to_string(channels);
+        }
+      }
+      type += ">";
     }
     scratch.insert(type + " " + field);
     return "work." + field;
   }
 
   // Batch dimensions of the RHS and any mask may be broadcast independently.
+  // Kernels use global offsets, even for a spatial band. Subtract the
+  // rank's logical origin once so the effective address lands in its
+  // local arena. Arithmetic stays unsigned until DeviceIO decodes it.
+  std::string address(int id) const {
+    const auto& a = actions[Plan.root(id)];
+    auto base = std::to_string(a.address) + "u";
+    if (a.band_bytes) return "(" + base + "-state.stage*" + std::to_string(a.band_bytes) + "u)";
+    return base;
+  }
+
   std::string head_address(int id, const Shape& shape) {
     if (id < 0) return "~0u";
     auto stride = strides(nodes[id], shape.size());
     std::ostringstream out;
-    out << actions[id].address << "u";
+    out << address(id);
     if (shape.size() > 2) {
       const Shape batch(shape.begin(), shape.end() - 2);
       out << "+4*Elementwise::offset(head," << batch.size() << "," << dimensions(batch)
@@ -71,7 +92,7 @@ class Emitter {
     const unsigned rank = shape.size(), rows = shape[rank - 2], width = shape.back();
     const unsigned heads = Plan.volumes[i] / rows / width;
     const unsigned depth = nodes[q].dim(nodes[q].rank() - 1);
-    if (task.split) {
+    if (task.split && !task.flash) {
       // A rank can start or end partway through a batch of matrices. Preserve
       // the original strides (including broadcast operands) between heads.
       const auto kernel = product(i);
@@ -109,7 +130,7 @@ class Emitter {
       if (scale == -1) code << "1.0f";
       else {
         if (task.divide) code << "Elementwise::divide(1.0f,";
-        code << "io.get(" << actions[scale].address << "u)";
+        code << "io.get(" << address(scale) << ")";
         if (task.divide) code << ")";
       }
     } else {
@@ -118,8 +139,9 @@ class Emitter {
     }
     // Partition independent heads first, then split the tiles of a head
     // among its remaining workers. Uneven groups differ by at most one.
-    code << ",index/" << heads << ",(" << task.workers + heads - 1 << "-index%" << heads << ")/"
-         << heads << ");\n}\n";
+    code << ",index/" << heads << ",(" << task.workers + heads - 1 << "-index%" << heads << ")/" << heads;
+    if (task.split) code << ",first,last";
+    code << ");\n}\n";
   }
 
   void command(int i) {
@@ -127,14 +149,14 @@ class Emitter {
     const auto& node = nodes[i];
     const int first = task.args[0], second = task.args[1], rank = node.rank();
     const auto& source = nodes[first];
-    const auto a = actions[first].address, b = second >= 0 ? actions[second].address : 0;
-    const auto out = task.address;
+    const auto a = address(first), b = second >= 0 ? address(second) : "0u";
+    const auto out = address(i);
     const Shape shape(node.shape.begin(), node.shape.end());
     code << "io.invalidate();\n";
     if (task.groups) {
       scratch.insert("GroupNorm norm");
-      code << "work.norm.run(io,state.grid,routes,state.stage,tx,rx," << a << "u," << out
-           << "u,io.get(" << b << "u),first,last," << Plan.volumes[i] / Plan.row_width(i)
+      code << "work.norm.run(io,state.grid,routes,state.stage,tx,rx," << a << "," << out
+           << ",io.get(" << b << "),first,last," << Plan.volumes[i] / Plan.row_width(i)
            << "," << task.groups << "," << shape.back() << ");\n";
       return;
     }
@@ -174,6 +196,11 @@ class Emitter {
              << Plan.volumes[i] << "," << rank << "," << dimensions(shape) << "," << dimensions(keep)
              << "," << Plan.volumes[first] / Plan.volumes[i] << "," << reduced.size() << ","
              << dimensions(reduced) << "," << dimensions(stride);
+      } else if (task.bias_tiles) {
+        code << "work.element.bias_tiles<Op(" << int(node.kind) << ")," << shape.back() << ","
+             << task.workers << ">(io," << a << "," << b << "," << out << ","
+             << Plan.volumes[i] / shape.back() << ",index);\n";
+        return;
       } else {
         auto sa = strides(source, rank);
         if (node.kind == Op::transpose) {
@@ -221,33 +248,33 @@ class Emitter {
 
   void exchange(int id, unsigned owner, const char* spans, bool gather) {
     code << "if(!index) pipeline::exchange_bands<" << gather << ">(io,routes,state.stage,"
-         << owner << "," << actions[id].address << "u," << Plan.volumes[id] * 4 << "u,"
+         << owner << "," << address(id) << "," << Plan.volumes[id] * 4 << "u,"
          << spans << ",tx,rx);\nstate.grid.barrier();\n";
   }
 
   void collective(int i) {
     const auto& op = actions[i];
-    const int lhs = Plan.row_source(i), rhs = Plan.common_source(i);
+    const int lhs = Plan.row_source(i);
     code << "{\n";
     bands(i, false);
     const unsigned pitch = 4 * Plan.row_width(i);
     code << "const unsigned first=out[state.stage].begin/" << pitch
          << ",last=out[state.stage].end/" << pitch << ";\n";
-    for (int src : {lhs, rhs}) {
-      if (src < 0) continue;
+    for (int src : Plan.collective_sources(i)) {
+      if (src < 0 || Plan.all_gather(src)) continue;
       const auto& a = actions[src];
       if (a.distributed) {
         if (src == lhs && Plan.halo_bytes(i))
-          code << "if(!index) pipeline::halo(io,routes,state.stage," << a.address << "u,"
+          code << "if(!index) pipeline::halo(io,routes,state.stage," << address(src) << ","
                << Plan.volumes[src] * 4 / Plan.stages << "u," << Plan.halo_bytes(i)
                << "u,tx,rx);\nstate.grid.barrier();\n";
         continue;
       }
       if (nodes[src].kind == Op::Input && a.load_before != i) continue;
-      const bool slice = src == lhs && lhs != rhs;
+      const bool slice = src == lhs && Plan.row_only(i);
       if (slice) bands(i, true);
       if (nodes[src].kind == Op::Input) {
-        code << "io.preload(" << a.address << "u";
+        code << "io.preload(" << address(src);
         if (slice) code << "+in[state.stage].begin";
         code << "," << a.preload - 1 << "u";
         if (slice) code << "+in[state.stage].begin,in[state.stage].end-in[state.stage].begin";
@@ -260,11 +287,15 @@ class Emitter {
         const char* spans = slice ? "in" : same ? "out" : "nullptr";
         exchange(src, Plan.direct(src) ? Plan.home(src) : op.stage, spans, false);
       }
-      if (lhs == rhs) break;
     }
+    if (op.workers < Plan.cores) code << "if(index<" << op.workers << "){\n";
     command(i);
+    if (op.workers < Plan.cores) code << "}\n";
     code << "state.grid.barrier();\n";
-    if (!op.distributed) exchange(i, Plan.home(i), "out", true);
+    if (Plan.all_gather(i)) {
+      code << "if(!index) pipeline::all_gather(io,routes,state.stage," << address(i) << ","
+           << Plan.volumes[i] * 4 << "u,out,tx,rx);\nstate.grid.barrier();\n";
+    } else if (!op.distributed) exchange(i, Plan.home(i), "out", true);
     code << "}\n";
   }
 

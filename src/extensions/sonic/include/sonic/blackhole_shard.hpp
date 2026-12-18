@@ -30,7 +30,7 @@ void for_heads(unsigned first, unsigned last, unsigned index, const Run& run) {
 // prefix or suffix of the operand, starting at the outermost byte range.
 // This keeps each packet aligned across hops. Interior ranks forward
 // through the controller's local packet without staging whole tensors.
-template <bool Gather, bool Right, class IO, unsigned N>
+template <bool Gather, bool Right, bool Retain = false, class IO, unsigned N>
 [[gnu::noinline]] void stream(IO& io, const Edge (&route)[N], unsigned rank, unsigned owner,
                              unsigned address, unsigned size, const Band* bands,
                              unsigned& right, unsigned& left) {
@@ -59,7 +59,7 @@ template <bool Gather, bool Right, class IO, unsigned N>
       // Halo rows can belong to both this rank and its neighbour. At a
       // partial packet boundary, merge the two pieces in the tensor slot.
       const unsigned start = offset(take);
-      if (take != put || (!Gather && (!bands ||
+      if (Retain || take != put || (!Gather && (!bands ||
           (start < bands[rank].end && start + take > bands[rank].begin))))
         io.write(address + start, packet.data, take);
     }
@@ -69,6 +69,16 @@ template <bool Gather, bool Right, class IO, unsigned N>
       packet_exchange<true, !from_right>(packet, port, put, from_right ? left : right, pos, pos + put == send);
     }
   }
+}
+
+// Each rank already owns its band. Retain incoming prefixes in the
+// rightward sweep and incoming suffixes in the leftward sweep. Every
+// band crosses each physical edge once and never returns to its source.
+template <class IO, unsigned N>
+void all_gather(IO& io, const Edge (&route)[N], unsigned rank, unsigned address, unsigned bytes,
+                const Band* bands, unsigned& right, unsigned& left) {
+  stream<true, false, true>(io, route, rank, N, address, bytes, bands, right, left);
+  stream<true, true, true>(io, route, rank, 0, address, bytes, bands, right, left);
 }
 
 template <bool Gather, class IO, unsigned N>

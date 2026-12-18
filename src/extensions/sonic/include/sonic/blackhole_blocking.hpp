@@ -11,11 +11,28 @@ struct Block {
 
 // Keep the K slice fixed so changing the output block never changes the
 // order of FP32 accumulation. Index zero is the original traversal.
-inline constexpr unsigned count = 4;
+// A packed RHS can spend more L1 on columns. Shallow bands let a
+// worker reuse the same eight input rows across a wide output panel.
+inline constexpr unsigned ordinary_count = 4, count = 6;
 constexpr Block block(unsigned index, bool convolution) {
-  constexpr Block product[count] = {{128, 32, 256}, {32, 32, 256}, {8, 32, 256}, {256, 16, 256}};
-  constexpr Block image[count] = {{96, 64, 128}, {32, 80, 128}, {16, 96, 128}, {256, 32, 128}};
+  constexpr Block product[count] = {{128, 32, 256}, {32, 32, 256}, {8, 32, 256}, {256, 16, 256},
+                                     {8, 64, 256}, {8, 128, 256}};
+  constexpr Block image[count] = {{96, 64, 128}, {32, 80, 128}, {16, 96, 128}, {256, 32, 128},
+                                   {8, 128, 128}, {64, 128, 128}};
   return convolution ? image[index] : product[index];
+}
+
+// A sharded image and every worker interval begin on an eight-pixel
+// boundary. Whole strips must also fit inside a single image row.
+constexpr unsigned patch_channels(const auto& plan, int i, unsigned index) {
+  const auto& op = plan.nodes[i];
+  const auto& a = plan.actions[i];
+  if (!a.packed_rhs || op.kh != 3 || op.kw != 3 || op.sh != 1 || op.sw != 1 ||
+      op.ph != 1 || op.pw != 1 || op.dim(2) % 8)
+    return 0;
+  const auto channels = plan.width(a.args[0]);
+  if (channels != 128 && channels != 256) return 0;
+  return block(index, true).rows * channels * 4 <= 96 * 1024 ? channels : 0;
 }
 
 struct Reads {

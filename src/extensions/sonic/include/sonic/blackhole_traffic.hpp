@@ -112,9 +112,9 @@ constexpr Traffic traffic(const auto& plan, int i, const auto& dram) {
       if (spilled) access(gather, 0, outer);
     }
   };
-  const int lhs = plan.row_source(i), rhs = plan.common_source(i);
-  for (int src : {lhs, rhs}) {
-    if (src < 0) continue;
+  const int lhs = plan.row_source(i);
+  for (int src : plan.collective_sources(i)) {
+    if (src < 0 || plan.all_gather(src)) continue;
     const auto& a = plan.actions[src];
     if (a.distributed) {
       const unsigned halo = src == lhs ? plan.halo_bytes(i) : 0;
@@ -132,14 +132,16 @@ constexpr Traffic traffic(const auto& plan, int i, const auto& dram) {
     }
     if (plan.nodes[src].kind == graph::Op::Input) continue;
     const bool same = plan.steps[i].method == graph::Method::pointwise && plan.volumes[src] == plan.volumes[i];
-    const auto bands = src == lhs && lhs != rhs ? Bands::input : same ? Bands::output : Bands::broadcast;
+    const auto bands = src == lhs && plan.row_only(i) ? Bands::input : same ? Bands::output : Bands::broadcast;
     exchange(src, plan.direct(src) ? plan.home(src) : op.stage, bands, false);
-    if (lhs == rhs) break;
   }
   // GroupNorm reduces each vector to the middle and returns it along
   // the same route, once for the mean and once for the variance.
   if (op.groups) round_trip(op.groups * sizeof(float), 2);
-  if (!op.distributed) exchange(i, plan.home(i), Bands::output, true);
+  if (plan.all_gather(i)) {
+    exchange(i, plan.stages - 1, Bands::output, true);
+    exchange(i, 0, Bands::output, true);
+  } else if (!op.distributed) exchange(i, plan.home(i), Bands::output, true);
   return result;
 }
 

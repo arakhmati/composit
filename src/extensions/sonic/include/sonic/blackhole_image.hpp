@@ -4,13 +4,22 @@
 
 namespace sonic::blackhole {
 
-// NHWC pixels and OHWI filters stay in their original DRAM layout. Only
-// one depth slice of the implicit patch matrix is packed into L1 at a time.
-template <unsigned Rows, unsigned Columns>
-struct ImageBlock : BlockedProduct<Rows, Columns, 128> {
+template <unsigned Elements>
+struct PatchCache {
+  static_assert(Elements * sizeof(float) <= 96 * 1024);
+  alignas(64) float centers[Elements];
+};
+template <>
+struct PatchCache<0> {};
+
+// Keep pixels in NHWC and gather one depth slice of the implicit patch
+// matrix into L1. Filters may be OHWI or uploaded as packed RHS panels.
+template <unsigned Rows, unsigned Columns, bool PackedRHS = false, unsigned CachedChannels = 0>
+struct ImageBlock : BlockedProduct<Rows, Columns, 128, PackedRHS>, PatchCache<Rows * CachedChannels> {
   static constexpr unsigned depth = 128;
-  using Base = BlockedProduct<Rows, Columns, depth>;
-  static_assert(sizeof(Base) <= sizeof(BlockedProduct<96, 64, depth>));
+  static_assert(CachedChannels % depth == 0);
+  using Base = BlockedProduct<Rows, Columns, depth, PackedRHS>;
+  static_assert(sizeof(Base) <= 104 * 1024);
   using Base::line;
   using Base::tile;
   using Base::smaller;
@@ -44,11 +53,27 @@ struct ImageBlock : BlockedProduct<Rows, Columns, 128> {
                    unsigned oc, unsigned kh, unsigned kw, unsigned sh, unsigned sw, unsigned ph, unsigned pw,
                    unsigned index = 0, unsigned cores = 1,
                    unsigned first = 0, unsigned pixels = ~0u) {
-    auto load = [&](unsigned pixel, unsigned start, unsigned count) {
+    auto load = [&](unsigned pixel, unsigned start, unsigned count, unsigned r) {
       pixel += first;
       const unsigned base = input + (pixel / (oh * ow)) * height * width * channels * 4;
+      if constexpr (CachedChannels) {
+        // For a unit-stride 3x3 filter, eight output pixels reuse the same
+        // eight center pixels across all three horizontal taps. Read them
+        // once at the start of each kernel row, preserving the K order.
+        const unsigned tap = start / CachedChannels, lane = r % 8;
+        const unsigned iy = pixel / width % height + tap / 3 - 1;
+        if (iy < height) {
+          auto* strip = this->centers + (r - lane) * CachedChannels;
+          if (!lane && start % (3 * CachedChannels) == 0)
+            io.read(base + (iy * width + pixel % width) * CachedChannels * 4, strip, 8 * CachedChannels * 4);
+          const unsigned pos = lane + tap % 3 - 1;
+          if (pos < 8) return strip + pos * CachedChannels + start % CachedChannels;
+        }
+        // The two outer halo pixels and padded rows use the ordinary gather.
+      }
       patch(io, base, height, width, channels, pixel / ow % oh * sh - ph, pixel % ow * sw - pw,
             kw, start, count);
+      return line;
     };
     this->template multiply<true>(io, load, weight, output + first * oc * 4,
                                   smaller(pixels, batch * oh * ow - first), kh * kw * channels, oc, index, cores);
