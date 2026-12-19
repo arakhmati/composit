@@ -79,7 +79,7 @@ struct alignas(64) DeviceIO {
   }
 
   template <bool Write, class T>
-  void copy(unsigned address, T* data, unsigned bytes) {
+  void copy(unsigned address, T* data, unsigned bytes, unsigned dram_port = 0) {
     if (address >= sram_base) return sram<Write>(address, data, bytes);
     constexpr unsigned mask = Write ? 15 : 63;
     const bool direct = ((reinterpret_cast<__UINTPTR_TYPE__>(data) ^ address) & mask) == 0;
@@ -89,7 +89,9 @@ struct alignas(64) DeviceIO {
       unsigned n = bytes < limit ? bytes : limit;
       if (n > left) n = left;
       const unsigned bank = (address >> 16) & 7;
-      const unsigned target = (17 + bank / 4) | ((12 + 3 * (bank % 4)) << 6);
+      // Each bank has three translated NoC0 coordinates sharing the
+      // same backing memory. Keep the bank and the byte offset fixed.
+      const unsigned target = (17 + bank / 4) | ((12 + 3 * (bank % 4) + dram_port) << 6);
       const unsigned offset = stripe + ((address >> 19) << 16) + (address & (stripe - 1));
       transfer<Write>(target, offset, data, n, mask);
 #ifdef SONIC_PROFILE

@@ -20,7 +20,7 @@ struct GraphIO : DeviceIO {
 
   // Each core owns every core_count-th stripe. The read destination is
   // already its final local address, so prefetch needs no extra copies.
-  [[gnu::noinline]] void preload(unsigned addr, unsigned src, unsigned bytes) {
+  [[gnu::noinline]] void preload(unsigned addr, unsigned src, unsigned bytes, bool dual_port = false) {
     const unsigned first = addr - sram_base;
     const unsigned first_page = first / sram_stripe;
     const unsigned skip = (core_index + core_count - first_page % core_count) % core_count;
@@ -30,7 +30,10 @@ struct GraphIO : DeviceIO {
       const unsigned available = sram_stripe - inside;
       const unsigned count = available < bytes - used ? available : bytes - used;
       const unsigned offset = page / core_count * sram_stripe + inside;
-      read(src + used, arena + offset / sizeof(float), count);
+      // Alternate complete destination pages between two DRAM endpoints.
+      // Even if the source crosses a bank boundary, keep its page on
+      // the same port number of each bank without adding requests.
+      copy<false>(src + used, arena + offset / sizeof(float), count, dual_port ? page % 2 : 0);
     }
   }
 

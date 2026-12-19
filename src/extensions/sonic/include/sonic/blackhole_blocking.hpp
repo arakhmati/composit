@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <vector>
 
 namespace sonic::blackhole::blocking {
 
@@ -13,12 +14,12 @@ struct Block {
 // order of FP32 accumulation. Index zero is the original traversal.
 // A packed RHS can spend more L1 on columns. Shallow bands let a
 // worker reuse the same eight input rows across a wide output panel.
-inline constexpr unsigned ordinary_count = 4, count = 6;
+inline constexpr unsigned ordinary_count = 4, count = 7;
 constexpr Block block(unsigned index, bool convolution) {
   constexpr Block product[count] = {{128, 32, 256}, {32, 32, 256}, {8, 32, 256}, {256, 16, 256},
-                                     {8, 64, 256}, {8, 128, 256}};
+                                     {8, 64, 256}, {8, 128, 256}, {24, 80, 256}};
   constexpr Block image[count] = {{96, 64, 128}, {32, 80, 128}, {16, 96, 128}, {256, 32, 128},
-                                   {8, 128, 128}, {64, 128, 128}};
+                                   {8, 128, 128}, {64, 128, 128}, {24, 80, 128}};
   return convolution ? image[index] : product[index];
 }
 
@@ -40,7 +41,7 @@ constexpr unsigned patch_channels(const auto& plan, int i, unsigned index, bool 
 }
 
 struct Reads {
-  std::uint64_t lhs, rhs, joined_values;
+  std::uint64_t lhs, rhs, joined_tiles, lhs_strips, rhs_panels;
 };
 
 // Operand bytes for one local product, before mapping each operand to
@@ -55,7 +56,7 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
   const U active = std::min<U>(workers, mt * nt);
   const U share = mt * nt / active, extra = mt * nt % active;
   const U pitch = U(k) * sizeof(float);
-  if (active == mt * nt) return {nt * m * pitch, mt * n * pitch, 0};
+  if (active == mt * nt) return {nt * m * pitch, mt * n * pitch, 0, mt * nt, mt * nt};
 
   // Start with the single-worker traversal. Insert the worker cuts from
   // left to right in the same column-major tile order as BlockedProduct.
@@ -63,10 +64,10 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
   const U band = height * nt, bands = (mt + height - 1) / height;
   const U last = (bands - 1) * band, tail = m - (bands - 1) * b.rows;
   auto panels = [width](U cols) { return (cols + width - 1) / width; };
-  // Only multi-tile output panels need a copy to join adjacent
-  // columns. Worker cuts through a column leave two direct writes.
+  // Only multi-tile panels need a strided pack. Count whole physical
+  // tiles even when the last eight-row strip is only partly populated.
   auto joined = [&](U cols) { return width == 1 ? 0 : cols - (cols % width == 1); };
-  U joined_rows = joined(nt) * m;
+  U joined_tiles = joined(nt) * mt, strips = panels(nt) * mt, rhs_panels = bands * nt;
   U rows = panels(nt) * m, columns = bands * n, cut = 0;
   for (U i = 0; i + 1 < active; ++i) {
     const U previous = cut;
@@ -76,7 +77,10 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
     const U start = cut - pos, pixels = start == last ? tail : b.rows;
     const U h = (pixels + 7) / 8, col = pos / h;
     const bool partial = pos % h != 0;
-    if (partial) columns += std::min<U>(16, n - col * 16);
+    if (partial) {
+      columns += std::min<U>(16, n - col * 16);
+      ++rhs_panels;
+    }
 
     // A column cut through its middle needs two RHS reads. Its two LHS
     // fragments together read exactly one full column's worth of rows.
@@ -85,10 +89,39 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
     if (first > col || width == 1) continue;  // No complete columns lost.
     const U split = panels(col - first) + partial + panels(nt - col - partial);
     rows += (split - panels(nt - first)) * pixels;
-    joined_rows -= joined(nt - first) * pixels;
-    joined_rows += (joined(col - first) + joined(nt - col - partial)) * pixels;
+    strips += (split - panels(nt - first)) * h;
+    joined_tiles -= joined(nt - first) * h;
+    joined_tiles += (joined(col - first) + joined(nt - col - partial)) * h;
   }
-  return {rows * pitch, columns * pitch, joined_rows * 16};
+  return {rows * pitch, columns * pitch, joined_tiles, strips, rhs_panels};
 }
+
+// Repeated projections and residual blocks share worker cuts, even when
+// their depths differ. Cache the per-depth traffic only during constant
+// evaluation. No lookup table survives in the graph or device program.
+class Footprints {
+  struct Entry {
+    unsigned rows, columns, workers;
+    bool image;
+    Reads by_block[count]{};
+  };
+  std::vector<Entry> entries;
+
+ public:
+  constexpr const Reads* lookup(unsigned m, unsigned n, unsigned workers, bool image, unsigned blocks) {
+    for (auto& entry : entries)
+      if (entry.rows == m && entry.columns == n && entry.workers == workers && entry.image == image)
+        return fill(entry, blocks);
+    return fill(entries.emplace_back(Entry{m, n, workers, image}), blocks);
+  }
+
+ private:
+  static constexpr const Reads* fill(Entry& entry, unsigned blocks) {
+    for (unsigned b = 0; b < blocks; ++b)
+      if (!entry.by_block[b].lhs)
+        entry.by_block[b] = reads(entry.rows, 1, entry.columns, entry.workers, entry.image, b);
+    return entry.by_block;
+  }
+};
 
 }  // namespace sonic::blackhole::blocking

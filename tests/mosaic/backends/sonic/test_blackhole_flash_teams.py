@@ -74,3 +74,15 @@ def test_flash_teams_charge_block_barriers(tmp_path):
     (op,) = run.plan["performance"]["operations"]
     assert op["chips"] == 32 and op["alternatives"] > 1
     assert op["workers"] == 16 and op["value_workers"] == 0
+
+
+def test_flash_teams_recompute_endpoint_load(tmp_path):
+    # Full VAE attention. Each of the 16 producers reads K and sends a
+    # packet per key block to seven consumers. The 16-worker traversal's
+    # mean NoC load must not be carried into a 128-worker candidate.
+    q, k, v = (cnp.asarray(np.zeros((4096, 512), dtype=np.float32)) for _ in range(3))
+    result = cnp.nn.scaled_dot_product_attention(q, k, v, scale=0.25)
+    run = _compile(tmp_path, result, mma_cycles=16)
+    (op,) = run.plan["performance"]["operations"]
+    assert op["chips"] == 32 and op["workers"] == 128 and op["value_workers"] == 7
+    assert op["busiest_noc_bytes"] == (4096 + 8) * 512 * 4 + 256 * 7 * 576

@@ -12,6 +12,10 @@ extern "C" void bh_mul(float* lhs, const float* rhs, unsigned count);
 extern "C" void bh_affine(float* lhs, const float* gain, const float* bias, unsigned count);
 extern "C" void bh_normalize_affine(float* lhs, const float* means, const float* inverses,
                                     const float* gain, const float* bias, unsigned count);
+extern "C" void bh_add_relu(float* lhs, const float* rhs, unsigned count);
+extern "C" void bh_affine_relu(float* lhs, const float* gain, const float* bias, unsigned count);
+extern "C" void bh_normalize_affine_relu(float* lhs, const float* means, const float* inverses,
+                                         const float* gain, const float* bias, unsigned count);
 
 // Round up the fixed issue counts (call, operand setup, one pass through
 // each completion poll and state restoration). Per 64 values charge the

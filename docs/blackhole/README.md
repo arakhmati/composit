@@ -325,10 +325,13 @@ alternatives. It breaks ties in favor of the first candidate.
 | `fused_shards` | Extend `shard_flash` with channel fusion on distributed activations. Keep whole rows on the same rank. |
 
 Each alternative rebuilds lifetimes, placements, transfers and SRAM/DRAM
-allocations. Each product tries four output block shapes, plus two wider
+allocations. Each product tries four output block shapes, plus three more
 panels for eligible packed operands. Stage-local products can also use
 the original worker count, half, or a quarter, rounded up. The launch grid stays
-fixed for barriers and SRAM ownership.
+fixed for barriers and SRAM ownership. The planner caches per-depth
+operand counts for identical output shapes and worker counts during
+constant evaluation. Placement and kernel scoring use separate constant
+expressions. The device retains only the chosen schedule.
 Sharded products use the full grid. FlashAttention can assign a team
 to each eight-row query strip. Idle cores still join the grid barriers.
 K slices and accumulation order stay fixed. The search respects
@@ -337,21 +340,32 @@ the behavior of fully masked rows.
 
 The planner can reduce data movement and divide work across cores in several ways.
 
-* For an aligned matrix or OHWI filter consumed exclusively as a product
-  RHS, C++ selects the physical upload order `[N/16, K, 16]`. Each worker
-  reads panels directly into the tile buffer. `run.plan["packed_inputs"]`
-  lists the chosen inputs. The host packs frozen weights once and repacks
-  mutable inputs at each invocation. A requested output or a reader that
-  needs the ordinary layout prevents packing.
-* With a packed RHS, `row_input` lets the Tensix unpacker read eight
-  strided input rows directly. This removes the scalar copy into tile
-  order. The first K slice writes an 8×16 result directly to the
-  accumulator. For each later slice, the packer adds its completed FP32
-  tile to the same L1 address with [`Pack_L1_Acc`](https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/TensixCoprocessor/Packers/Accumulation.md).
-  The kernel waits for the packer before restoring overwrite mode.
-  The model charges eight extra instructions per depth tile and sixteen
-  per call, plus padding and copies to join adjacent columns for a single
-  output write per row.
+* With a multiple of 16 output channels, the compiler can pack matrix
+  or OHWI filter weights in `[N/16, K, 16]` upload order. The final
+  depth tile gets its missing rows filled with zeros locally, including
+  for the 7×7 RGB filter in ResNet-50. A requested output or another
+  reader needing the original layout prevents packing. See
+  `run.plan["packed_inputs"]`. The host packs frozen weights once
+  and repacks mutable inputs on each call.
+* [Preloading](../../src/extensions/sonic/include/sonic/blackhole_device.hpp)
+  packed weights alternates 4 KiB destination pages between two NoC
+  ports on each DRAM bank. The eight banks and 64 KiB DRAM stripes stay
+  unchanged. Both ports draw from the same bank bandwidth. The planner
+  reports port 1 reads in `dram_read_bytes_port1_per_bank` and all
+  reads in `dram_read_bytes_per_bank`. Other reads and writes use port 0.
+* The [row kernel](../../src/extensions/sonic/include/sonic/blackhole_tile.inc)
+  (`row_input`) takes eight strided LHS rows, with either a packed or
+  plain RHS.
+  It sets both operand addresses once per depth slice. The first
+  16-wide depth tile records ten unpack and address instructions and
+  four MVMUL precision phases. Each subsequent tile replays that
+  sequence. Alternating source banks lets unpacking proceed while
+  the previous matrix operation finishes.
+* The packer writes adjacent 8×16 tiles directly into the final row
+  layout in L1. The first depth slice overwrites the accumulator.
+  Later slices add FP32 results in order with [`Pack_L1_Acc`](https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/TensixCoprocessor/Packers/Accumulation.md).
+  The worker writes one contiguous range per output row and restores
+  the pack and unpack settings for the next kernel.
 * For 3×3 stride-one convolutions with one pixel of padding and widths
   divisible by eight, a worker can cache eight pixels plus their two
   neighbors. All three horizontal taps share the same data. This path
@@ -368,8 +382,9 @@ The planner can reduce data movement and divide work across cores in several way
   chip can include the preceding centering and division by a channel
   vector. The kernel caches the reciprocals and evaluates each FP32
   operation separately. Large denominators that need numerator rescaling
-  use the scalar path. ReLU, GELU and SiLU still run on BRISC before
-  the worker writes the result. Exposed or shared intermediates prevent
+  use the scalar path. A fused SFPU ReLU tests the FP32 sign and
+  magnitude together to keep negative zero and NaNs intact. Standalone
+  ReLU, GELU and SiLU still use BRISC. Exposed or shared results prevent
   their elimination.
 * The planner tries scalar channel tiles and wider SFPU tiles. A team
   loads each slice of a parameter once for its band of rows. On narrow
@@ -419,7 +434,8 @@ For each materialized operation, the [cost model](../../src/extensions/sonic/inc
 uses integer arithmetic and rounds transfer times up.
 
 ```text
-compute  = peak tile MMAs on a worker × mma_cycles + scalar work per worker × scalar_cycles
+tile     = max(mma_cycles, replay_words_per_mma × scalar_cycles)
+compute  = peak tile MMAs on a worker × tile + scalar work per worker × scalar_cycles
 DRAM     = busiest bank bytes / dram_bytes_per_cycle
 NoC      = busiest endpoint bytes / noc_bytes_per_cycle
 Ethernet = busiest directed link bytes / ethernet_bytes_per_cycle
@@ -427,10 +443,21 @@ sync     = synchronization events × sync_cycles + acknowledgments × ack_cycles
 score    = max(compute, DRAM, NoC) + Ethernet + sync
 ```
 
+The row kernel counts 15 issued words per tile including replay.
+The model assumes the instruction stream can overlap matrix execution.
+It charges 23 additional setup and restore work units per row-kernel
+call and ten more for a strided pack. The scalar traversal charges
+for all lanes of each tile it packs and accumulates, including the
+ones that hold padding. Other paths have zero replay
+words per MMA. Device stalls, routing contention and imperfect overlap
+can increase actual costs. In particular a preload barrier can serialize
+memory access and arithmetic even when the model uses their maximum.
+
 For SFPU strips the `scalar_ops` term includes estimated instruction
 issue on the busiest worker. A binary strip costs 72 fixed work units
 plus 10 per 64 values. A scale and bias cost 88 plus 14 per group,
-and normalized scale and bias cost 112 plus 22 per group. These estimates
+and normalized scale and bias cost 112 plus 22 per group. Fused vector
+ReLU adds two fixed units plus ten per group. These estimates
 include expanded instructions, replay, packing and state restoration.
 The model prices scalar activations and parameter preparation separately.
 Variable device stalls and exceptional scalar fallback costs are excluded.
@@ -494,10 +521,10 @@ program. Exact scores can vary with tensor placement in the DRAM banks.
 
 | Model | Selected policy | Active chips | Baseline cycles | Tuned cycles | Tile MMAs |
 | --- | --- | ---: | ---: | ---: | ---: |
-| BERT | `fused_stage` | 1 | 11,674,838 | 2,195,464 | 5,455,872 |
-| BERT QA | `fused_stage` | 1 | 11,685,160 | 2,203,214 | 5,456,640 |
-| ResNet-50 | `fused_stage` | 1 | 8,652,282 | 1,021,829 | 2,072,704 |
-| VAE decoder | `fused_shards` | 32 | 40,802,563 | 9,263,446 | 615,825,408 |
+| BERT | `fused_stage` | 1 | 11,674,838 | 1,739,176 | 5,455,872 |
+| BERT QA | `fused_stage` | 1 | 11,696,248 | 1,751,555 | 5,456,640 |
+| ResNet-50 | `fused_stage` | 1 | 8,726,611 | 804,543 | 2,072,704 |
+| VAE decoder | `fused_shards` | 32 | 40,809,426 | 8,161,473 | 615,825,408 |
 
 The first three programs avoided inter-chip transfers. The VAE kept
 160 of 162 operations distributed. For 4,096 queries, each chip uses
@@ -507,12 +534,12 @@ busiest worker's tile count from 16,384 to 8,192. The attention score
 falls from 1,507,840 to 395,008 cycles including the extra NoC traffic
 and 256 grid barriers per chip.
 
-Full-size host checks with synthetic weights reproduced the previous
-BERT, BERT QA and ResNet-50 outputs byte for byte. Their counted DRAM
-reads match the new plans at 341,024,772, 341,030,924 and 103,110,048
-bytes respectively. These checks execute the generated C++ with a
-functional model of device arithmetic using truncated TF32 matrix
-inputs and FP32 fused multiply-add.
+The full-size host comparison uses synthetic weights and a functional
+model of device arithmetic with truncated TF32 matrix inputs and FP32
+fused multiply-add. The checks compare logical inputs after undoing
+any weight repacking, the output bytes, tile MMAs and DRAM traffic.
+The per-bank estimate for embeddings uses consecutive table rows.
+The actual token IDs change the bank distribution.
 
 A transport-only check on stock 32-chip TTSim matched the predicted
 1,074,216,960 payload bytes and 1,076,504,544 wire bytes on all 62 directed
@@ -540,13 +567,15 @@ counting a multiply-add as two FLOPs. This measure excludes scalar work.
 With the default rates a Galaxy has an assumed ceiling of
 32 × 130 × 4,096 / 16 = 1,064,960 tile FLOP per model cycle. The raw
 DRAM ceiling is 32 × 8 × 48 = 12,288 bytes per cycle. Their ratio is
-86.67 FLOP/byte. All four examples below fall on the bandwidth side of
-that idealized roofline.
+86.67 FLOP/byte. The raw roof is bandwidth-limited for BERT, QA and
+ResNet-50 and compute-limited for the VAE.
 
 * `system_cycles` takes the larger of `system_compute_cycles` and
   `system_dram_cycles`, allowing the whole graph to balance perfectly
-  across the entire target. `system_noc_fed_cycles` also caps each
-  bank at the NoC endpoint rate, giving 8,192 bytes per cycle on Galaxy.
+  across the entire target. `system_noc_fed_cycles` also bounds the
+  busier of the two DRAM ports, averaged over all banks and chips.
+  With one port per bank this allows 8,192 bytes per cycle on Galaxy.
+  With two balanced ports, the raw DRAM ceiling still applies.
 * `active_cycles` restricts the raw roof to launched chips.
   `placed_cycles` sums each operation's raw roofline time at its chosen
   chip and worker counts. These floors still assume perfect balance.
@@ -558,35 +587,44 @@ that idealized roofline.
 
 At an **illustrative 1 GHz**, one model cycle is 1 ns. The raw system
 floor uses all 32 chips. The placed floor uses the chosen placement.
-The previous column uses the tuned schedules from [aa45e91](https://github.com/arakhmati/composit/commit/aa45e91b66487bfa88fec608f685ae85964d59f6)
-with the same shapes and rates.
+The previous estimates use [39393f1](https://github.com/arakhmati/composit/commit/39393f1521f90a8cd2b98e49619d0821b792cd4f)
+with the same shapes and rates. Both sets include pointwise fusion
+and LayerNorm tuning. The change combines new kernels and updated
+cost formulas for instruction issue, padding and DRAM ports.
+Hardware measurements are needed to isolate the effect on latency.
 
 | Model | FLOP/byte | Raw floor (µs) | Placed floor (ms) | Previous (ms) | New estimate (ms) | Estimate / placed floor |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| BERT | 65.45 | 27.79 | 0.907 | 2.329 | 2.195 | 2.42× |
-| BERT QA | 65.54 | 27.75 | 0.907 | 2.337 | 2.203 | 2.43× |
-| ResNet-50 | 82.33 | 8.39 | 0.380 | 1.336 | 1.022 | 2.69× |
-| VAE decoder | 397.99 | 2,368.56 | 2.445 | 9.541 | 9.263 | 3.79× |
+| BERT | 65.45 | 27.79 | 0.907 | 2.195 | 1.739 | 1.92× |
+| BERT QA | 65.54 | 27.75 | 0.907 | 2.203 | 1.752 | 1.93× |
+| ResNet-50 | 82.33 | 8.39 | 0.380 | 1.022 | 0.805 | 2.12× |
+| VAE decoder | 397.99 | 2,368.56 | 2.445 | 9.263 | 8.161 | 3.34× |
 
-To compare equivalent pointwise work, both BERT rows include reductions
-and the new LayerNorm kernels. ResNet-50 and VAE use pointwise operations
-alone. Times include the communication and barriers charged to those
-operations. The last column measures the reduction in the **whole forward**
-estimate minus its corresponding placed floor.
+The product columns sum projection and convolution estimates, including
+the communication and barriers charged to those operations. Forward time
+saved also includes changes to pointwise operations. ResNet-50's
+estimated pointwise time fell from 254.6 to 224.0 µs with fused ReLU.
+Pointwise estimates stayed flat for the other three models. Gap closed measures
+the change in total estimated time above each plan's own placed floor.
 
-| Model | Kernels before → after | Using SFPU | Before (µs) | After (µs) | Time saved | Forward gap closed |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| BERT | 334 → 147 | 122 | 633.3 | 499.4 | 21.1% | 9.2% |
-| BERT QA | 335 → 148 | 122 | 632.0 | 498.1 | 21.2% | 9.1% |
-| ResNet-50 | 384 → 192 | 69 | 568.5 | 254.6 | 55.2% | 32.1% |
-| VAE decoder | 143 → 84 | 61 | 2,455.8 | 2,178.6 | 11.3% | 3.9% |
+| Model | Previous products (µs) | New products (µs) | Forward time saved | Remaining gap (ms) | Gap closed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BERT | 1,413.1 | 956.8 | 20.8% | 0.832 | 35.4% |
+| BERT QA | 1,422.1 | 970.5 | 20.5% | 0.845 | 34.8% |
+| ResNet-50 | 746.7 | 560.0 | 21.3% | 0.425 | 33.9% |
+| VAE decoder | 4,782.7 | 3,680.7 | 11.9% | 5.716 | 16.2% |
 
-The largest remaining gap by method comes from projections on BERT
-and convolutions on ResNet-50 and VAE. The VAE gap fell from 7.096 to
-6.818 ms. Its remaining costs include 3.336 ms of scalar and vector
-work, 1.378 ms of Ethernet, 1.236 ms of synchronization, 0.665 ms of
-NoC pressure and 0.204 ms of load imbalance. The raw floor ignores
-dependencies, placement and Ethernet.
+The following breakdown attributes that remaining gap in **microseconds**
+using the order above. The scalar column includes vector work and
+instruction overhead. These components are estimates under the overlap
+assumptions of the cost model.
+
+| Model | Worker and bank imbalance | Scalar and vector | NoC | Ethernet | Synchronization |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BERT | 54.4 | 643.6 | 18.4 | 0.0 | 115.5 |
+| BERT QA | 54.1 | 656.5 | 17.7 | 0.0 | 116.2 |
+| ResNet-50 | 35.9 | 290.5 | 6.7 | 0.0 | 91.4 |
+| VAE decoder | 203.9 | 2,275.3 | 623.6 | 1,377.8 | 1,235.8 |
 
 ### Model zoo checks
 
@@ -606,7 +644,7 @@ to DRAM.
 ```bash
 python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{attention,ops,pipeline,sharding,spatial,zoo}.py
 python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{isa,tuning,packing,patch,bias_tiles,flash_sharding,flash_teams}.py
-python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{channels,layer_norm,vector}.py
+python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{channels,layer_norm,vector,vector_relu}.py
 ```
 
 ## Profile Sonic on stock TTSim

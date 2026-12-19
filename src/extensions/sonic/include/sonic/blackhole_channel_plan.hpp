@@ -87,12 +87,15 @@ constexpr bool channel_cost(auto& best, const auto& initial, auto& p, int i, con
     for (int j = 1; j < 5; ++j)
       if (a.args[j] >= 0) trial.access(p, a.args[j], Count(width) * readers * 4);
     const Count steps = round_up_div(rows / pack, teams);
-    const Count scalar = steps * tile * arithmetic;
+    const Count scalar = steps * tile * (arithmetic + activation);
     const auto issue = norm ? normalized_cost(tile) : scale ? affine_cost(tile) : vector_cost(Op::add, tile);
-    const Count vector = steps * issue + (tile - span) * arithmetic;
+    // The fused ReLU uses range predicates on both halves of each
+    // 64-word group. SiLU and GELU still run on the scalar core.
+    const Count activate = op == Op::relu ? 2 + 10 * (tile / 64) : tile * activation;
+    const Count vector = steps * (issue + activate) + (tile - span) * arithmetic;
     const bool sfpu = tile % 64 == 0 && vector < scalar;
     if (!sfpu && pack > 1) continue;
-    const Count work = (sfpu ? vector : scalar) + steps * tile * activation + (norm ? span : 0);
+    const Count work = (sfpu ? vector : scalar) + (norm ? span : 0);
     trial.scalar_ops = times(work, workers * chips);
     trial.finish(t, workers, chips, rates);
     if (!trials || trial.estimated_cycles < best.estimated_cycles) {

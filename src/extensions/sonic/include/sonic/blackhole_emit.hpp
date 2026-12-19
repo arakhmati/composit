@@ -43,13 +43,13 @@ class Emitter {
     const bool image = nodes[i].kind == Op::convolution;
     std::string type = image ? "Image" : "Product", field = image ? "image" : "product";
     const auto& task = actions[i];
-    if (task.blocking || task.packed_rhs) {
+    if (task.blocking || task.packed_rhs || task.row_input) {
       const auto b = blocking::block(task.blocking, image);
       type += "Block<" + std::to_string(b.rows) + "," + std::to_string(b.columns);
       field += "_" + std::to_string(task.blocking);
-      if (task.packed_rhs) {
-        type += ",true";
-        field += "_packed";
+      if (task.packed_rhs || task.row_input) {
+        type += task.packed_rhs ? ",true" : ",false";
+        if (task.packed_rhs) field += "_packed";
         const auto channels = image ? blocking::patch_channels(Plan, i, task.blocking, task.row_input) : 0;
         if (image && (channels || task.row_input)) {
           type += "," + std::to_string(channels);
@@ -310,6 +310,7 @@ class Emitter {
         code << "," << a.preload - 1 << "u";
         if (slice) code << "+in[state.stage].begin,in[state.stage].end-in[state.stage].begin";
         else code << "," << Plan.volumes[src] * 4 << "u";
+        if (Plan.packed_input[src]) code << ",true";
         code << ");\nstate.grid.barrier();\n";
       } else {
         // A residual kept whole for another reader can still be scattered
@@ -362,7 +363,8 @@ class Emitter {
         const auto& a = actions[i];
         if (!a.preload || a.load_before != -1) continue;
         code << "if((" << a.readers << "u>>state.stage)&1u) io.preload(" << a.address
-             << "u," << a.preload-1 << "u," << Plan.volumes[i]*4 << "u);\n";
+             << "u," << a.preload-1 << "u," << Plan.volumes[i]*4 << "u"
+             << (Plan.packed_input[i] ? ",true" : "") << ");\n";
         barrier = true;
       }
       if (barrier) code << "state.grid.barrier();\n";
@@ -378,7 +380,8 @@ class Emitter {
         for (int i = 0; i < Plan.size; ++i) {
           const auto& a = actions[i];
           if (!a.preload || a.load_before != op || !(a.readers & (1u << stage))) continue;
-          code << "io.preload(" << a.address << "u," << a.preload - 1 << "u," << Plan.volumes[i] * 4 << ");\n";
+          code << "io.preload(" << a.address << "u," << a.preload - 1 << "u," << Plan.volumes[i] * 4
+               << (Plan.packed_input[i] ? ",true" : "") << ");\n";
           loaded = true;
         }
         return loaded;

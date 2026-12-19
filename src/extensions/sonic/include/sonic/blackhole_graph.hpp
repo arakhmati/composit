@@ -489,7 +489,7 @@ struct Graph {
         const bool matrix = nodes[i].kind == Op::matmul && nodes[src].rank() == 2;
         const bool filter = nodes[i].kind == Op::convolution && nodes[src].rank() == 4;
         if (j == 1 && id == src && !a.flash && (matrix || filter) && width(i) % 16 == 0 &&
-            (volumes[src] / width(i)) % 16 == 0 && slots[src].last_use != size)
+            slots[src].last_use != size)
           packed_input[src] = true;
         else original[src] = true;
       }

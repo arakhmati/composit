@@ -23,14 +23,17 @@ struct Roofline {
   constexpr Count system_cycles() const { return std::max(system_compute_cycles, system_dram_cycles); }
 
   // Aggregate floors allow all operations to overlap and balance perfectly.
-  constexpr void aggregate(const Cost& total, unsigned chips, unsigned active, unsigned cores, Rates r) {
+  constexpr void aggregate(const Cost& total, unsigned chips, unsigned active, unsigned cores, Rates r,
+                           Count port1 = 0) {
     tile_flops = times(total.mma, 2 * 8 * 16 * 16);
     system_compute_cycles = compute(total, chips * cores, r);
     system_dram_cycles = dram(total, chips, r);
     active_cycles = std::max(compute(total, active * cores, r), dram(total, active, r));
-    // DRAM requests also pass through one NoC endpoint per bank.
-    r.dram_bytes_per_cycle = std::min(r.dram_bytes_per_cycle, r.noc_bytes_per_cycle);
-    system_noc_fed_cycles = std::max(system_compute_cycles, dram(total, chips, r));
+    // A second NoC endpoint can share the load, but both endpoints
+    // still draw on the same DRAM bank bandwidth.
+    const auto port0 = plus(total.dram_read_bytes, total.dram_write_bytes) - port1;
+    const auto noc = round_up_div(std::max(port0, port1), 8ull * chips * r.noc_bytes_per_cycle);
+    system_noc_fed_cycles = std::max(system_cycles(), noc);
   }
 
   // Preserve operation order, then restore hot workers/banks, scalar work

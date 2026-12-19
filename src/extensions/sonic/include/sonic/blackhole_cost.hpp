@@ -24,8 +24,9 @@ struct Cost {
 
   // Model the slowest concurrent resource in a kernel. Firmware completes
   // link exchanges and synchronization separately from the local kernel.
-  constexpr void score(Rates rates) {
-    compute_cycles = plus(times(max_mma_per_core, rates.mma_cycles), times(scalar_ops, rates.scalar_cycles));
+  constexpr void score(Rates rates, Count issue_floor = 0) {
+    const Count tile_cycles = issue_floor > rates.mma_cycles ? issue_floor : rates.mma_cycles;
+    compute_cycles = plus(times(max_mma_per_core, tile_cycles), times(scalar_ops, rates.scalar_cycles));
     dram_cycles = round_up_div(busiest_bank_bytes, rates.dram_bytes_per_cycle);
     noc_cycles = round_up_div(busiest_noc_bytes, rates.noc_bytes_per_cycle);
     ethernet_cycles = round_up_div(busiest_link_bytes, rates.ethernet_bytes_per_cycle);

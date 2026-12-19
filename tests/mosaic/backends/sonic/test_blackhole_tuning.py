@@ -3,6 +3,7 @@
 import json
 from math import ceil
 import os
+import re
 import shutil
 
 import numpy as np
@@ -71,8 +72,11 @@ def _check_cost(run):
     chips = run.plan["chips"]
     cores = 130 if chips == 32 else 120
     assert r["system_cycles"] == ideal(p, chips, cores)
-    bandwidth = min(rates["dram_bytes_per_cycle"], rates["noc_bytes_per_cycle"])
-    assert r["system_noc_fed_cycles"] == ideal(p, chips, cores, bandwidth)
+    port1 = sum(p["dram_read_bytes_port1_per_bank"])
+    assert port1 == sum(op.get("dram_read_bytes_port1", 0) for op in p["operations"])
+    port0 = p["dram_read_bytes"] + p["dram_write_bytes"] - port1
+    endpoint = ceil(max(port0, port1) / (8 * chips * rates["noc_bytes_per_cycle"]))
+    assert r["system_noc_fed_cycles"] == max(r["system_cycles"], endpoint)
     assert r["active_cycles"] == ideal(p, run.plan["stages"], cores)
     assert r["placed_cycles"] == sum(ideal(op, op["chips"], op["workers"]) for op in p["operations"])
     assert r["system_cycles"] <= r["active_cycles"] <= r["placed_cycles"] <= r["with_hotspots_cycles"]
@@ -263,3 +267,39 @@ def test_distributed_intermediate_requires_representable_band_end(tmp_path):
     second = cnp.asarray(np.zeros((512, 1), dtype=np.float32))
     with pytest.raises(MemoryError):
         mosaic.compile(x @ first @ second, output_path=tmp_path, backend="sonic", target="galaxy", autotune=True)
+
+
+@compiler
+@simulator
+def test_weight_preload_ports_and_partial_k(tmp_path):
+    # The last slice is just three words deep. Keep the physical upload
+    # compact and synthesize the 13 missing rows in L1. The RHS spans
+    # all eight DRAM banks, with partial stripes at its ends.
+    rng = np.random.default_rng(161)
+    x = rng.integers(-2, 3, size=(128, 259)).astype(np.float32)
+    w = rng.integers(-2, 3, size=(259, 512)).astype(np.float32)
+    y = cnp.asarray(x) @ cnp.asarray(w)
+    tuned = _compile(tmp_path, y, autotune=True)
+    p = _check_cost(tuned)
+    (op,) = p["operations"]
+    assert op["packed_rhs"] and op["row_input"] and op["replay_words_per_mma"] == 15
+    assert p["dram_read_bytes"] == x.nbytes + w.nbytes
+    # Independently walk the emitted load in cache lines. The final
+    # partial pair of pages need not be split equally between ports.
+    source = tuned.assembly_path.with_suffix(".cpp").read_text()
+    (preload,) = re.findall(r"io\.preload\((\d+)u,(\d+)u,(\d+),true\)", source)
+    dest, src, length = map(int, preload)
+    assert length == w.nbytes
+    port1 = [0] * 8
+    for offset in range(0, length, 64):
+        if (dest + offset) // 4096 % 2:
+            port1[(src + offset) // 65536 % 8] += 64
+    assert min(port1) >= 32768
+    assert port1 == list(p["dram_read_bytes_port1_per_bank"])
+    assert op["dram_read_bytes_port1"] == sum(port1)
+    path = tmp_path / "ports.json"
+    np.testing.assert_array_equal(tuned(profile_path=path), x @ w)
+    counters = json.loads(path.read_text())["totals"]
+    assert counters["dram_read_bytes_per_bank"] == list(p["dram_read_bytes_per_bank"])
+    assert counters["dram_write_bytes"] == 128 * 512 * 4
+    assert counters["mma"] == p["mma"] == 16 * 17 * 32

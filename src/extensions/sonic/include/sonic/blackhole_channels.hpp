@@ -62,14 +62,15 @@ struct alignas(64) Channels {
       const unsigned address = ((first + block * height) * width + col) * sizeof(float);
       io.read(input + address, values, bytes);
       if (Vector && !scaled) {
+        constexpr bool relu = activation == Op::relu;
         if constexpr (Normalize) {
-          bh_normalize_affine(values, means, divisors, gains, biases, tile);
+          (relu ? bh_normalize_affine_relu : bh_normalize_affine)(values, means, divisors, gains, biases, tile);
         } else if constexpr (Scale) {
-          bh_affine(values, gains, biases, tile);
+          (relu ? bh_affine_relu : bh_affine)(values, gains, biases, tile);
         } else {
-          bh_add(values, biases, tile);
+          (relu ? bh_add_relu : bh_add)(values, biases, tile);
         }
-        if constexpr (activation != Op::none)
+        if constexpr (activation != Op::none && !relu)
           for (unsigned j = 0; j < tile; ++j) values[j] = Elementwise::unary(activation, values[j]);
       } else {
         for (unsigned j = 0; j < tile; ++j) {

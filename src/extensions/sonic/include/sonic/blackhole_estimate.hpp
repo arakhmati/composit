@@ -13,7 +13,8 @@ namespace sonic::blackhole {
 // Aggregate byte counts include all ranks. The time model uses the pressure
 // on a single bank, worker or link, not the sum of concurrent transfers.
 struct Estimate : Cost {
-  Count reads[8]{}, writes[8]{};
+  Count reads[8]{}, writes[8]{}, port1[8]{};
+  Count replay_words{};
   Count local_bytes{};  // Worker-to-worker SRAM reads and writes.
   Count idle_mma_slots{};
   unsigned alternatives{1}, grid{1};
@@ -38,6 +39,29 @@ struct Estimate : Cost {
     }
   }
 
+  // Every 64 KiB bank stripe covers eight complete pairs of 4 KiB
+  // SRAM pages. Removing other banks from the prefix therefore preserves
+  // page parity, including for unaligned first and last pages.
+  constexpr void packed_ports(unsigned address, unsigned dest, Count span, unsigned copies) {
+    constexpr Count page = 4096;
+    const Count phase = (dest - address) % (2 * page);
+    auto odd = [&](Count n) {
+      n += phase;
+      const auto rem = n % (2 * page);
+      return n / (2 * page) * page + (rem > page ? rem - page : 0);
+    };
+    for (unsigned b = 0; b < 8; ++b) {
+      const auto bytes = odd(bank_prefix(address + span, b)) - odd(bank_prefix(address, b));
+      port1[b] = plus(port1[b], times(copies, bytes));
+    }
+  }
+
+  constexpr Count secondary_reads() const {
+    Count sum{};
+    for (auto bytes : port1) sum = plus(sum, bytes);
+    return sum;
+  }
+
   constexpr void access(const auto& plan, int id, Count bytes, bool write = false) {
     const auto& a = plan.actions[id];
     if (a.address < plan.local) return dram(write, a.address, plan.volumes[id] * 4, bytes);
@@ -55,24 +79,31 @@ struct Estimate : Cost {
     // Distribute aggregate bank load across participating chips. Account
     // for a stripe that lies on only one chip even on a short row band.
     const Count lanes = workers * chips;
+    // A FlashAttention team can rescore an existing estimate with more
+    // workers. Recompute the endpoint maximum for the new team size.
+    busiest_noc_bytes = 0;
     for (unsigned b = 0; b < 8; ++b) {
       const Count bytes = plus(reads[b], writes[b]);
       busiest_bank_bytes = std::max({busiest_bank_bytes, round_up_div(bytes, chips),
                                     std::min(bytes, 65536ull)});
+      const Count port = std::max(bytes - port1[b], port1[b]);
+      busiest_noc_bytes = std::max({busiest_noc_bytes, round_up_div(port, chips),
+                                   std::min(port, 65536ull)});
     }
     noc_bytes = plus(plus(local_bytes, plus(dram_read_bytes, dram_write_bytes)), times(2, payload_bytes));
     // Every Ethernet hop enters and leaves the controller through NoC.
     // Estimate peak endpoint pressure, with a floor for the busiest port.
-    busiest_noc_bytes = std::max({round_up_div(noc_bytes, lanes), busiest_link_bytes, busiest_bank_bytes});
+    busiest_noc_bytes = std::max({round_up_div(noc_bytes, lanes), busiest_link_bytes, busiest_noc_bytes});
     scalar_ops = round_up_div(scalar_ops, lanes);
     idle_mma_slots = std::max(mma, times(grid * chips, max_mma_per_core)) - mma;
-    score(rates);
+    score(rates, replay_words * rates.scalar_cycles);
   }
 
   constexpr void accumulate(const Estimate& op) {
     for (unsigned b = 0; b < 8; ++b) {
       reads[b] = plus(reads[b], op.reads[b]);
       writes[b] = plus(writes[b], op.writes[b]);
+      port1[b] = plus(port1[b], op.port1[b]);
     }
     for (auto field : {&Cost::mma, &Cost::max_mma_per_core, &Cost::dram_read_bytes, &Cost::dram_write_bytes,
                        &Cost::busiest_bank_bytes, &Cost::noc_bytes, &Cost::busiest_noc_bytes, &Cost::scalar_ops,
@@ -133,7 +164,22 @@ constexpr Count valid_taps(Count input, Count output, Count kernel, Count stride
   return before(padding + input) - before(padding);
 }
 
-constexpr void product_cost(Estimate& e, const auto& p, int i, unsigned workers, unsigned block, bool row_input) {
+// Tile ownership and operand reuse are identical for row and contiguous
+// unpack. Walk the worker cuts once for both candidates.
+struct ProductWork {
+  bool image;
+  unsigned n, k, heads, chips, rows, workers;
+  Count strips, nt, kt, peak;
+
+  constexpr auto footprints(blocking::Footprints& cache, unsigned blocks) const {
+    // A sharded head can cross a rank boundary. Approximate its reads by
+    // the mean local submatrix, keeping the full K for each output tile.
+    return cache.lookup(round_up_div(rows, std::max(heads, chips)), n,
+                        std::max(1u, workers / ((heads + chips - 1) / chips)), image, blocks);
+  }
+};
+
+constexpr ProductWork product_work(const auto& p, int i, unsigned workers) {
   const auto& op = p.nodes[i];
   const auto& a = p.actions[i];
   const bool image = op.kind == Op::convolution;
@@ -143,7 +189,6 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, unsigned workers,
   const unsigned heads = rows / m, chips = p.shard_count(i);
   const Count nt = round_up_div(n, 16), kt = round_up_div(k, 16);
   const Count head = round_up_div(m, 8), strips = heads * head;
-  e.mma = times(strips * nt, kt);
   Count peak = 0;
   if (!a.split) peak = peak_tiles(head * nt, heads, workers);
   else if (heads == 1) peak = round_up_div(round_up_div(strips, chips) * nt, workers);
@@ -157,12 +202,17 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, unsigned workers,
       first += count;
     }
   }
+  return {image, n, k, heads, chips, rows, workers, strips, nt, kt, peak};
+}
+
+constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork& work,
+                            const blocking::Reads& reads, unsigned block, bool row_input) {
+  const auto& [image, n, k, heads, chips, rows, workers, strips, nt, kt, peak] = work;
+  const auto& op = p.nodes[i];
+  const auto& a = p.actions[i];
+  e.mma = times(strips * nt, kt);
   e.max_mma_per_core = times(peak, kt);
-  // A sharded head can cross a rank boundary. Approximate its reads by
-  // the mean local submatrix, keeping the full K for each output tile.
   const unsigned pieces = std::max(heads, chips);
-  const auto reads = blocking::reads(round_up_div(rows, pieces), k, n,
-                                     std::max(1u, workers / ((heads + chips - 1) / chips)), image, block);
   auto lhs = times(reads.lhs, pieces);
   Count zeroes = 0;
   if (image && (op.ph || op.pw)) {
@@ -188,18 +238,27 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, unsigned workers,
   e.access(p, a.args[0], lhs);
   e.access(p, a.args[1], times(reads.rhs, pieces));
   const Count slices = round_up_div(k, blocking::block(block, image).depth);
+  // The scalar loops visit complete physical tiles even on short rows,
+  // columns and K slices. A prepacked panel only needs its K tail filled.
+  const Count padded = kt * 16;
+  const Count lhs_words = times(reads.lhs_strips, 8 * padded);
+  const Count rhs_words = times(reads.rhs_panels, 16 * (a.packed_rhs ? padded - k : padded));
   if (row_input) {
-    // bh_tile_rows replaces the LHS packing loop with eight additional
-    // instructions per K tile and sixteen per call for setup, L1
-    // accumulation mode and restore. Only the final output needs
-    // scalar copies when a worker owns neighboring column tiles.
-    const Count calls = times(strips * nt, slices);
-    const Count unpack = plus(times(e.mma, 8), times(calls, 16));
-    const Count tails = m % 8 ? times(times(8 - m % 8, heads * nt), k) : 0;
-    e.scalar_ops = plus(plus(unpack, plus(zeroes, tails)), times(reads.joined_values, pieces));
+    // The two source banks overlap unpack with the previous MMA. Charge
+    // the slower of matrix throughput and expanded issue (ten address
+    // and unpack words, four MVMULs and REPLAY). Setup and restoration
+    // still serialize once per K slice on the busiest worker.
+    e.replay_words = 15;
+    const Count calls = times(times(peak, slices), workers * chips);
+    // A multi-column panel uses eight strided PACRs per tile instead
+    // of two contiguous packs. The final write is already row major.
+    const Count scatter = times(times(reads.joined_tiles, pieces), slices);
+    const Count setup = plus(times(calls, 23), times(scatter, 10));
+    const Count tails = lhs_words - reads.lhs / 4;
+    e.scalar_ops = plus(plus(setup, zeroes), times(plus(tails, rhs_words), pieces));
   } else {
-    const Count pack = plus(reads.lhs, a.packed_rhs ? 0 : reads.rhs);
-    e.scalar_ops = plus(times(pack / 4, pieces), times(p.volumes[i], slices));
+    const Count sums = times(times(strips * nt, 8 * 16), slices);
+    e.scalar_ops = plus(times(plus(lhs_words, rhs_words), pieces), sums);
   }
 }
 

@@ -6,12 +6,18 @@
 .global bh_mul
 .global bh_affine
 .global bh_normalize_affine
+.global bh_add_relu
+.global bh_affine_relu
+.global bh_normalize_affine_relu
 
 # Common register layout: a0 = lhs and output, a1 = rhs, a2 = count.
 # t5 is the optional third operand; a3 and a4 hold gain and bias for
 # normalization. All inputs live in L1 above the boot reservation.
 bh_add:
     la t4, .Lvector_add
+    j .Lbinary
+bh_add_relu:
+    la t4, .Lvector_add_relu
     j .Lbinary
 bh_sub:
     la t4, .Lvector_sub
@@ -22,18 +28,23 @@ bh_mul:
 .Lbinary:
     li t5, 0
     j .Lvector
-bh_affine:
+.macro bh_affine_entry suffix
+bh_affine\suffix:
     bh_vector_negative_zero
-    la t4, .Lvector_affine
+    la t4, .Lvector_affine\suffix
     mv t5, a2
     mv a2, a3
     li a4, 0
     j .Lvector
-bh_normalize_affine:
+bh_normalize_affine\suffix:
     bh_vector_negative_zero
-    la t4, .Lvector_normalize_affine
+    la t4, .Lvector_normalize_affine\suffix
     mv t5, a2
     mv a2, a5
+.endm
+    bh_affine_entry _relu
+    j .Lvector
+    bh_affine_entry
 .Lvector:
     li t0, 0xffef0000
     li t1, 0xffe00000
@@ -75,7 +86,7 @@ bh_normalize_affine:
     jr t4
 
 # Execute the recorded group once, then issue count / 64 - 1 replays.
-.macro bh_compute op
+.macro bh_compute op, relu=0
 .Lvector_\op:
     bh_vector_\op
     la t3, .Lreplayed\@+4
@@ -85,6 +96,9 @@ bh_normalize_affine:
         bh_repeat_\op
     .endr
 .Lreplayed\@:
+    .if \relu
+        bh_vector_end_relu
+    .endif
     j .Lpack
 .endm
 
@@ -93,6 +107,9 @@ bh_normalize_affine:
     bh_compute mul
     bh_compute affine
     bh_compute normalize_affine
+    bh_compute add_relu, 1
+    bh_compute affine_relu, 1
+    bh_compute normalize_affine_relu, 1
 .Lpack:
     bh_vector_wait_math
     la t3, .Lpack_end

@@ -18,6 +18,9 @@ consteval void vector_instructions(auto begin, auto end, auto issue, auto encode
   // does not support the NEGATE_VC modifier on SFPMUL.
   issue("SFPLOADI L4 = -0.0", encode(0x71, (4 << 20) | 0x8000));
   end();
+  begin("bh_vector_end_relu");
+  issue("SFPENCC disable lane masking", encode(0x8a, (2 << 12) | 10));
+  end();
 
   auto transfer = [&](bool store, word reg, word base) consteval {
     for (word h = 0; h < 2; ++h) {
@@ -27,11 +30,12 @@ consteval void vector_instructions(auto begin, auto end, auto issue, auto encode
             encode(store ? 0x72 : 0x70, ((reg + h) << 20) | (3 << 16) | (mode << 13) | (base + 2 * h)));
     }
   };
-  auto kernel = [&](const char* name, const char* repeat, std::initializer_list<Op> ops) consteval {
+  auto kernel = [&](const char* name, const char* repeat, std::initializer_list<Op> ops, bool relu = false) consteval {
     // Record and execute the first 64 floats. One REPLAY then handles
     // each remaining group using the same separately rounded operations.
-    const word words = 4 + 4 * ops.size();
+    const word words = 4 + 4 * ops.size() + (relu ? 10 : 0);
     begin(name);
+    if (relu) issue("SFPENCC enable all lanes", encode(0x8a, (3 << 12) | 10));
     issue("REPLAY record and execute", encode(0x04, (words << 4) | 3));
     transfer(false, 0, 0);
     word base = 0;
@@ -43,6 +47,18 @@ consteval void vector_instructions(auto begin, auto end, auto issue, auto encode
         else
           issue(op == Op::subtract ? "SFPADD x-y" : "SFPADD x+y",
                 encode(0x85, (10 << 16) | (h << 12) | ((2 + h) << 8) | (h << 4) | (op == Op::subtract ? 2 : 0)));
+      }
+    }
+    if (relu) {
+      // ReLU clears exactly 0x80000001..0xff800000. The packer sign
+      // test alone would lose -0 and negative NaNs. Intersect the sign
+      // bits of x-1 and x-1+0x00800000 using predicated integer adds.
+      for (word h = 0; h < 2; ++h) {
+        issue("SFPLOADI L5 = 0x00800000", encode(0x71, (5 << 20) | 0x80));
+        issue("SFPIADD L3 = x-1, set negative lanes", encode(0x79, (0xfff << 12) | (h << 8) | (3 << 4) | 1));
+        issue("SFPIADD L5 += L3, keep negative lanes", encode(0x79, (3 << 8) | (5 << 4)));
+        issue("SFPMOV zero to selected lanes", encode(0x7c, (9 << 8) | (h << 4)));
+        issue("SFPENCC enable all lanes", encode(0x8a, (3 << 12) | 10));
       }
     }
     transfer(true, 0, 0);
@@ -57,5 +73,9 @@ consteval void vector_instructions(auto begin, auto end, auto issue, auto encode
   kernel("bh_vector_affine", "bh_repeat_affine", {Op::multiply, Op::add});
   kernel("bh_vector_normalize_affine", "bh_repeat_normalize_affine",
          {Op::subtract, Op::multiply, Op::multiply, Op::add});
+  kernel("bh_vector_add_relu", "bh_repeat_add_relu", {Op::add}, true);
+  kernel("bh_vector_affine_relu", "bh_repeat_affine_relu", {Op::multiply, Op::add}, true);
+  kernel("bh_vector_normalize_affine_relu", "bh_repeat_normalize_affine_relu",
+         {Op::subtract, Op::multiply, Op::multiply, Op::add}, true);
 }
 }  // namespace sonic::blackhole::isa

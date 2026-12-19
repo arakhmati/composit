@@ -141,18 +141,18 @@
 .endm
 
 # Each unpacker base is measured in 16-byte units, excluding one header.
-.macro bh_matmul lhs_l1_reg, rhs_l1_reg, count=1, rows=0
+.macro bh_operands lhs_l1_reg, rhs_l1_reg
     srli t3, \lhs_l1_reg, 4
     addi t3, t3, -1
     sw t3, 496(t0)        # Config 124, SrcB
     srli t3, \rhs_l1_reg, 4
     addi t3, t3, -1
     sw t3, 304(t0)        # Config 76, SrcA
-    .if \rows
-        bh_unpack_rows
-    .else
-        bh_unpack_tile
-    .endif
+.endm
+
+.macro bh_matmul lhs_l1_reg, rhs_l1_reg, count=1
+    bh_operands \lhs_l1_reg, \rhs_l1_reg
+    bh_unpack_tile
     bh_mma8
     bh_wait 0x10          # Matrix unit finished, both inputs reusable
 .ifdef SONIC_PROFILE
@@ -168,10 +168,14 @@
     bh_wait 0x08          # Packer finished, output ready in L1
 .endm
 
-.macro bh_pack_reg out_l1_reg
+.macro bh_pack_address out_l1_reg
     srli t3, \out_l1_reg, 4
     addi t3, t3, -1
     sw t3, 276(t0)
+.endm
+
+.macro bh_pack_reg out_l1_reg
+    bh_pack_address \out_l1_reg
     bh_pack8
     bh_wait 0x08
 .endm

@@ -61,6 +61,8 @@ consteval auto generate() {
     setc16(12 + mode, 0);  // Hold both source rows and the destination row.
     setc16(28 + mode, mode == 1 ? 1 << 13 : mode == 2 ? 1 << 15 : 0);
   }
+  setc16(37, 1 | (1 << 6));   // Step Dst and L1 by one row.
+  setc16(40, (1 << 5) | (1 << 11));  // Reset both row counters.
   setc16(38, 4);       // Advance packer by four rows.
   setc16(39, 1 << 5);  // Reset packer row.
   issue("SETADCXX RHS", setadcxx(1, 16 * 16));
@@ -87,13 +89,22 @@ consteval auto generate() {
     issue("UNPACR LHS", unpacr(true, panel ? 4 : 0));
     end();
   }
+  // One panel step unpacks a 16x16 RHS, steps through eight 16-word
+  // LHS rows, resets both LHS Z counters and issues four MVMUL phases.
+  constexpr word row_step = 1 + 8 + 1 + 4;
+  begin("bh_record_rows");
+  issue("REPLAY record and execute", encode(0x04, (row_step << 4) | 3));
+  end();
+  begin("bh_replay_rows");
+  issue("REPLAY next K tile", encode(0x04, row_step << 4));
+  end();
   begin("bh_unpack_rows");
-  issue("UNPACR RHS", unpacr(false, 0));
-  // With YDim=1 the two Z counters step one L1 row and one SrcB row.
-  // Publish the bank to the matrix unit only after all eight rows.
+  issue("UNPACR RHS advance Z", unpacr(false, 1));
+  // The two Z counters step one L1 row and one SrcB row. Publish
+  // the bank and advance the input Y counter only on the last row.
   for (unsigned row = 0; row < 7; ++row)
     issue("UNPACR LHS row", unpacr(true, 1 | (1 << 4), false));
-  issue("UNPACR LHS final row", unpacr(true, 0));
+  issue("UNPACR LHS final row advance Y", unpacr(true, 4));
   issue("SETADCZW reset both LHS Z counters", encode(0x54, (2 << 21) | (1 << 2) | 1));
   end();
   for (bool single : {false, true}) {
@@ -110,6 +121,14 @@ consteval auto generate() {
     issue(single ? "PACR row 0" : "PACR rows 4..7", pacr(single, true));
     end();
   }
+
+  // Last on every row forces PACR to recompute the L1 destination
+  // from the current Y counter. Mode 3 resets both Y counters.
+  begin("bh_pack_rows");
+  issue("STALLWAIT packer for matrix unit", encode(0xa2, (4 << 15) | 16));
+  for (word row = 0; row < 8; ++row)
+    issue("PACR one row", encode(0x41, ((row == 7 ? 3u : 0u) << 15) | (1 << 8) | 1));
+  end();
 
   begin("bh_vector_setup");
   setc16(15, 0);  // Address mode 3 holds SrcA and SrcB.

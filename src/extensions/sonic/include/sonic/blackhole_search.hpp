@@ -44,15 +44,18 @@ struct Candidate {
           if (bytes) e.dram(false, input.preload - 1 + band.begin, bytes, bytes);
         }
       } else {
-        e.dram(false, input.preload - 1, span, span * std::popcount(ranks));
+        const unsigned copies = std::popcount(ranks);
+        e.dram(false, input.preload - 1, span, span * copies);
+        if (plan.packed_input[id]) e.packed_ports(input.preload - 1, input.address, span, copies);
       }
     }
     return barriers;
   }
 
-  consteval Candidate(Policy policy, Rates rates) : plan(policy), policy(policy) {
+  consteval Candidate(const Plan& placement, Policy policy, Rates rates) : plan(placement), policy(policy) {
     if (!plan.fits) return;
     unsigned loaded[Plan::size]{};
+    blocking::Footprints cache;
     for (int i = 0; i < Plan::size; ++i) {
       if (plan.skip[i]) continue;
       auto& a = plan.actions[i];
@@ -92,10 +95,15 @@ struct Candidate {
                                 a.packed_rhs ? blocking::count : blocking::ordinary_count;
         unsigned trials = 0;
         for (unsigned w = original; ; w = (w + 1) / 2) {
+          const auto work = product_work(plan, i, w);
+          const auto* footprints = work.footprints(cache, blocks);
           for (unsigned b = 0; b < blocks; ++b) {
-            for (unsigned mode = 0; mode <= unsigned(a.packed_rhs); ++mode) {
+            auto reads = footprints[b];
+            reads.lhs *= work.k;
+            reads.rhs *= work.k;
+            for (unsigned mode = 0; mode <= unsigned(policy != Policy::baseline); ++mode) {
               auto trial = initial;
-              product_cost(trial, plan, i, w, b, mode != 0);
+              product_cost(trial, plan, i, work, reads, b, mode != 0);
               trial.finish(t, w, chips, rates);
               if (!trials || trial.estimated_cycles < winner.estimated_cycles) {
                 winner = trial;
@@ -115,16 +123,19 @@ struct Candidate {
       roofline.add(winner, chips, a.workers, rates);
     }
     total.busiest_link_bytes = network.busiest_link_bytes;
-    roofline.aggregate(total, std::size(plan.workers), plan.stages, Plan::cores, rates);
+    roofline.aggregate(total, std::size(plan.workers), plan.stages, Plan::cores, rates, total.secondary_reads());
   }
 };
 
 template <class Plan, Rates rates, bool Tune, unsigned Rejected = 0>
 struct Search {
-  // Independent constant expressions keep compiler evaluation limits
-  // per policy. Do not instantiate alternatives on the default path.
+  // Placement and kernel scoring are independent constant expressions.
+  // Each gets the compiler's normal evaluation budget. Keep alternatives
+  // uninstantiated on the default path.
   template <Policy P>
-  static constexpr Candidate<Plan> trial{P, rates};
+  static constexpr Plan placement{P};
+  template <Policy P>
+  static constexpr Candidate<Plan> trial{placement<P>, P, rates};
 
   static constexpr auto options = [] consteval {
     constexpr auto& base = trial<Policy::baseline>;
@@ -194,6 +205,7 @@ struct Search {
       out << "]";
     };
     banks("dram_read_bytes_per_bank", best.total.reads);
+    banks("dram_read_bytes_port1_per_bank", best.total.port1);
     banks("dram_write_bytes_per_bank", best.total.writes);
     out << ",\"candidates\":[";
     for (const auto* c : options) {
@@ -236,6 +248,8 @@ struct Search {
           << ",\"bias_tiles\":" << (a.bias_columns ? "true" : "false");
       if (a.bias_columns) out << ",\"bias_columns\":" << a.bias_columns;
       if (a.sfpu) out << ",\"sfpu\":true";
+      if (const auto bytes = op.secondary_reads()) out << ",\"dram_read_bytes_port1\":" << bytes;
+      if (op.replay_words) out << ",\"replay_words_per_mma\":" << op.replay_words;
       if (a.channel_chain) {
         const auto kind = plan.nodes[i].kind;
         out << ",\"channel_chain\":true,\"fused_ops\":"

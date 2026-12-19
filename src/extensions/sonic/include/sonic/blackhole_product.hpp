@@ -10,7 +10,6 @@ template <unsigned Rows, unsigned Columns, unsigned Depth, bool PackedRHS = fals
 struct alignas(64) BlockedProduct {
   static_assert(Rows % 8 == 0 && Columns % 16 == 0 && Depth % 16 == 0 && Depth >= Columns);
   float rhs[Columns / 16][Depth * 16], lhs[Depth * 8];
-  static_assert(!RowInput || PackedRHS);
   float sums[Rows * Columns], tile[8 * 16];
   float line[Depth];
 
@@ -21,10 +20,13 @@ struct alignas(64) BlockedProduct {
                 unsigned start, unsigned count, unsigned padded) {
     const unsigned width = (nc + 15) / 16 * 16;
     if constexpr (PackedRHS) {
-      // Uploaded [N/16, K, 16] panels already match bh_tile. Both K
-      // and N are multiples of 16, so no slice needs zero padding.
-      for (unsigned j = 0; j < nc; j += 16)
-        io.read(b + ((col + j) * k + start * 16) * 4, rhs[j / 16], count * 16 * 4);
+      // Uploaded [N/16, K, 16] panels already match the unpacker.
+      // Only the last K slice may need local zero padding.
+      for (unsigned j = 0; j < nc; j += 16) {
+        auto* dest = rhs[j / 16];
+        io.read(b + ((col + j) * k + start * 16) * 4, dest, count * 16 * 4);
+        for (unsigned d = count * 16; d < padded * 16; ++d) dest[d] = 0;
+      }
     } else if constexpr (Transposed) {
       // Each OHWI filter is one contiguous row of the transposed RHS.
       for (unsigned j = 0; j < width; ++j) {
@@ -56,7 +58,9 @@ struct alignas(64) BlockedProduct {
   template <bool Transposed, unsigned WindowPitch = 0, class IO, class LoadRow>
   void multiply(IO& io, const LoadRow& load_row, unsigned b, unsigned c, unsigned m, unsigned k, unsigned n,
                 unsigned index, unsigned cores) {
+    static_assert(!RowInput || (WindowPitch ? WindowPitch : Depth) <= 4080);
     auto block = [&](unsigned row, unsigned col, unsigned nr, unsigned nc) {
+      const unsigned out_pitch = (nc + 15) / 16 * 16;
       for (unsigned start = 0; start < k; start += Depth) {
         const unsigned count = smaller(Depth, k - start), tiles = (count + 15) / 16;
         load_rhs<Transposed>(io, b, k, n, col, nc, start, count, tiles * 16);
@@ -71,7 +75,7 @@ struct alignas(64) BlockedProduct {
               auto* dest = RowInput ? lhs + lane * Depth : line;
               const float* source = lane < lanes ? load_row(row + r + lane, start, count, r + lane, dest) : nullptr;
               if constexpr (RowInput) {
-                if (!source) for (unsigned d = 0; d < count; ++d) dest[d] = 0;
+                for (unsigned d = source ? count : 0; d < 16 * tiles; ++d) dest[d] = 0;
               } else {
                 for (unsigned d = 0; d < 16 * tiles; ++d)
                   lhs[(d / 16 * 8 + lane) * 16 + d % 16] = source && d < count ? source[d] : 0;
@@ -82,8 +86,8 @@ struct alignas(64) BlockedProduct {
             if constexpr (RowInput) {
               // Pack the first FP32 slice directly into L1. Each later
               // PACR adds one completed slice at the same address.
-              bh_tile_rows(panel, rhs[j / 16], sums + r * Columns + j * 8, tiles,
-                           WindowPitch ? WindowPitch : Depth, start != 0);
+              bh_tile_rows(panel, rhs[j / 16], sums + r * Columns + j, tiles,
+                           WindowPitch ? WindowPitch : Depth, start != 0, out_pitch);
             } else {
               bh_tile(lhs, rhs[j / 16], tile, tiles);
               for (unsigned lane = 0; lane < 8; ++lane)
@@ -96,15 +100,9 @@ struct alignas(64) BlockedProduct {
           }
           if constexpr (RowInput) {
             if (start + count == k) {
-              // Each tile has eight contiguous 16-float rows. Join only
-              // neighboring columns, preserving one output write per row.
+              // PACR has already assembled adjacent tiles into rows.
               for (unsigned lane = 0; lane < lanes; ++lane) {
-                const auto* src = sums + r * Columns + lane * 16;
-                if (nc > 16) {
-                  for (unsigned j = 0; j < nc; j += 16)
-                    for (unsigned x = 0; x < 16; ++x) line[j + x] = src[j * 8 + x];
-                  src = line;
-                }
+                const auto* src = sums + r * Columns + lane * out_pitch;
                 io.write(c + ((row + r + lane) * n + col) * 4, src, nc * 4);
               }
             }

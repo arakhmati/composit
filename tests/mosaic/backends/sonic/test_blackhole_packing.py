@@ -90,7 +90,9 @@ def test_row_unpack_and_direct_first_slice(tmp_path):
     assert len(products) == 2
     for op in products:
         assert op["row_input"] and op["workers"] == 120
-        assert op["scalar_ops"] == 8 * (16 + 2 * 8)
+        assert op["scalar_ops"] == 8 * 23
+        assert op["replay_words_per_mma"] == 15
+        assert op["compute_cycles"] == (16 * 15 + 8 * 23) * 4
         assert op["mma"] == 120 * 8 * 2
     first, second = run()
     np.testing.assert_array_equal(first, x @ weight)
@@ -122,5 +124,6 @@ def test_packer_accumulates_in_l1_without_scalar_tile_adds(tmp_path):
     op = run.plan["performance"]["operations"][0]
     assert op["row_input"] and op["workers"] == 1
     assert op["mma"] == 33
-    assert op["scalar_ops"] == 3 * 16 + 33 * 8
+    assert op["scalar_ops"] == 3 * 23
+    assert op["compute_cycles"] == (33 * 15 + 3 * 23) * 4
     np.testing.assert_array_equal(run(), np.maximum(x @ y, 0))
