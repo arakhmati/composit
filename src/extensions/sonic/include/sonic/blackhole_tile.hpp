@@ -9,6 +9,8 @@ extern "C" void bh_tile(const float* lhs, const float* rhs, float* out, unsigned
 
 // The same product with the LHS already in eight row-major L1 rows.
 // pitch is the row stride in floats (a multiple of 16, at least tiles * 16).
-extern "C" void bh_tile_rows(const float* lhs, const float* rhs, float* out, unsigned tiles, unsigned pitch);
+// Set accumulate to 0 for the first K slice and 1 to add later slices in L1.
+extern "C" void bh_tile_rows(const float* lhs, const float* rhs, float* out,
+                             unsigned tiles, unsigned pitch, unsigned accumulate);
 
 }  // namespace sonic::blackhole

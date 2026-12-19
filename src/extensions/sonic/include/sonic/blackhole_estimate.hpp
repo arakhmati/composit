@@ -190,12 +190,13 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, unsigned workers,
   const Count slices = round_up_div(k, blocking::block(block, image).depth);
   if (row_input) {
     // bh_tile_rows replaces the LHS packing loop with eight additional
-    // instructions per K tile and twelve per call for setup and restore.
-    // The packer writes the first K slice straight to the accumulator.
+    // instructions per K tile and sixteen per call for setup, L1
+    // accumulation mode and restore. Only the final output needs
+    // scalar copies when a worker owns neighboring column tiles.
     const Count calls = times(strips * nt, slices);
-    const Count unpack = plus(times(e.mma, 8), times(calls, 12));
+    const Count unpack = plus(times(e.mma, 8), times(calls, 16));
     const Count tails = m % 8 ? times(times(8 - m % 8, heads * nt), k) : 0;
-    e.scalar_ops = plus(plus(unpack, plus(zeroes, tails)), times(p.volumes[i], slices - 1));
+    e.scalar_ops = plus(plus(unpack, plus(zeroes, tails)), times(reads.joined_values, pieces));
   } else {
     const Count pack = plus(reads.lhs, a.packed_rhs ? 0 : reads.rhs);
     e.scalar_ops = plus(times(pack / 4, pieces), times(p.volumes[i], slices));

@@ -12,9 +12,7 @@ struct alignas(64) BlockedProduct {
   float rhs[Columns / 16][Depth * 16], lhs[Depth * 8];
   static_assert(!RowInput || PackedRHS);
   float sums[Rows * Columns], tile[8 * 16];
-  // In row mode the unpacker reads LHS directly, leaving this buffer
-  // available to coalesce the last K merge into contiguous output rows.
-  float line[RowInput && 8 * Columns > Depth ? 8 * Columns : Depth];
+  float line[Depth];
 
   static constexpr unsigned smaller(unsigned a, unsigned b) { return a < b ? a : b; }
 
@@ -82,22 +80,10 @@ struct alignas(64) BlockedProduct {
           }
           for (unsigned j = 0; j < nc; j += 16) {
             if constexpr (RowInput) {
-              // Pack the first FP32 result straight into its accumulator.
-              // Subsequent slices keep the exact same left-to-right order.
-              auto* accum = sums + r * Columns + j * 8;
-              bh_tile_rows(panel, rhs[j / 16], start ? tile : accum, tiles, WindowPitch ? WindowPitch : Depth);
-              if (start + count == k) {
-                for (unsigned lane = 0; lane < lanes; ++lane) {
-                  if (!start) {
-                    io.write(c + ((row + r + lane) * n + col + j) * 4, accum + lane * 16, 64);
-                  } else {
-                    for (unsigned x = 0; x < 16; ++x)
-                      line[lane * Columns + j + x] = accum[lane * 16 + x] + tile[lane * 16 + x];
-                  }
-                }
-              } else if (start) {
-                for (unsigned x = 0; x < 8 * 16; ++x) accum[x] += tile[x];
-              }
+              // Pack the first FP32 slice directly into L1. Each later
+              // PACR adds one completed slice at the same address.
+              bh_tile_rows(panel, rhs[j / 16], sums + r * Columns + j * 8, tiles,
+                           WindowPitch ? WindowPitch : Depth, start != 0);
             } else {
               bh_tile(lhs, rhs[j / 16], tile, tiles);
               for (unsigned lane = 0; lane < 8; ++lane)
@@ -109,9 +95,19 @@ struct alignas(64) BlockedProduct {
             io.mma(tiles);
           }
           if constexpr (RowInput) {
-            if (start && start + count == k)
-              for (unsigned lane = 0; lane < lanes; ++lane)
-                io.write(c + ((row + r + lane) * n + col) * 4, line + lane * Columns, nc * 4);
+            if (start + count == k) {
+              // Each tile has eight contiguous 16-float rows. Join only
+              // neighboring columns, preserving one output write per row.
+              for (unsigned lane = 0; lane < lanes; ++lane) {
+                const auto* src = sums + r * Columns + lane * 16;
+                if (nc > 16) {
+                  for (unsigned j = 0; j < nc; j += 16)
+                    for (unsigned x = 0; x < 16; ++x) line[j + x] = src[j * 8 + x];
+                  src = line;
+                }
+                io.write(c + ((row + r + lane) * n + col) * 4, src, nc * 4);
+              }
+            }
           }
         }
       }

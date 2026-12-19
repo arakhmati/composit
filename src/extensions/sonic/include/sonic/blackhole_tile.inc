@@ -32,6 +32,8 @@ bh_tile_rows:
     slli t3, a4, 16
     ori t3, t3, 0x10         # Uncompressed FP32
     sw t3, 448(t0)           # Config 112, LHS row pitch
+    slli t3, a5, 19          # Pack_L1_Acc adds this FP32 slice in L1
+    sw t3, 284(t0)           # Config 71, packer context 0
     bh_zero
 .Lrow_depth:
     bh_matmul a0, a1, 0, 1
@@ -40,6 +42,7 @@ bh_tile_rows:
     addi a3, a3, -1
     bnez a3, .Lrow_depth
     bh_pack_reg a2
+    sw zero, 284(t0)         # Restore overwrite mode after the pack completes
     # Restore the contiguous LHS configuration for the next tile kernel.
     bh_lhs8
     bh_cfg 59, 0x100

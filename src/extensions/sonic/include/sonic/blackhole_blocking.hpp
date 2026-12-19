@@ -40,7 +40,7 @@ constexpr unsigned patch_channels(const auto& plan, int i, unsigned index, bool 
 }
 
 struct Reads {
-  std::uint64_t lhs, rhs;
+  std::uint64_t lhs, rhs, joined_values;
 };
 
 // Operand bytes for one local product, before mapping each operand to
@@ -55,7 +55,7 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
   const U active = std::min<U>(workers, mt * nt);
   const U share = mt * nt / active, extra = mt * nt % active;
   const U pitch = U(k) * sizeof(float);
-  if (active == mt * nt) return {nt * m * pitch, mt * n * pitch};
+  if (active == mt * nt) return {nt * m * pitch, mt * n * pitch, 0};
 
   // Start with the single-worker traversal. Insert the worker cuts from
   // left to right in the same column-major tile order as BlockedProduct.
@@ -63,6 +63,10 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
   const U band = height * nt, bands = (mt + height - 1) / height;
   const U last = (bands - 1) * band, tail = m - (bands - 1) * b.rows;
   auto panels = [width](U cols) { return (cols + width - 1) / width; };
+  // Only multi-tile output panels need a copy to join adjacent
+  // columns. Worker cuts through a column leave two direct writes.
+  auto joined = [&](U cols) { return width == 1 ? 0 : cols - (cols % width == 1); };
+  U joined_rows = joined(nt) * m;
   U rows = panels(nt) * m, columns = bands * n, cut = 0;
   for (U i = 0; i + 1 < active; ++i) {
     const U previous = cut;
@@ -81,8 +85,10 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
     if (first > col || width == 1) continue;  // No complete columns lost.
     const U split = panels(col - first) + partial + panels(nt - col - partial);
     rows += (split - panels(nt - first)) * pixels;
+    joined_rows -= joined(nt - first) * pixels;
+    joined_rows += (joined(col - first) + joined(nt - col - partial)) * pixels;
   }
-  return {rows * pitch, columns * pitch};
+  return {rows * pitch, columns * pitch, joined_rows * 16};
 }
 
 }  // namespace sonic::blackhole::blocking

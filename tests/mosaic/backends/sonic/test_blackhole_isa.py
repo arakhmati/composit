@@ -39,10 +39,10 @@ def test_blackhole_generated_tile_instructions(tmp_path):
 )
 @pytest.mark.parametrize("tuned", [False, True])
 def test_row_unpack_restores_contiguous_configuration(tmp_path, tuned):
-    # The first projection crosses a K slice and the last strip has
+    # The first projection spans three K slices and the last strip has
     # only five rows. The odd output width forces a regular unpack next.
     rng = np.random.default_rng(91)
-    x, w, v = (rng.integers(-1, 2, size=shape).astype(np.float32) for shape in [(21, 272), (272, 32), (32, 19)])
+    x, w, v = (rng.integers(-1, 2, size=shape).astype(np.float32) / 4 for shape in [(21, 528), (528, 32), (32, 19)])
     run = mosaic.compile(
         cnp.asarray(x) @ cnp.asarray(w) @ cnp.asarray(v),
         backend="sonic",

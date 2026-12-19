@@ -90,7 +90,7 @@ def test_row_unpack_and_direct_first_slice(tmp_path):
     assert len(products) == 2
     for op in products:
         assert op["row_input"] and op["workers"] == 120
-        assert op["scalar_ops"] == 8 * (12 + 2 * 8)
+        assert op["scalar_ops"] == 8 * (16 + 2 * 8)
         assert op["mma"] == 120 * 8 * 2
     first, second = run()
     np.testing.assert_array_equal(first, x @ weight)
@@ -109,3 +109,18 @@ def test_row_unpack_uses_the_same_k_slice_boundaries(tmp_path):
     (op,) = tuned.plan["performance"]["operations"]
     assert op["row_input"] and not baseline.plan["performance"]["operations"][0]["row_input"]
     np.testing.assert_array_equal(tuned(), baseline())
+
+
+def test_packer_accumulates_in_l1_without_scalar_tile_adds(tmp_path):
+    # Each call packs 128 FP32 results. Only control instructions
+    # remain in the scalar estimate, even on the two later calls.
+    rng = np.random.default_rng(146)
+    x = rng.integers(-3, 4, size=(8, 528)).astype(np.float32)
+    y = rng.integers(-3, 4, size=(528, 16)).astype(np.float32)
+    # A downstream consumer selects the graph path over standalone GEMM.
+    run = _compile(tmp_path, cnp.nn.relu(cnp.asarray(x) @ cnp.asarray(y)))
+    op = run.plan["performance"]["operations"][0]
+    assert op["row_input"] and op["workers"] == 1
+    assert op["mma"] == 33
+    assert op["scalar_ops"] == 3 * 16 + 33 * 8
+    np.testing.assert_array_equal(run(), np.maximum(x @ y, 0))

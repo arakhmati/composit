@@ -116,10 +116,12 @@ struct alignas(64) GroupNormBlock {
               x[d] = (Resident ? x[d] : x[d] - mean[group]) * variance[group];
           } else {
             float sum = 0;
+            // Read the mean once before overwriting any centered values.
+            const float center = pass ? mean[group] : 0;
             for (unsigned d = 0; d < width; ++d) {
               if (pass == 0) sum += x[d];
               else {
-                const float delta = x[d] - mean[group];
+                const float delta = x[d] - center;
                 sum += delta * delta;
                 if constexpr (Resident) x[d] = delta;
               }

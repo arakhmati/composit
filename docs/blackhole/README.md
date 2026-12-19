@@ -320,7 +320,7 @@ alternatives. It breaks ties in favor of the first candidate.
 | `pipeline` | Use stage-local kernels in place of Galaxy collectives. |
 | `separate_norm` | Keep the normal sharding heuristic and evaluate GroupNorm as separate operations. |
 | `wider_shards` | Try all 32 chips for products with more tiles than one chip has workers, including partial grids. Keep at least 32 row strips and the batched alignment requirement. |
-| `shard_flash` | Extend `wider_shards` to long single-head FlashAttention. Divide whole query strips across the chips. Keep the complete key sequence, value sequence and softmax denominator for each query on one worker. |
+| `shard_flash` | Extend `wider_shards` to long single-head FlashAttention. Divide whole query strips across the chips. Keep the softmax denominator for each query on one worker and optionally divide the value columns among peers on its chip. |
 
 Each alternative rebuilds lifetimes, placements, transfers and SRAM/DRAM
 allocations. Each product tries four output block shapes, plus two wider
@@ -344,8 +344,12 @@ The planner can reduce data movement and divide work across cores in several way
 * With a packed RHS, `row_input` lets the Tensix unpacker read eight
   strided input rows directly. This removes the scalar copy into tile
   order. The first K slice writes an 8×16 result directly to the
-  accumulator. The model charges for the extra unpack instructions,
-  configuration changes, padding and subsequent FP32 additions.
+  accumulator. For each later slice, the packer adds its completed FP32
+  tile to the same L1 address with [`Pack_L1_Acc`](https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/TensixCoprocessor/Packers/Accumulation.md).
+  The kernel waits for the packer before restoring overwrite mode.
+  The model charges eight extra instructions per depth tile and sixteen
+  per call, plus padding and copies to join adjacent columns for a single
+  output write per row.
 * For 3×3 stride-one convolutions with one pixel of padding and widths
   divisible by eight, a worker can cache eight pixels plus their two
   neighbors. All three horizontal taps share the same data. This path
@@ -456,8 +460,8 @@ program. Exact scores can vary with tensor placement in the DRAM banks.
 | --- | --- | ---: | ---: | ---: | ---: |
 | BERT | `single_stage` | 1 | 11,674,838 | 2,329,384 | 5,455,872 |
 | BERT QA | `single_stage` | 1 | 11,685,160 | 2,337,028 | 5,456,640 |
-| ResNet-50 | `single_stage` | 1 | 8,651,274 | 1,453,902 | 2,072,704 |
-| VAE decoder | `shard_flash` | 32 | 40,802,563 | 11,527,235 | 615,825,408 |
+| ResNet-50 | `single_stage` | 1 | 8,649,754 | 1,335,770 | 2,072,704 |
+| VAE decoder | `shard_flash` | 32 | 40,802,563 | 9,540,657 | 615,825,408 |
 
 The first three programs avoided inter-chip transfers. The VAE kept
 219 of 221 operations distributed. For 4,096 queries, each chip uses
@@ -469,17 +473,16 @@ and 256 grid barriers per chip.
 
 A host functional check ran the complete VAE program across 4,160
 logical workers using synthetic weights, truncated TF32 operands and
-FP32 fused multiply-add. The output matched the previous tuned program
-bit for bit, with 0.437% relative L2 error against PyTorch. Total DRAM
-traffic stayed at 6.34 GB. The value workers communicate within each
-chip, leaving the Ethernet transfer schedule unchanged.
+FP32 fused multiply-add. The relative L2 error against PyTorch was
+0.437%. Total DRAM traffic stayed at 6.34 GB. The value workers
+communicate within each chip, leaving the Ethernet transfer schedule
+unchanged.
 
 An earlier transport-only check on stock 32-chip TTSim matched the
 predicted 1,074,216,960 payload bytes and 1,076,504,544 wire bytes on
 all 62 directed links. The probe ran one controller per chip and skipped
 tensor arithmetic. It used the same 5,890 ordered transfers as the
-current kernels.
-Hardware timing is still needed to verify a speedup.
+current kernels. Hardware timing is still needed to verify a speedup.
 
 #### Comparing the model with a roofline
 
@@ -526,16 +529,16 @@ with the same shapes and rates.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | BERT | 65.15 | 27.91 | 0.911 | 2.780 | 2.329 | 2.56× |
 | BERT QA | 65.24 | 27.88 | 0.911 | 2.787 | 2.337 | 2.56× |
-| ResNet-50 | 79.44 | 8.70 | 0.390 | 1.864 | 1.454 | 3.73× |
-| VAE decoder | 397.99 | 2,368.56 | 2.445 | 14.198 | 11.527 | 4.71× |
+| ResNet-50 | 79.44 | 8.70 | 0.390 | 1.864 | 1.336 | 3.43× |
+| VAE decoder | 397.99 | 2,368.56 | 2.445 | 14.198 | 9.541 | 3.90× |
 
 The raw floor ignores dependencies, placement and Ethernet. It is
 especially optimistic for a single-chip schedule. The VAE's raw floor
 stayed fixed while the extra attention workers lowered its placed floor
 from 2.674 to 2.445 ms. The estimated gap above that floor shrank from
-11.523 to 9.082 ms. Scalar work accounts for 5.588 ms of the remaining
+11.523 to 7.096 ms. Scalar work accounts for 3.559 ms of the remaining
 gap, followed by Ethernet (1.378 ms), synchronization (1.251 ms),
-NoC (0.634 ms) and uneven load (0.232 ms).
+NoC (0.676 ms) and uneven load (0.232 ms).
 
 ### Model zoo checks
 
