@@ -321,7 +321,7 @@ alternatives. It breaks ties in favor of the first candidate.
 | `separate_norm` | Keep the normal sharding heuristic and evaluate GroupNorm as separate operations. |
 | `wider_shards` | Try all 32 chips for products with more tiles than one chip has workers, including partial grids. Keep at least 32 row strips and the batched alignment requirement. |
 | `shard_flash` | Extend `wider_shards` to long single-head FlashAttention. Divide whole query strips across the chips. Keep the softmax denominator for each query on one worker and optionally divide the value columns among peers on its chip. |
-| `fused_stage` | On one chip, combine private channel expressions and row-local LayerNorm. Cache reusable channel vectors in SRAM when they fit. |
+| `fused_stage` | On one chip, fuse private channel expressions, residual adds with ReLU, and row-local LayerNorm. Cache reusable channel vectors in SRAM when they fit. |
 | `fused_shards` | Extend `shard_flash` with channel fusion on distributed activations. Keep whole rows on the same rank. |
 
 Each alternative rebuilds lifetimes, placements, transfers and SRAM/DRAM
@@ -383,9 +383,25 @@ The planner can reduce data movement and divide work across cores in several way
   vector. The kernel caches the reciprocals and evaluates each FP32
   operation separately. Large denominators that need numerator rescaling
   use the scalar path. A fused SFPU ReLU tests the FP32 sign and
-  magnitude together to keep negative zero and NaNs intact. Standalone
-  ReLU, GELU and SiLU still use BRISC. Exposed or shared results prevent
-  their elimination.
+  magnitude together to keep negative zero and NaNs intact.
+* A single-stage plan can also combine a dense addition with ReLU
+  (`residual_relu`). The inputs must have identical shapes and contain
+  a whole number of 64-element groups. The sum must be private. A
+  shortcut input can still feed other branches.
+* [SFPU activations](../../src/extensions/sonic/include/sonic/blackhole_activation.hpp)
+  support bias followed by GELU and scale plus bias followed by SiLU.
+  The `sfpu_activation` field identifies these two cases. C++ generates
+  a counted loop because each body exceeds the 32-word replay buffer.
+  It interleaves two groups of 32 floats so each multiply-add can issue
+  while the preceding group's result is pending. Temporaries reuse the
+  destination registers after unpacking. Gain and bias still round
+  separately. Standalone activations and unsupported combinations keep
+  the BRISC activation path.
+
+  Stock TTSim matched the scalar kernels bit for bit for 184,320 tested
+  results, including signed zero, NaNs and the exponential underflow
+  boundary. The scalar kernels themselves approximate GELU and SiLU.
+  Partially fused multiply-add can round differently on silicon.
 * The planner tries scalar channel tiles and wider SFPU tiles. A team
   loads each slice of a parameter once for its band of rows. On narrow
   inputs a fused strip can cover several complete rows. `bias_columns`
@@ -457,8 +473,11 @@ For SFPU strips the `scalar_ops` term includes estimated instruction
 issue on the busiest worker. A binary strip costs 72 fixed work units
 plus 10 per 64 values. A scale and bias cost 88 plus 14 per group,
 and normalized scale and bias cost 112 plus 22 per group. Fused vector
-ReLU adds two fixed units plus ten per group. These estimates
-include expanded instructions, replay, packing and state restoration.
+ReLU adds two fixed units plus ten per group. For bias and GELU, the
+whole strip costs 84 plus 139 per group. For scale, bias and SiLU it
+costs 100 plus 108 per group. The latter two formulas count the
+generated instructions (136 or 105), two loop instructions and one pack
+per group. Fixed costs estimate setup and restoration.
 The model prices scalar activations and parameter preparation separately.
 Variable device stalls and exceptional scalar fallback costs are excluded.
 
@@ -521,10 +540,10 @@ program. Exact scores can vary with tensor placement in the DRAM banks.
 
 | Model | Selected policy | Active chips | Baseline cycles | Tuned cycles | Tile MMAs |
 | --- | --- | ---: | ---: | ---: | ---: |
-| BERT | `fused_stage` | 1 | 11,674,838 | 1,739,176 | 5,455,872 |
-| BERT QA | `fused_stage` | 1 | 11,696,248 | 1,751,555 | 5,456,640 |
-| ResNet-50 | `fused_stage` | 1 | 8,726,611 | 804,543 | 2,072,704 |
-| VAE decoder | `fused_shards` | 32 | 40,809,426 | 8,161,473 | 615,825,408 |
+| BERT | `fused_stage` | 1 | 11,674,838 | 1,519,720 | 5,455,872 |
+| BERT QA | `fused_stage` | 1 | 11,696,248 | 1,532,099 | 5,456,640 |
+| ResNet-50 | `fused_stage` | 1 | 8,727,795 | 762,874 | 2,072,704 |
+| VAE decoder | `fused_shards` | 32 | 40,809,426 | 7,445,937 | 615,825,408 |
 
 The first three programs avoided inter-chip transfers. The VAE kept
 160 of 162 operations distributed. For 4,096 queries, each chip uses
@@ -587,32 +606,31 @@ ResNet-50 and compute-limited for the VAE.
 
 At an **illustrative 1 GHz**, one model cycle is 1 ns. The raw system
 floor uses all 32 chips. The placed floor uses the chosen placement.
-The previous estimates use [39393f1](https://github.com/arakhmati/composit/commit/39393f1521f90a8cd2b98e49619d0821b792cd4f)
-with the same shapes and rates. Both sets include pointwise fusion
-and LayerNorm tuning. The change combines new kernels and updated
-cost formulas for instruction issue, padding and DRAM ports.
-Hardware measurements are needed to isolate the effect on latency.
+The previous estimates use [3a2d22a](https://github.com/arakhmati/composit/commit/3a2d22a90713c4fd50068d1917058494cfedda3a)
+with the same shapes and rates. The new estimates include the cost of
+the generated SFPU activation loops and fused residuals. A hardware
+benchmark is needed to determine the actual latency.
 
 | Model | FLOP/byte | Raw floor (µs) | Placed floor (ms) | Previous (ms) | New estimate (ms) | Estimate / placed floor |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| BERT | 65.45 | 27.79 | 0.907 | 2.195 | 1.739 | 1.92× |
-| BERT QA | 65.54 | 27.75 | 0.907 | 2.203 | 1.752 | 1.93× |
-| ResNet-50 | 82.33 | 8.39 | 0.380 | 1.022 | 0.805 | 2.12× |
-| VAE decoder | 397.99 | 2,368.56 | 2.445 | 9.263 | 8.161 | 3.34× |
+| BERT | 65.45 | 27.79 | 0.907 | 1.739 | 1.520 | 1.68× |
+| BERT QA | 65.54 | 27.75 | 0.907 | 1.752 | 1.532 | 1.69× |
+| ResNet-50 | 82.33 | 8.39 | 0.380 | 0.805 | 0.763 | 2.01× |
+| VAE decoder | 397.99 | 2,368.56 | 2.445 | 8.161 | 7.446 | 3.05× |
 
-The product columns sum projection and convolution estimates, including
-the communication and barriers charged to those operations. Forward time
-saved also includes changes to pointwise operations. ResNet-50's
-estimated pointwise time fell from 254.6 to 224.0 µs with fused ReLU.
-Pointwise estimates stayed flat for the other three models. Gap closed measures
-the change in total estimated time above each plan's own placed floor.
+The pointwise columns sum operations with `method="pointwise"`, including
+their synchronization and communication. Both BERT graphs use 12 bias
+and GELU kernels. ResNet-50 combines all 16 residual additions with ReLU.
+The VAE decoder keeps its scale, bias and SiLU kernels on the chips that
+hold each band. Gap closed measures the change in total estimated time
+above each plan's own placed floor.
 
-| Model | Previous products (µs) | New products (µs) | Forward time saved | Remaining gap (ms) | Gap closed |
+| Model | Previous pointwise (µs) | New pointwise (µs) | Forward time saved | Remaining gap (ms) | Gap closed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| BERT | 1,413.1 | 956.8 | 20.8% | 0.832 | 35.4% |
-| BERT QA | 1,422.1 | 970.5 | 20.5% | 0.845 | 34.8% |
-| ResNet-50 | 746.7 | 560.0 | 21.3% | 0.425 | 33.9% |
-| VAE decoder | 4,782.7 | 3,680.7 | 11.9% | 5.716 | 16.2% |
+| BERT | 396.9 | 177.5 | 12.6% | 0.612 | 26.4% |
+| BERT QA | 395.6 | 176.2 | 12.5% | 0.625 | 26.0% |
+| ResNet-50 | 224.0 | 182.3 | 5.2% | 0.383 | 9.8% |
+| VAE decoder | 2,178.6 | 1,463.1 | 8.8% | 5.001 | 12.5% |
 
 The following breakdown attributes that remaining gap in **microseconds**
 using the order above. The scalar column includes vector work and
@@ -621,10 +639,10 @@ assumptions of the cost model.
 
 | Model | Worker and bank imbalance | Scalar and vector | NoC | Ethernet | Synchronization |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| BERT | 54.4 | 643.6 | 18.4 | 0.0 | 115.5 |
-| BERT QA | 54.1 | 656.5 | 17.7 | 0.0 | 116.2 |
-| ResNet-50 | 35.9 | 290.5 | 6.7 | 0.0 | 91.4 |
-| VAE decoder | 203.9 | 2,275.3 | 623.6 | 1,377.8 | 1,235.8 |
+| BERT | 54.4 | 424.1 | 18.4 | 0.0 | 115.5 |
+| BERT QA | 54.1 | 437.0 | 17.7 | 0.0 | 116.2 |
+| ResNet-50 | 35.9 | 255.0 | 4.7 | 0.0 | 87.3 |
+| VAE decoder | 203.9 | 1,553.0 | 630.4 | 1,377.8 | 1,235.8 |
 
 ### Model zoo checks
 
@@ -644,7 +662,7 @@ to DRAM.
 ```bash
 python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{attention,ops,pipeline,sharding,spatial,zoo}.py
 python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{isa,tuning,packing,patch,bias_tiles,flash_sharding,flash_teams}.py
-python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{channels,layer_norm,vector,vector_relu}.py
+python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{channels,layer_norm,vector,vector_relu,residual}.py
 ```
 
 ## Profile Sonic on stock TTSim

@@ -13,6 +13,21 @@
 # Common register layout: a0 = lhs and output, a1 = rhs, a2 = count.
 # t5 is the optional third operand; a3 and a4 hold gain and bias for
 # normalization. All inputs live in L1 above the boot reservation.
+.ifdef SONIC_ADD_GELU
+.global bh_add_gelu
+bh_add_gelu:
+    la t4, .Lvector_add_gelu
+    j .Lbinary
+.endif
+.ifdef SONIC_AFFINE_SILU
+.global bh_affine_silu
+bh_affine_silu:
+    la t4, .Lvector_affine_silu
+    mv t5, a2
+    mv a2, a3
+    li a4, 0
+    j .Lvector
+.endif
 bh_add:
     la t4, .Lvector_add
     j .Lbinary
@@ -110,6 +125,25 @@ bh_normalize_affine\suffix:
     bh_compute add_relu, 1
     bh_compute affine_relu, 1
     bh_compute normalize_affine_relu, 1
+
+# The nonlinear functions exceed the 32-instruction REPLAY buffer.
+# Use a single counted loop, advancing Dst by 64 floats per iteration.
+.macro bh_activation op
+.Lvector_\op:
+    bh_vector_activation_setup
+    srli t3, a2, 6
+1:  bh_vector_\op
+    addi t3, t3, -1
+    bnez t3, 1b
+    bh_vector_end_relu
+    j .Lpack
+.endm
+.ifdef SONIC_ADD_GELU
+    bh_activation add_gelu
+.endif
+.ifdef SONIC_AFFINE_SILU
+    bh_activation affine_silu
+.endif
 .Lpack:
     bh_vector_wait_math
     la t3, .Lpack_end

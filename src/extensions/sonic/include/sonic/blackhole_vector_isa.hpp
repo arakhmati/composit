@@ -2,6 +2,7 @@
 
 #include <initializer_list>
 
+#include "blackhole_activation.hpp"
 #include "graph_op.hpp"
 
 namespace sonic::blackhole::isa {
@@ -77,5 +78,21 @@ consteval void vector_instructions(auto begin, auto end, auto issue, auto encode
   kernel("bh_vector_affine_relu", "bh_repeat_affine_relu", {Op::multiply, Op::add}, true);
   kernel("bh_vector_normalize_affine_relu", "bh_repeat_normalize_affine_relu",
          {Op::subtract, Op::multiply, Op::multiply, Op::add}, true);
+  begin("bh_vector_activation_setup");
+  issue("SFPENCC all lanes", encode(0x8a, (3 << 12) | 10));
+  word reg = 11;
+  for (float f : {2.f, -0.f, 0x1.8p23f, 1.44269504f}) {
+    const word bits = __builtin_bit_cast(word, f);
+    issue("SFPLOADI high", encode(0x71, bits >> 16));
+    if (bits & 0xffff) issue("SFPLOADI low", encode(0x71, (10 << 16) | (bits & 0xffff)));
+    issue("SFPCONFIG broadcast constant", encode(0x91, reg++ << 4));
+  }
+  end();
+  begin("bh_vector_add_gelu");
+  activation_group<Op::gelu>(issue);
+  end();
+  begin("bh_vector_affine_silu");
+  activation_group<Op::silu>(issue);
+  end();
 }
 }  // namespace sonic::blackhole::isa

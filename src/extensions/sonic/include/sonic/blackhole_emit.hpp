@@ -221,7 +221,9 @@ class Emitter {
              << "," << Plan.volumes[first] / Plan.volumes[i] << "," << reduced.size() << ","
              << dimensions(reduced) << "," << dimensions(stride);
       } else if (task.sfpu) {
-        code << "work.element.vector<Op(" << int(node.kind) << ")>(io," << a << "," << b << "," << out << ",";
+        if (task.residual_relu) code << "work.element.vector<Op::add,true>";
+        else code << "work.element.vector<Op(" << int(node.kind) << ")>";
+        code << "(io," << a << "," << b << "," << out << ",";
         if (task.split) code << "(last-first)*" << shape.back();
         else code << Plan.volumes[i];
         code << "," << shape.back() << "," << task.bias_columns << ",index," << task.workers
@@ -346,6 +348,16 @@ class Emitter {
              "#include \"blackhole_group_norm.hpp\"\n";
     if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.sfpu; }))
       out << "asm(\".equ SONIC_VECTOR, 1\");\n";
+    for (Op kind : {Op::gelu, Op::silu}) {
+      for (int i = 0; i < Plan.size; ++i) {
+        const auto& a = actions[i];
+        if (a.sfpu && a.channel_chain && nodes[i].kind == kind &&
+            vector_nonlinear(kind, a.args[2] >= 0, a.args[3] >= 0)) {
+          out << "asm(\".equ " << (kind == Op::gelu ? "SONIC_ADD_GELU" : "SONIC_AFFINE_SILU") << ", 1\");\n";
+          break;
+        }
+      }
+    }
     if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.row_input; }))
       out << "asm(\".equ SONIC_ROW_INPUT, 1\");\n";
     out << "namespace sonic::blackhole {\n";

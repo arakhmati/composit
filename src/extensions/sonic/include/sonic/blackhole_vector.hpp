@@ -14,6 +14,8 @@ extern "C" void bh_normalize_affine(float* lhs, const float* means, const float*
                                     const float* gain, const float* bias, unsigned count);
 extern "C" void bh_add_relu(float* lhs, const float* rhs, unsigned count);
 extern "C" void bh_affine_relu(float* lhs, const float* gain, const float* bias, unsigned count);
+extern "C" void bh_add_gelu(float* lhs, const float* bias, unsigned count);
+extern "C" void bh_affine_silu(float* lhs, const float* gain, const float* bias, unsigned count);
 extern "C" void bh_normalize_affine_relu(float* lhs, const float* means, const float* inverses,
                                          const float* gain, const float* bias, unsigned count);
 
@@ -24,5 +26,9 @@ extern "C" void bh_normalize_affine_relu(float* lhs, const float* means, const f
 constexpr unsigned vector_cost(graph::Op, unsigned count) { return 72 + (8 + 2) * (count / 64); }
 constexpr unsigned affine_cost(unsigned count) { return 88 + (12 + 2) * (count / 64); }
 constexpr unsigned normalized_cost(unsigned count) { return 112 + (20 + 2) * (count / 64); }
+
+constexpr bool vector_nonlinear(graph::Op op, bool scale, bool normalize) {
+  return (op == graph::Op::gelu && !scale) || (op == graph::Op::silu && scale && !normalize);
+}
 
 }  // namespace sonic::blackhole

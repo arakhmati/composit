@@ -1,10 +1,32 @@
 #pragma once
 
+#include "blackhole_activation.hpp"
 #include "blackhole_cost.hpp"
 #include "blackhole_vector.hpp"
 #include "fusion.hpp"
 
 namespace sonic::blackhole {
+
+constexpr unsigned relu_cost(unsigned count) { return 2 + 10 * (count / 64); }
+
+// A residual is a pair of equally shaped tensors. Keep broadcast operands
+// for the channel matcher below. Only the sum disappears, so a shortcut
+// with multiple readers remains usable in other branches.
+constexpr bool residual_relu(auto& p, int i) {
+  const auto& out = p.nodes[i];
+  if (p.skip[i] || out.kind != graph::Op::relu || out.rank() < 2 || p.volumes[i] % 64) return false;
+  const int sum = out.input();
+  if (p.nodes[sum].kind != graph::Op::add || p.skip[sum] || !p.private_result(sum)) return false;
+  const int x = p.nodes[sum].input(), y = p.nodes[sum].input(1);
+  if (!out.same_shape(p.nodes[x]) || !out.same_shape(p.nodes[y])) return false;
+  auto& a = p.actions[i];
+  a.residual_relu = true;
+  a.sfpu = true;
+  a.args[0] = x;
+  a.args[1] = y;
+  p.skip[sum] = true;
+  return true;
+}
 
 // Match from the last user backwards, before allocating the graph. Only
 // the trailing dimension may vary in a parameter. In particular a full
@@ -89,10 +111,15 @@ constexpr bool channel_cost(auto& best, const auto& initial, auto& p, int i, con
     const Count steps = round_up_div(rows / pack, teams);
     const Count scalar = steps * tile * (arithmetic + activation);
     const auto issue = norm ? normalized_cost(tile) : scale ? affine_cost(tile) : vector_cost(Op::add, tile);
-    // The fused ReLU uses range predicates on both halves of each
-    // 64-word group. SiLU and GELU still run on the scalar core.
-    const Count activate = op == Op::relu ? 2 + 10 * (tile / 64) : tile * activation;
-    const Count vector = steps * (issue + activate) + (tile - span) * arithmetic;
+    const Count activate = op == Op::relu ? relu_cost(tile) : tile * activation;
+    Count group = issue + activate;
+    if (vector_nonlinear(op, scale, norm)) {
+      // Include constant setup, two loop instructions and one PACR
+      // per pair of interleaved 32-lane groups.
+      const unsigned words = scale ? isa::activation_words<Op::silu> : isa::activation_words<Op::gelu>;
+      group = (scale ? 100 : 84) + (words + 3) * (tile / 64);
+    }
+    const Count vector = steps * group + (tile - span) * arithmetic;
     const bool sfpu = tile % 64 == 0 && vector < scalar;
     if (!sfpu && pack > 1) continue;
     const Count work = (sfpu ? vector : scalar) + (norm ? span : 0);
@@ -108,6 +135,22 @@ constexpr bool channel_cost(auto& best, const auto& initial, auto& p, int i, con
   }
   best.alternatives = trials;
   return trials != 0;
+}
+
+// Issue one kernel per full 512-word strip and one for any remaining
+// complete SFPU groups on the busiest worker.
+constexpr Count dense_vector_cost(Count groups, graph::Op op, bool relu = false) {
+  auto strip = [&](unsigned words) { return vector_cost(op, words) + (relu ? relu_cost(words) : 0); };
+  return groups / 8 * strip(512) + (groups % 8 ? strip(groups % 8 * 64) : 0);
+}
+
+constexpr void residual_cost(auto& e, const auto& p, int i) {
+  const auto& a = p.actions[i];
+  const auto n = p.volumes[i];
+  e.access(p, a.args[0], n * 4);
+  if (p.root(a.args[0]) != p.root(a.args[1])) e.access(p, a.args[1], n * 4);
+  const Count peak = round_up_div(n / 64, a.workers);
+  e.scalar_ops = dense_vector_cost(peak, graph::Op::add, true) * a.workers;
 }
 
 // A dense strip uses two L1 buffers. Strips never cross a rank boundary.
@@ -146,9 +189,7 @@ constexpr void try_sfpu(auto& best, const auto& initial, auto& p, int i, const a
     const Count groups = n / (64 * chips);
     const unsigned workers = std::min<Count>(initial.grid, groups);
     const Count peak = round_up_div(groups, workers);
-    const Count work = (peak / 8) * vector_cost(op.kind, 512)
-                       + (peak % 8 ? vector_cost(op.kind, peak % 8 * 64) : 0);
-    consider(workers, 0, work, n);
+    consider(workers, 0, dense_vector_cost(peak, op.kind), n);
   } else if (!dense) {
     for (unsigned tile : {512u, 384u, 256u, 192u, 128u}) {
       if (width % tile) continue;

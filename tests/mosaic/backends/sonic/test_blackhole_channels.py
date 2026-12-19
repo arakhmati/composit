@@ -73,6 +73,65 @@ def test_channel_tiles(tmp_path):
             np.testing.assert_array_equal(result.view(np.uint32), expected.view(np.uint32))
 
 
+def test_interleaved_sfpu_activations(tmp_path):
+    rng = np.random.default_rng(121)
+    width = 384
+    # Preserve both signs of zero, subnormals, infinities and NaNs in
+    # the first half of each strip. Exercise nontrivial gain and bias
+    # in the second half, including the exponential underflow boundary.
+    bits = np.array(
+        [
+            0,
+            1,
+            0x007FFFFF,
+            0x00800000,
+            0x00800001,
+            0x3F800000,
+            0x40000000,
+            0x7F7FFFFF,
+            0x7F800000,
+            0x7F800001,
+            0x7FC00000,
+            0x7FC12345,
+        ],
+        dtype=np.uint32,
+    )
+    values = rng.standard_normal((240, width), dtype=np.float32)
+    values[0] = np.resize(np.concatenate((bits, bits | 0x80000000)).view(np.float32), width)
+    values[1:60] = np.linspace(-16, 16, 59 * width, dtype=np.float32).reshape(-1, width)
+    limits = np.array([0.5, 14, 13.216, 87.33654, 87.33659, 89, 1000], dtype=np.float32)
+    values[60:64] = np.resize(np.concatenate((limits, -limits)), (4, width))
+    values[64:80] = rng.integers(0, 1 << 32, (16, width), dtype=np.uint32).view(np.float32)
+    values[80:90] = rng.uniform(-101, 101, (10, width))
+    gain = np.ones(width, dtype=np.float32)
+    bias = np.full(width, -0.0, dtype=np.float32)
+    gain[width // 2 :] = rng.standard_normal(width // 2, dtype=np.float32)
+    bias[width // 2 :] = rng.standard_normal(width // 2, dtype=np.float32)
+    x, g, b = map(cnp.asarray, (values, gain, bias))
+    outputs = cnp.nn.gelu(x + b), cnp.nn.silu(x * g + b)
+    run = mosaic.compile(
+        *outputs,
+        output_path=tmp_path,
+        backend="sonic",
+        target="blackhole",
+        autotune=True,
+        performance_model={"dram_bytes_per_cycle": 4096, "noc_bytes_per_cycle": 4096},
+    )
+    # Two strips on the busiest worker, each with six 64-element groups.
+    operations = run.plan["performance"]["operations"]
+    assert len(operations) == 2
+    assert {op["sfpu_activation"]: op["scalar_ops"] for op in operations} == {
+        "gelu": 2 * (84 + 6 * (136 + 3)),
+        "silu": 2 * (100 + 6 * (105 + 3)),
+    }
+    source = next(tmp_path.glob("blackhole_*.S")).read_text()
+    assert "SFPMAD 1 - tail" in source and "SFPMAD exp * reciprocal" in source
+    if os.getenv("TT_METAL_SIMULATOR"):
+        scalar = mosaic.compile(*outputs, output_path=tmp_path, backend="sonic", target="blackhole")
+        for actual, expected in zip(run(), scalar(), strict=True):
+            np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+
+
 def test_galaxy_group_norm_channels(tmp_path):
     # 136 pixels per rank. Vary the means between ranks so a shard-local
     # reduction or a channel kernel that ignores the row offset is visible.
@@ -87,6 +146,7 @@ def test_galaxy_group_norm_channels(tmp_path):
     norm, channels = p["operations"]
     assert norm["method"] == "group_norm" and norm["chips"] == channels["chips"] == 32
     assert channels["channel_chain"] and channels["fused_ops"] == 3 and channels["sfpu"]
+    assert channels["sfpu_activation"] == "silu"
     assert channels["payload_bytes"] == 0
     assert p["estimated_cycles"] < p["baseline_cycles"]
     if os.getenv("COMPOSIT_BLACKHOLE_X32_SIMULATOR"):

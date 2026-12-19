@@ -73,7 +73,11 @@ struct Candidate {
       auto& winner = operations[i];
       const auto kind = plan.nodes[i].kind;
       const auto chips = plan.shard_count(i);
-      if (a.channel_chain) {
+      if (a.residual_relu) {
+        winner = initial;
+        residual_cost(winner, plan, i);
+        winner.finish(t, a.workers, chips, rates);
+      } else if (a.channel_chain) {
         if (!channel_cost(winner, initial, plan, i, t, rates)) {
           plan.fits = false;
           return;
@@ -248,12 +252,15 @@ struct Search {
           << ",\"bias_tiles\":" << (a.bias_columns ? "true" : "false");
       if (a.bias_columns) out << ",\"bias_columns\":" << a.bias_columns;
       if (a.sfpu) out << ",\"sfpu\":true";
+      if (a.residual_relu) out << ",\"residual_relu\":true,\"fused_ops\":2";
       if (const auto bytes = op.secondary_reads()) out << ",\"dram_read_bytes_port1\":" << bytes;
       if (op.replay_words) out << ",\"replay_words_per_mma\":" << op.replay_words;
       if (a.channel_chain) {
         const auto kind = plan.nodes[i].kind;
         out << ",\"channel_chain\":true,\"fused_ops\":"
             << 1 + (a.args[2] >= 0) + 2 * (a.args[3] >= 0) + (kind != Op::add);
+        if (a.sfpu && vector_nonlinear(kind, a.args[2] >= 0, a.args[3] >= 0))
+          out << ",\"sfpu_activation\":\"" << (kind == Op::gelu ? "gelu" : "silu") << "\"";
       }
       if (a.groups) out << ",\"centered_cache_bytes\":" << plan.norm_capacity * 4;
       const auto kind = plan.nodes[i].kind;

@@ -24,7 +24,7 @@ struct Action {
   unsigned blocking{};  // Index into the product kernel block shapes.
   bool packed_rhs{}, row_input{};
   unsigned bias_columns{};
-  bool layer_norm{}, channel_chain{}, sfpu{};
+  bool layer_norm{}, channel_chain{}, residual_relu{}, sfpu{};
   unsigned band_bytes{};  // Rank-relative SRAM origin for distributed intermediates.
   unsigned preload{};  // DRAM source for a shared SRAM input, plus one.
 };
@@ -67,6 +67,7 @@ struct Graph {
     // eight queries. Never split one softmax denominator across workers.
     if (actions[i].layer_norm) return std::min<std::size_t>(cores, volume / n);
     if (actions[i].channel_chain) return std::min<std::size_t>(cores, volume / 16);
+    if (actions[i].residual_relu) return std::min<std::size_t>(cores, volume / 64);
     std::size_t tasks;
     if (op.kind == Op::matmul) {
       const auto m = op.dim(op.rank()-2);
@@ -765,7 +766,10 @@ struct Graph {
     }
     if (Model.fused && (policy == Policy::fused_stage || policy == Policy::fused_shards)) {
       if (single) for (int i = 0; i < size; ++i) layer_norm(*this, i);
-      for (int i = size; i-- > 0;) channel_chain(*this, i, !single);
+      for (int i = size; i-- > 0;) {
+        if (single && residual_relu(*this, i)) continue;
+        channel_chain(*this, i, !single);
+      }
     }
     for (bool erased : skip) length += !erased;
     stages = single ? 1 : std::max(1u, std::min(Chips, length));

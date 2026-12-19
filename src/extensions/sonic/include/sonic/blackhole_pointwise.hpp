@@ -112,16 +112,17 @@ struct Elementwise {
 
   // Address both operands in whole 64-float SFPU groups. For a
   // broadcast, keep the second operand resident across the team's rows.
-  template <Op op, class IO>
+  template <Op op, bool Relu = false, class IO>
   void vector(IO& io, unsigned a, unsigned b, unsigned out, unsigned size, unsigned width,
               unsigned tile, unsigned index, unsigned workers, unsigned first = 0) {
     static_assert(op == Op::add || op == Op::subtract || op == Op::multiply);
+    static_assert(!Relu || op == Op::add);
     float* right = scratch + block;
     auto apply = [&](unsigned offset, unsigned count) {
       io.read(a + offset, scratch, count * 4);
       if (!tile && a != b) io.read(b + offset, right, count * 4);
       auto* rhs = !tile && a == b ? scratch : right;
-      if constexpr (op == Op::add) bh_add(scratch, rhs, count);
+      if constexpr (op == Op::add) (Relu ? bh_add_relu : bh_add)(scratch, rhs, count);
       if constexpr (op == Op::subtract) bh_sub(scratch, rhs, count);
       if constexpr (op == Op::multiply) bh_mul(scratch, rhs, count);
       io.write(out + offset, scratch, count * 4);
