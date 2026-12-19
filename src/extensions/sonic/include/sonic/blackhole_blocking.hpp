@@ -24,15 +24,19 @@ constexpr Block block(unsigned index, bool convolution) {
 
 // A sharded image and every worker interval begin on an eight-pixel
 // boundary. Whole strips must also fit inside a single image row.
-constexpr unsigned patch_channels(const auto& plan, int i, unsigned index) {
+constexpr unsigned patch_pixels(unsigned index, bool row_input) {
+  return block(index, true).rows / 8 * (row_input ? 10 : 8);
+}
+
+constexpr unsigned patch_channels(const auto& plan, int i, unsigned index, bool row_input) {
   const auto& op = plan.nodes[i];
   const auto& a = plan.actions[i];
   if (!a.packed_rhs || op.kh != 3 || op.kw != 3 || op.sh != 1 || op.sw != 1 ||
       op.ph != 1 || op.pw != 1 || op.dim(2) % 8)
     return 0;
   const auto channels = plan.width(a.args[0]);
-  if (channels != 128 && channels != 256) return 0;
-  return block(index, true).rows * channels * 4 <= 96 * 1024 ? channels : 0;
+  if (channels != 128 && channels != 256 && !(row_input && channels == 512)) return 0;
+  return patch_pixels(index, row_input) * channels * 4 <= 96 * 1024 ? channels : 0;
 }
 
 struct Reads {

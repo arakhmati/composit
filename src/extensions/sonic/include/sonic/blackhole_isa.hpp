@@ -11,10 +11,8 @@ using word = std::uint32_t;
 
 consteval word encode(word opcode, word fields) { return (opcode << 24) | fields; }
 
-consteval word unpacr(bool lhs, bool panel) {
-  // A streamed panel advances the RHS Z and LHS Y counters after each tile.
-  const word mode = panel ? (lhs ? 4 : 1) : 0;
-  return encode(0x42, (word(lhs) << 23) | (mode << 15) | (1 << 7) | (1 << 6) | 1);
+consteval word unpacr(bool lhs, word mode, bool flip = true) {
+  return encode(0x42, (word(lhs) << 23) | (mode << 15) | (1 << 7) | (word(flip) << 6) | 1);
 }
 
 consteval word mvmul(bool broadcast, bool last) {
@@ -82,10 +80,20 @@ consteval auto generate() {
   end();
   for (bool panel : {false, true}) {
     begin(panel ? "bh_unpack_panel" : "bh_unpack_tile");
-    issue("UNPACR RHS", unpacr(false, panel));
-    issue("UNPACR LHS", unpacr(true, panel));
+    // A streamed panel advances the RHS Z and LHS Y counters after each tile.
+    issue("UNPACR RHS", unpacr(false, panel ? 1 : 0));
+    issue("UNPACR LHS", unpacr(true, panel ? 4 : 0));
     end();
   }
+  begin("bh_unpack_rows");
+  issue("UNPACR RHS", unpacr(false, 0));
+  // With YDim=1 the two Z counters step one L1 row and one SrcB row.
+  // Publish the bank to the matrix unit only after all eight rows.
+  for (unsigned row = 0; row < 7; ++row)
+    issue("UNPACR LHS row", unpacr(true, 1 | (1 << 4), false));
+  issue("UNPACR LHS final row", unpacr(true, 0));
+  issue("SETADCZW reset both LHS Z counters", encode(0x54, (2 << 21) | (1 << 2) | 1));
+  end();
   for (bool single : {false, true}) {
     begin(single ? "bh_lhs1" : "bh_lhs8");
     issue("SETADCXX LHS", setadcxx(2, single ? 16 : 8 * 16));

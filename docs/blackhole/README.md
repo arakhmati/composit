@@ -327,13 +327,13 @@ allocations. Each product tries four output block shapes, plus two wider
 panels for eligible packed operands. Stage-local products can also use
 the original worker count, half, or a quarter, rounded up. The launch grid stays
 fixed for barriers and SRAM ownership.
-Sharded products use the full grid. FlashAttention assigns at most one
-worker per query strip and keeps the other cores in the barriers.
+Sharded products use the full grid. FlashAttention can assign a team
+to each eight-row query strip. Idle cores still join the grid barriers.
 K slices and accumulation order stay fixed. The search respects
 `fuse_kernels` and keeps the chosen FlashAttention semantics, including
 the behavior of fully masked rows.
 
-The alternative schedules can reduce work in four ways.
+The planner can reduce data movement and divide work across cores in several ways.
 
 * For an aligned matrix or OHWI filter consumed exclusively as a product
   RHS, C++ selects the physical upload order `[N/16, K, 16]`. Each worker
@@ -341,11 +341,20 @@ The alternative schedules can reduce work in four ways.
   lists the chosen inputs. The host packs frozen weights once and repacks
   mutable inputs at each invocation. A requested output or a reader that
   needs the ordinary layout prevents packing.
-* For 3×3 stride-one convolutions with one pixel of padding, 128 or 256
-  input channels and widths divisible by eight, a worker can reuse a
-  strip of eight pixels for all three horizontal taps. The scratch budget
-  for reuse is 96 KiB per worker. The compiler also compares a traversal
-  that keeps 64 columns of a broadcast channel vector in private L1.
+* With a packed RHS, `row_input` lets the Tensix unpacker read eight
+  strided input rows directly. This removes the scalar copy into tile
+  order. The first K slice writes an 8×16 result directly to the
+  accumulator. The model charges for the extra unpack instructions,
+  configuration changes, padding and subsequent FP32 additions.
+* For 3×3 stride-one convolutions with one pixel of padding and widths
+  divisible by eight, a worker can cache eight pixels plus their two
+  neighbors. All three horizontal taps share the same data. This path
+  supports 128, 256 or 512 input channels within a 96 KiB scratch limit.
+* Broadcast channel vectors can use 16, 32 or 64 columns per worker
+  for SRAM outputs. For DRAM destinations the planner keeps 64-column
+  tiles to avoid short writes. Distributed GroupNorm can retain centered
+  values between variance and normalization when the largest worker
+  slice fits in 64 KiB.
 * For evenly distributed activations whose readers agree on the row
   partition, each rank can reserve just its own band plus enough halo
   rows on both sides for all readers. The report records `band_bytes`
@@ -356,6 +365,14 @@ The alternative schedules can reduce work in four ways.
   in two sweeps of the chain. Each band crosses each edge once. The
   report charges this all-gather to the producer. Sharding a head can
   still add traffic compared with running the head on one chip.
+* For unmasked single-head attention with evenly split query strips
+  and a value width divisible by 16, a producer computes scores and
+  online softmax. It sends alternating packets of weights and rescaling
+  factors to `value_workers` peers on the same chip. Each peer applies
+  those weights to disjoint value columns in key order. The planner
+  charges for the busiest role, pipeline fill and drain, packet traffic
+  and a grid barrier per key block. Zero peers selects the original
+  one-worker traversal.
 
 The compiler excludes plans that fail allocation. Firmware size becomes
 known at link time. If the selected image exceeds L1, Sonic excludes that
@@ -437,28 +454,31 @@ program. Exact scores can vary with tensor placement in the DRAM banks.
 
 | Model | Selected policy | Active chips | Baseline cycles | Tuned cycles | Tile MMAs |
 | --- | --- | ---: | ---: | ---: | ---: |
-| BERT | `single_stage` | 1 | 11,674,838 | 2,779,656 | 5,455,872 |
-| BERT QA | `single_stage` | 1 | 11,685,160 | 2,787,300 | 5,456,640 |
-| ResNet-50 | `single_stage` | 1 | 8,649,994 | 1,863,898 | 2,072,704 |
-| VAE decoder | `shard_flash` | 32 | 40,802,563 | 14,197,858 | 615,825,408 |
+| BERT | `single_stage` | 1 | 11,674,838 | 2,329,384 | 5,455,872 |
+| BERT QA | `single_stage` | 1 | 11,685,160 | 2,337,028 | 5,456,640 |
+| ResNet-50 | `single_stage` | 1 | 8,651,274 | 1,453,902 | 2,072,704 |
+| VAE decoder | `shard_flash` | 32 | 40,802,563 | 11,527,235 | 615,825,408 |
 
 The first three programs avoided inter-chip transfers. The VAE kept
 219 of 221 operations distributed. For 4,096 queries, each chip uses
-16 workers for FlashAttention. Each worker computes eight query rows
-across the full key sequence.
+16 FlashAttention teams of one producer and seven value workers. This
+raises participation from 16 to 128 workers per chip and halves the
+busiest worker's tile count from 16,384 to 8,192. The attention score
+falls from 1,507,840 to 395,008 cycles including the extra NoC traffic
+and 256 grid barriers per chip.
 
 A host functional check ran the complete VAE program across 4,160
 logical workers using synthetic weights, truncated TF32 operands and
 FP32 fused multiply-add. The output matched the previous tuned program
 bit for bit, with 0.437% relative L2 error against PyTorch. Total DRAM
-traffic fell from 200.42 to 6.34 GB. Sharding attention raised Ethernet
-wire traffic from 990,348,128 to 1,076,504,544 bytes (+8.70%).
+traffic stayed at 6.34 GB. The value workers communicate within each
+chip, leaving the Ethernet transfer schedule unchanged.
 
-A separate transport-only check on stock 32-chip TTSim matched the
+An earlier transport-only check on stock 32-chip TTSim matched the
 predicted 1,074,216,960 payload bytes and 1,076,504,544 wire bytes on
 all 62 directed links. The probe ran one controller per chip and skipped
 tensor arithmetic. It used the same 5,890 ordered transfers as the
-final kernels, whose wider panels shift scratch addresses by 6 KiB.
+current kernels.
 Hardware timing is still needed to verify a speedup.
 
 #### Comparing the model with a roofline
@@ -499,24 +519,23 @@ that idealized roofline.
 
 At an **illustrative 1 GHz**, one model cycle is 1 ns. The raw system
 floor uses all 32 chips. The placed floor uses the chosen placement.
-The previous column uses the tuned schedules from [efa765a](https://github.com/arakhmati/composit/commit/efa765ac38ae401563ba3e0f544c2db3c19732f8)
+The previous column uses the tuned schedules from [5b95ef7](https://github.com/arakhmati/composit/commit/5b95ef703600f16b12604e7b936b93919bffe58b)
 with the same shapes and rates.
 
 | Model | FLOP/byte | Raw floor (µs) | Placed floor (ms) | Previous (ms) | New estimate (ms) | Estimate / placed floor |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| BERT | 64.85 | 28.04 | 0.916 | 10.557 | 2.780 | 3.04× |
-| BERT QA | 64.93 | 28.01 | 0.915 | 10.564 | 2.787 | 3.05× |
-| ResNet-50 | 78.11 | 8.85 | 0.395 | 4.831 | 1.864 | 4.72× |
-| VAE decoder | 397.99 | 2,368.56 | 2.674 | 37.902 | 14.198 | 5.31× |
+| BERT | 65.15 | 27.91 | 0.911 | 2.780 | 2.329 | 2.56× |
+| BERT QA | 65.24 | 27.88 | 0.911 | 2.787 | 2.337 | 2.56× |
+| ResNet-50 | 79.44 | 8.70 | 0.390 | 1.864 | 1.454 | 3.73× |
+| VAE decoder | 397.99 | 2,368.56 | 2.445 | 14.198 | 11.527 | 4.71× |
 
 The raw floor ignores dependencies, placement and Ethernet. It is
-especially optimistic for a single-chip schedule. In the VAE, reducing
-DRAM traffic moves the raw roofline from the bandwidth limit to the
-compute limit. Its placed floor drops from 17.350 to 2.674 ms. The
-estimated gap above that floor shrinks from 20.551 to 11.523 ms even
-though the ratio grows. The largest contributions to the remaining gap are
-scalar work (8.195 ms), Ethernet (1.378 ms), synchronization (1.185 ms),
-NoC (0.632 ms) and uneven load (0.133 ms).
+especially optimistic for a single-chip schedule. The VAE's raw floor
+stayed fixed while the extra attention workers lowered its placed floor
+from 2.674 to 2.445 ms. The estimated gap above that floor shrank from
+11.523 to 9.082 ms. Scalar work accounts for 5.588 ms of the remaining
+gap, followed by Ethernet (1.378 ms), synchronization (1.251 ms),
+NoC (0.634 ms) and uneven load (0.232 ms).
 
 ### Model zoo checks
 
@@ -535,7 +554,7 @@ to DRAM.
 
 ```bash
 python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{attention,ops,pipeline,sharding,spatial,zoo}.py
-python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{tuning,packing,patch,bias_tiles,flash_sharding}.py
+python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{isa,tuning,packing,patch,bias_tiles,flash_sharding,flash_teams}.py
 ```
 
 ## Profile Sonic on stock TTSim

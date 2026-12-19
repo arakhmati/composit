@@ -16,10 +16,12 @@ struct Action {
   bool flash{}, divide{}, transpose_key{}, causal{};
   unsigned stage{}, readers{}, address{}, workers{1};
   bool split{}, distributed{};  // Compute on all ranks, keep the result in slices.
+  unsigned value_workers{};  // Cooperating V workers per eight Flash queries.
   unsigned groups{};  // Nonzero for spatial GroupNorm, before the affine transform.
   int load_before{-1};
   unsigned blocking{};  // Index into the product kernel block shapes.
-  bool packed_rhs{}, bias_tiles{};
+  bool packed_rhs{}, row_input{};
+  unsigned bias_columns{};
   unsigned band_bytes{};  // Rank-relative SRAM origin for distributed intermediates.
   unsigned preload{};  // DRAM source for a shared SRAM input, plus one.
 };
@@ -49,6 +51,7 @@ struct Graph {
   static constexpr std::size_t capacity = Limit > 524288 ?
       std::min<std::size_t>(1048576, (Limit - 524288) & ~4095uz) : 0;
   unsigned workers[Chips]{};
+  unsigned norm_capacity{};  // Values per worker for a fully resident GroupNorm.
   std::size_t dram_bytes{}, sram_bytes{}, cached_input_bytes{};
 
   constexpr unsigned parallelism(int i) const {
@@ -730,8 +733,21 @@ struct Graph {
       a.args[1] = k.input();
       a.transpose_key = true;
     }
-    if constexpr (Chips == 32 && Model.fused)
-      if (shard && policy != Policy::separate_norm) for (int i = 0; i < size; ++i) group_norm(i);
+    if constexpr (Chips == 32 && Model.fused) {
+      if (shard && policy != Policy::separate_norm) for (int i = 0; i < size; ++i) {
+        group_norm(i);
+        const unsigned groups = actions[i].groups;
+        if (!groups || policy == Policy::baseline) continue;
+        // The first rank and first worker get the longest intervals.
+        // Round to the same whole cache-line group runs as GroupNorm.
+        const unsigned w = width(i), unit = w % 8 ? 4 : w % 16 ? 2 : 1;
+        const unsigned runs = row_cut(i, 1) * groups / unit;
+        norm_capacity = std::max(norm_capacity, ((runs + cores - 1) / cores) * unit * w);
+      }
+      // Share one specialization across layers. Stream large groups if
+      // keeping all centered values would need over 64 KiB per worker.
+      if (norm_capacity > 16384) norm_capacity = 0;
+    }
     for (bool erased : skip) length += !erased;
     stages = policy == Policy::single_stage ? 1 : std::max(1u, std::min(Chips, length));
     // More than one stage shares a firmware image. Its stage ID selects a

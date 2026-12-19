@@ -78,9 +78,9 @@ def test_incompatible_consumers_keep_plain_inputs(tmp_path):
         np.testing.assert_array_equal(actual, expected, strict=True)
 
 
-def test_wide_packed_panels(tmp_path):
-    # Each worker owns eight adjacent output tiles. Both projections
-    # use the same matrix so the planner can keep it in SRAM.
+def test_row_unpack_and_direct_first_slice(tmp_path):
+    # Each worker owns eight output tiles. With K=32 there is one call
+    # per output tile, two depth tiles and no FP32 slice merge.
     rng = np.random.default_rng(144)
     x = rng.integers(-2, 3, size=(120, 32)).astype(np.float32)
     weight = rng.integers(-2, 3, size=(32, 1024)).astype(np.float32)
@@ -88,7 +88,24 @@ def test_wide_packed_panels(tmp_path):
     run = _compile(tmp_path, inputs @ matrix, cnp.nn.relu(inputs) @ matrix)
     products = [op for op in run.plan["performance"]["operations"] if op["method"] == "projection"]
     assert len(products) == 2
-    assert all(op["block"] == [8, 128, 256] and op["workers"] == 120 for op in products)
+    for op in products:
+        assert op["row_input"] and op["workers"] == 120
+        assert op["scalar_ops"] == 8 * (12 + 2 * 8)
+        assert op["mma"] == 120 * 8 * 2
     first, second = run()
     np.testing.assert_array_equal(first, x @ weight)
     np.testing.assert_array_equal(second, np.maximum(x, 0) @ weight)
+
+
+def test_row_unpack_uses_the_same_k_slice_boundaries(tmp_path):
+    # Three K slices, a partial row strip and two neighboring matrix
+    # heads. Fractional values detect unintended reassociation of sums.
+    rng = np.random.default_rng(145)
+    x = cnp.asarray(rng.standard_normal((2, 13, 528), dtype=np.float32))
+    y = cnp.asarray(rng.standard_normal((528, 48), dtype=np.float32))
+    output = x @ y
+    tuned = _compile(tmp_path / "tuned", output)
+    baseline = mosaic.compile(output, output_path=tmp_path / "baseline", backend="sonic", target="blackhole")
+    (op,) = tuned.plan["performance"]["operations"]
+    assert op["row_input"] and not baseline.plan["performance"]["operations"][0]["row_input"]
+    np.testing.assert_array_equal(tuned(), baseline())

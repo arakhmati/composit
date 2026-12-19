@@ -7,4 +7,8 @@ namespace sonic::blackhole {
 // The result is a single [8, 16] block. Align buffers to 64 bytes.
 extern "C" void bh_tile(const float* lhs, const float* rhs, float* out, unsigned tiles);
 
+// The same product with the LHS already in eight row-major L1 rows.
+// pitch is the row stride in floats (a multiple of 16, at least tiles * 16).
+extern "C" void bh_tile_rows(const float* lhs, const float* rhs, float* out, unsigned tiles, unsigned pitch);
+
 }  // namespace sonic::blackhole

@@ -50,10 +50,14 @@ class Emitter {
       if (task.packed_rhs) {
         type += ",true";
         field += "_packed";
-        const auto channels = image ? blocking::patch_channels(Plan, i, task.blocking) : 0;
-        if (channels) {
+        const auto channels = image ? blocking::patch_channels(Plan, i, task.blocking, task.row_input) : 0;
+        if (image && (channels || task.row_input)) {
           type += "," + std::to_string(channels);
-          field += "_patch" + std::to_string(channels);
+          if (channels) field += "_patch" + std::to_string(channels);
+        }
+        if (task.row_input) {
+          type += ",true";
+          field += "_rows";
         }
       }
       type += ">";
@@ -117,7 +121,8 @@ class Emitter {
       const auto keys = nodes[v].dim(nodes[v].rank() - 2);
       const auto kind = "Flash<" + std::to_string(rows) + "," + std::to_string(keys) + "," +
                         std::to_string(depth) + "," + std::to_string(width) + "," +
-                        std::to_string(!task.transpose_key) + "," + std::to_string(task.causal) + ">";
+                        std::to_string(!task.transpose_key) + "," + std::to_string(task.causal) +
+                        (task.value_workers ? "," + std::to_string(task.value_workers) : "") + ">";
       const auto field = "attention_" + std::to_string(i);
       scratch.insert(kind + " " + field);
       code << "io.bias=" << head_address(mask, shape) << ";\n";
@@ -125,13 +130,17 @@ class Emitter {
         const auto dm = strides(nodes[mask], rank);
         code << "io.row_stride=" << dm[rank - 2] << "; io.col_stride=" << dm.back() << ";\n";
       }
-      code << "work." << field << ".run(io," << lhs << "," << rhs << "," << head_address(v, shape)
+      code << "work." << field << (task.value_workers ? ".run_team(io," : ".run(io,") << lhs << "," << rhs << "," << head_address(v, shape)
            << "," << out << ",";
       if (scale == -1) code << "1.0f";
       else {
         if (task.divide) code << "Elementwise::divide(1.0f,";
         code << "io.get(" << address(scale) << ")";
         if (task.divide) code << ")";
+      }
+      if (task.value_workers) {
+        code << ",state.grid,first,last);\n}\n";
+        return;
       }
     } else {
       code << product(i) << ".run(io," << lhs << "," << rhs << "," << out << ","
@@ -154,7 +163,8 @@ class Emitter {
     const Shape shape(node.shape.begin(), node.shape.end());
     code << "io.invalidate();\n";
     if (task.groups) {
-      scratch.insert("GroupNorm norm");
+      scratch.insert(Plan.norm_capacity ? "GroupNormBlock<" + std::to_string(Plan.norm_capacity) + "> norm"
+                                        : "GroupNorm norm");
       code << "work.norm.run(io,state.grid,routes,state.stage,tx,rx," << a << "," << out
            << ",io.get(" << b << "),first,last," << Plan.volumes[i] / Plan.row_width(i)
            << "," << task.groups << "," << shape.back() << ");\n";
@@ -196,9 +206,9 @@ class Emitter {
              << Plan.volumes[i] << "," << rank << "," << dimensions(shape) << "," << dimensions(keep)
              << "," << Plan.volumes[first] / Plan.volumes[i] << "," << reduced.size() << ","
              << dimensions(reduced) << "," << dimensions(stride);
-      } else if (task.bias_tiles) {
+      } else if (task.bias_columns) {
         code << "work.element.bias_tiles<Op(" << int(node.kind) << ")," << shape.back() << ","
-             << task.workers << ">(io," << a << "," << b << "," << out << ","
+             << task.workers << "," << task.bias_columns << ">(io," << a << "," << b << "," << out << ","
              << Plan.volumes[i] / shape.back() << ",index);\n";
         return;
       } else {
@@ -288,9 +298,11 @@ class Emitter {
         exchange(src, Plan.direct(src) ? Plan.home(src) : op.stage, spans, false);
       }
     }
-    if (op.workers < Plan.cores) code << "if(index<" << op.workers << "){\n";
+    // Flash teams use grid-wide barriers between score packets.
+    const bool partial = op.workers < Plan.cores && !op.value_workers;
+    if (partial) code << "if(index<" << op.workers << "){\n";
     command(i);
-    if (op.workers < Plan.cores) code << "}\n";
+    if (partial) code << "}\n";
     code << "state.grid.barrier();\n";
     if (Plan.all_gather(i)) {
       code << "if(!index) pipeline::all_gather(io,routes,state.stage," << address(i) << ","
@@ -306,6 +318,8 @@ class Emitter {
     if (Plan.collective)
       out << "#include \"blackhole_shard.hpp\"\n#include \"blackhole_halo.hpp\"\n"
              "#include \"blackhole_group_norm.hpp\"\n";
+    if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.row_input; }))
+      out << "asm(\".equ SONIC_ROW_INPUT, 1\");\n";
     out << "namespace sonic::blackhole {\n";
     if (Plan.stages > 1) {
       out << "[[gnu::used,gnu::section(\".routes\")]] constexpr pipeline::Edge routes[]={\n";

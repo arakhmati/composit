@@ -141,3 +141,31 @@ def test_galaxy_interpolate_split_rows(tmp_path):
     run = mosaic.compile(result, backend="sonic", target="galaxy", output_path=tmp_path)
     assert _placement(run, "convolution") == [32]
     assert run.plan["op_chips"][-1] == 1
+
+
+def test_resident_group_norm(tmp_path):
+    # 272 pixels per rank and 1,088 runs of 16 elements. The first
+    # worker needs space for nine runs because the grid has 130 cores.
+    image = np.random.default_rng(83).standard_normal((1, 128, 68, 64), dtype=np.float32)
+    grouped = cnp.reshape(cnp.asarray(image), (1, 128, 68, 16, 4))
+    centered = grouped - cnp.mean(grouped, axis=(1, 2, 4), keepdims=True)
+    variance = cnp.mean(cnp.square(centered), axis=(1, 2, 4), keepdims=True)
+    output = cnp.reshape(centered / cnp.sqrt(variance + 1e-6), image.shape)
+    run = mosaic.compile(
+        output,
+        backend="sonic",
+        target="galaxy",
+        output_path=tmp_path,
+        autotune=True,
+        performance_model={"scalar_cycles": 64},
+    )
+    p = run.plan["performance"]
+    (norm,) = p["operations"]
+    assert norm["method"] == "group_norm" and norm["centered_cache_bytes"] == 9 * 16 * 4
+    assert norm["scalar_ops"] == (5 * image.size + 4159) // 4160
+    assert p["estimated_cycles"] < p["baseline_cycles"]
+    if os.getenv("COMPOSIT_BLACKHOLE_X32_SIMULATOR"):
+        path = tmp_path / "centered.json"
+        np.testing.assert_allclose(run(profile_path=path), cnp.evaluate(output), rtol=3e-3, atol=5e-3)
+        stats = json.loads(path.read_text())["totals"]
+        assert stats["ethernet_payload_bytes"] == 4 * 31 * 16 * 4

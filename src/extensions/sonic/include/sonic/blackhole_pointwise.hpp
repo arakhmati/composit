@@ -111,9 +111,7 @@ struct Elementwise {
 
   // A team covers one row in contiguous column tiles. Keep each worker's
   // slice of the channel vector in private L1 for every row in its band.
-  static constexpr unsigned bias_columns = 64;
-
-  template <Op op, unsigned width, unsigned workers, class IO>
+  template <Op op, unsigned width, unsigned workers, unsigned bias_columns, class IO>
   void bias_tiles(IO& io, unsigned a, unsigned b, unsigned out, unsigned rows, unsigned index) {
     constexpr unsigned columns = width / bias_columns;
     static_assert(width % bias_columns == 0 && workers % columns == 0);

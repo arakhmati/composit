@@ -14,12 +14,13 @@ struct PatchCache<0> {};
 
 // Keep pixels in NHWC and gather one depth slice of the implicit patch
 // matrix into L1. Filters may be OHWI or uploaded as packed RHS panels.
-template <unsigned Rows, unsigned Columns, bool PackedRHS = false, unsigned CachedChannels = 0>
-struct ImageBlock : BlockedProduct<Rows, Columns, 128, PackedRHS>, PatchCache<Rows * CachedChannels> {
+template <unsigned Rows, unsigned Columns, bool PackedRHS = false, unsigned CachedChannels = 0,
+          bool RowInput = false>
+struct ImageBlock : BlockedProduct<Rows, Columns, 128, PackedRHS, RowInput>, PatchCache<Rows / 8 * (RowInput ? 10 : 8) * CachedChannels> {
   static constexpr unsigned depth = 128;
   static_assert(CachedChannels % depth == 0);
-  using Base = BlockedProduct<Rows, Columns, depth, PackedRHS>;
-  static_assert(sizeof(Base) <= 104 * 1024);
+  using Base = BlockedProduct<Rows, Columns, depth, PackedRHS, RowInput>;
+  static_assert(sizeof(Base) <= 108 * 1024);
   using Base::line;
   using Base::tile;
   using Base::smaller;
@@ -29,7 +30,7 @@ struct ImageBlock : BlockedProduct<Rows, Columns, 128, PackedRHS>, PatchCache<Ro
   // horizontal taps can share a read even for a three-channel input.
   template <class IO>
   void patch(IO& io, unsigned input, unsigned height, unsigned width, unsigned channels,
-             unsigned y, unsigned x, unsigned kw, unsigned start, unsigned count) {
+             unsigned y, unsigned x, unsigned kw, unsigned start, unsigned count, float* dest) {
     const unsigned pitch = kw * channels;
     for (unsigned i = 0; i < count;) {
       const unsigned k = start + i, iy = y + k / pitch, offset = k % pitch;
@@ -38,10 +39,10 @@ struct ImageBlock : BlockedProduct<Rows, Columns, 128, PackedRHS>, PatchCache<Ro
       // Coordinates wrap on the top and left padded edges.
       if (iy < height && ix < width) {
         size = smaller(size, (width - ix) * channels - c);
-        io.read(input + ((iy * width + ix) * channels + c) * 4, line + i, size * 4);
+        io.read(input + ((iy * width + ix) * channels + c) * 4, dest + i, size * 4);
       } else {
         if (iy < height) size = smaller(size, channels - c);
-        for (unsigned j = 0; j < size; ++j) line[i + j] = 0;
+        for (unsigned j = 0; j < size; ++j) dest[i + j] = 0;
       }
       i += size;
     }
@@ -53,10 +54,27 @@ struct ImageBlock : BlockedProduct<Rows, Columns, 128, PackedRHS>, PatchCache<Ro
                    unsigned oc, unsigned kh, unsigned kw, unsigned sh, unsigned sw, unsigned ph, unsigned pw,
                    unsigned index = 0, unsigned cores = 1,
                    unsigned first = 0, unsigned pixels = ~0u) {
-    auto load = [&](unsigned pixel, unsigned start, unsigned count, unsigned r) {
+    auto load = [&](unsigned pixel, unsigned start, unsigned count, unsigned r, float* dest) {
       pixel += first;
       const unsigned base = input + (pixel / (oh * ow)) * height * width * channels * 4;
-      if constexpr (CachedChannels) {
+      if constexpr (CachedChannels && RowInput) {
+        // Only complete, row-aligned strips use this path. One read of
+        // the centers and available halos serves three horizontal taps.
+        const unsigned tap = start / CachedChannels;
+        auto* window = this->centers + (r / 8) * 10 * CachedChannels;
+        if (start % (3 * CachedChannels) == 0) {
+          const unsigned y = pixel / width % height + tap / 3 - 1;
+          const unsigned x = pixel % width;
+          const unsigned left = x == 0, right = x + 8 == width;
+          const unsigned begin = y < height ? left * CachedChannels : 0;
+          const unsigned end = y < height ? (10 - right) * CachedChannels : 0;
+          for (unsigned j = 0; j < begin; ++j) window[j] = 0;
+          if (end) io.read(base + (y * width + x + left - 1) * CachedChannels * 4,
+                           window + begin, (end - begin) * 4);
+          for (unsigned j = end; j < 10 * CachedChannels; ++j) window[j] = 0;
+        }
+        return window + (tap % 3) * CachedChannels + start % CachedChannels;
+      } else if constexpr (CachedChannels) {
         // For a unit-stride 3x3 filter, eight output pixels reuse the same
         // eight center pixels across all three horizontal taps. Read them
         // once at the start of each kernel row, preserving the K order.
@@ -72,11 +90,12 @@ struct ImageBlock : BlockedProduct<Rows, Columns, 128, PackedRHS>, PatchCache<Ro
         // The two outer halo pixels and padded rows use the ordinary gather.
       }
       patch(io, base, height, width, channels, pixel / ow % oh * sh - ph, pixel % ow * sw - pw,
-            kw, start, count);
-      return line;
+            kw, start, count, dest);
+      return dest;
     };
-    this->template multiply<true>(io, load, weight, output + first * oc * 4,
-                                  smaller(pixels, batch * oh * ow - first), kh * kw * channels, oc, index, cores);
+    this->template multiply<true, RowInput ? CachedChannels : 0>(
+        io, load, weight, output + first * oc * 4, smaller(pixels, batch * oh * ow - first),
+        kh * kw * channels, oc, index, cores);
   }
 
   template <class IO>

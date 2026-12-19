@@ -24,7 +24,7 @@ def _compile(path, image, filters, limit):
 
 
 @pytest.mark.skipif(not os.environ.get("TT_METAL_SIMULATOR"), reason="requires stock Blackhole TTSim")
-@pytest.mark.parametrize("width,channels", [(8, 128), (16, 256), (9, 128)])
+@pytest.mark.parametrize("width,channels", [(8, 128), (16, 256), (16, 512), (9, 128)])
 def test_horizontal_patch_reads(tmp_path, width, channels):
     rng = np.random.default_rng(30)
     image = rng.integers(-2, 3, size=(1, 3, width, channels)).astype(np.float32)
@@ -42,7 +42,12 @@ def test_horizontal_patch_reads(tmp_path, width, channels):
     aligned = width % 8 == 0
     pixels = width + 2 * (width // 8 - 1) if aligned else 3 * width - 2
     reads = 7 * pixels * channels * 4 + op["workers"] * filters.nbytes
-    assert op["patch_cache_bytes"] == (op["block"][0] * channels * 4 if aligned else 0)
+    # Strided unpack consumes the same ten-pixel window in place for
+    # all three taps. A tile-packed gather only caches its eight centers.
+    cached = (op["block"][0] // 8) * (10 if op["row_input"] else 8)
+    assert op["patch_cache_bytes"] == (cached * channels * 4 if aligned else 0)
+    if aligned:
+        assert op["row_input"]
     assert op["patch_cache_bytes"] <= 96 * 1024
     totals = json.loads(profile.read_text())["totals"]
     assert totals["dram_read_bytes"] == op["dram_read_bytes"] == reads

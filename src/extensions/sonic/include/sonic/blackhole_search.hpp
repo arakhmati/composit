@@ -74,7 +74,8 @@ struct Candidate {
         if (a.flash) flash_cost(winner, plan, i);
         else other_cost(winner, plan, i);
         winner.finish(t, a.workers, chips, rates);
-        if (policy != Policy::baseline && !a.flash) try_bias_tiles(winner, initial, plan, i, t, rates);
+        if (a.flash && a.split) try_flash_teams(winner, plan, i, t, rates, levels);
+        if (policy != Policy::baseline && !a.flash) try_pointwise(winner, initial, plan, i, t, rates);
       } else {
         const auto original = a.workers;
         const unsigned blocks = policy == Policy::baseline ? 1 :
@@ -82,15 +83,18 @@ struct Candidate {
         unsigned trials = 0;
         for (unsigned w = original; ; w = (w + 1) / 2) {
           for (unsigned b = 0; b < blocks; ++b) {
-            auto trial = initial;
-            product_cost(trial, plan, i, w, b);
-            trial.finish(t, w, chips, rates);
-            if (!trials || trial.estimated_cycles < winner.estimated_cycles) {
-              winner = trial;
-              a.workers = w;
-              a.blocking = b;
+            for (unsigned mode = 0; mode <= unsigned(a.packed_rhs); ++mode) {
+              auto trial = initial;
+              product_cost(trial, plan, i, w, b, mode != 0);
+              trial.finish(t, w, chips, rates);
+              if (!trials || trial.estimated_cycles < winner.estimated_cycles) {
+                winner = trial;
+                a.workers = w;
+                a.blocking = b;
+                a.row_input = mode != 0;
+              }
+              ++trials;
             }
-            ++trials;
           }
           // Collectives have a fixed grid and barrier participation.
           if (policy == Policy::baseline || a.split || w <= (original + 3) / 4) break;
@@ -206,14 +210,19 @@ struct Search {
           << ",\"chips\":" << plan.shard_count(i) << ",\"stage\":" << a.stage
           << ",\"grid_workers\":" << op.grid << ",\"alternatives\":" << op.alternatives << ",\"idle_mma_slots\":" << op.idle_mma_slots;
       out << ",\"band_bytes\":" << a.band_bytes
-          << ",\"bias_tiles\":" << (a.bias_tiles ? "true" : "false");
+          << ",\"bias_tiles\":" << (a.bias_columns ? "true" : "false");
+      if (a.bias_columns) out << ",\"bias_columns\":" << a.bias_columns;
+      if (a.groups) out << ",\"centered_cache_bytes\":" << plan.norm_capacity * 4;
       const auto kind = plan.nodes[i].kind;
+      if (a.flash) out << ",\"value_workers\":" << a.value_workers;
       if (!a.flash && (kind == Op::matmul || kind == Op::convolution)) {
         out << ",\"packed_rhs\":" << (a.packed_rhs ? "true" : "false");
+        out << ",\"row_input\":" << (a.row_input ? "true" : "false");
         const auto b = blocking::block(a.blocking, kind == Op::convolution);
         out << ",\"block\":[" << b.rows << "," << b.columns << "," << b.depth << "]";
         if (kind == Op::convolution)
-          out << ",\"patch_cache_bytes\":" << b.rows * blocking::patch_channels(plan, i, a.blocking) * 4;
+          out << ",\"patch_cache_bytes\":" << blocking::patch_pixels(a.blocking, a.row_input)
+              * blocking::patch_channels(plan, i, a.blocking, a.row_input) * 4;
       }
       out << ",";
       write_cost(out, op);

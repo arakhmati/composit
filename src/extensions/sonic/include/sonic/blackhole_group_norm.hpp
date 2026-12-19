@@ -8,8 +8,9 @@ namespace sonic::blackhole {
 
 // Single-image NHWC group normalization. Each worker owns complete channel
 // groups within its chip's pixel band. Only group statistics cross links.
-struct alignas(64) GroupNorm {
-  static constexpr unsigned capacity = 8192, max_groups = 64;
+template <unsigned Resident>
+struct alignas(64) GroupNormBlock {
+  static constexpr unsigned capacity = Resident ? Resident : 8192, max_groups = 64;
   float data[capacity], mean[max_groups], variance[max_groups], other[max_groups];
 
   // Reduce from both ends of the chain to the middle, then return the
@@ -92,8 +93,9 @@ struct alignas(64) GroupNorm {
     const unsigned count = unit * (share + (team.index < extra));
     const float scale = reciprocal(static_cast<float>(pixels * width));
 
-    // Cache up to 32 KiB across the three traversals. For larger bands
-    // keep a prefix resident and stream the overflow through the tail.
+    // With a fully resident band, save centered values as we compute
+    // variance. The last pass then performs just one multiply per value.
+    // The streaming path instead keeps a prefix and rereads the tail.
     const unsigned chunk = capacity / 4 / (unit * width) * unit;
     const unsigned held = count * width <= capacity ? count : 3 * chunk;
     for (unsigned pass = 0; pass < 3; ++pass) {
@@ -110,7 +112,8 @@ struct alignas(64) GroupNorm {
         for (unsigned j = 0; j < n; ++j) {
           float* x = line + j * width;
           if (pass == 2) {
-            for (unsigned d = 0; d < width; ++d) x[d] = (x[d] - mean[group]) * variance[group];
+            for (unsigned d = 0; d < width; ++d)
+              x[d] = (Resident ? x[d] : x[d] - mean[group]) * variance[group];
           } else {
             float sum = 0;
             for (unsigned d = 0; d < width; ++d) {
@@ -118,6 +121,7 @@ struct alignas(64) GroupNorm {
               else {
                 const float delta = x[d] - mean[group];
                 sum += delta * delta;
+                if constexpr (Resident) x[d] = delta;
               }
             }
             sums[group] += sum;
@@ -136,4 +140,6 @@ struct alignas(64) GroupNorm {
     }
   }
 };
+
+using GroupNorm = GroupNormBlock<0>;
 }  // namespace sonic::blackhole

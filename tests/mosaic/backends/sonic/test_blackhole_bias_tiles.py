@@ -17,8 +17,8 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_tiled_channel_vectors(tmp_path):
-    # 116 scheduled lanes fit nine complete teams of 12. The last team
-    # handles one fewer row, and eight lanes participate only in barriers.
+    # Each team owns a whole row of tiles. An uneven final team gets
+    # fewer rows, and unused lanes participate only in barriers.
     rng = np.random.default_rng(17)
     x = rng.integers(-8, 9, size=(1, 77, 768)).astype(np.float32)
     a, b, c, d = (rng.integers(1, 9, size=768).astype(np.float32) for _ in range(4))
@@ -29,12 +29,22 @@ def test_tiled_channel_vectors(tmp_path):
         p = run.plan["performance"]
         assert len(p["operations"]) == 4
         assert all(op["bias_tiles"] == tune for op in p["operations"])
-        if tune:
-            for op in p["operations"]:
-                assert op["alternatives"] == 2
-                assert op["workers"] == 108 and op["grid_workers"] == 116
-                assert op["scalar_ops"] == 9 * 64
-        assert p["dram_read_bytes"] == x.nbytes + 4 * a.nbytes * (9 if tune else 77)
+        reads = x.nbytes
+        for op in p["operations"]:
+            teams = 77
+            if tune:
+                tile = op["bias_columns"]
+                assert tile in (16, 32, 64)
+                columns = 768 // tile
+                teams = 116 // columns
+                if op["dram_write_bytes"]:
+                    assert tile == 64 and op["alternatives"] == 2
+                else:
+                    assert op["alternatives"] == 4
+                assert op["workers"] == teams * columns and op["grid_workers"] == 116
+                assert op["scalar_ops"] == ((77 + teams - 1) // teams) * tile
+            reads += a.nbytes * teams
+        assert p["dram_read_bytes"] == reads
         assert p["dram_write_bytes"] == x.nbytes
         if os.getenv("TT_METAL_SIMULATOR"):
             path = tmp_path / f"bias-{tune}.json"
@@ -48,6 +58,25 @@ def test_tiled_channel_vectors(tmp_path):
     base = compile_and_check(False)
     tuned = compile_and_check(True)
     assert tuned["estimated_cycles"] < tuned["baseline_cycles"] == base["estimated_cycles"]
+    assert tuned["dram_read_bytes"] < x.nbytes + 4 * a.nbytes * 9  # Previous 64-column traversal.
+
+
+def test_small_vectors_share_the_launch_grid(tmp_path):
+    rng = np.random.default_rng(18)
+    x = rng.standard_normal((77, 768), dtype=np.float32)
+    v = rng.uniform(0, 2, 768).astype(np.float32)
+    y = cnp.nn.relu(cnp.asarray(x)) + cnp.sqrt(cnp.asarray(v) + 1.0)
+    run = mosaic.compile(y, output_path=tmp_path, backend="sonic", target="blackhole", autotune=True)
+    p = run.plan["performance"]
+    vectors = [op for op in p["operations"] if op["alternatives"] == 2]
+    assert [op["workers"] for op in vectors] == [32, 48]
+    assert [op["scalar_ops"] for op in vectors] == [32, 16]
+    assert p["dram_read_bytes"] == x.nbytes + v.nbytes + 32 * 64  # One scalar cache line per worker.
+    if os.getenv("TT_METAL_SIMULATOR"):
+        path = tmp_path / "vectors.json"
+        result = run(profile_path=path)
+        np.testing.assert_allclose(result, np.maximum(x, 0) + np.sqrt(v + 1.0), rtol=2e-6)
+        assert json.loads(path.read_text())["totals"]["dram_read_bytes"] == p["dram_read_bytes"]
 
 
 def test_bias_tiles_require_trailing_channel_broadcast(tmp_path):
