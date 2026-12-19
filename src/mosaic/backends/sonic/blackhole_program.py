@@ -1,0 +1,277 @@
+"""Compile Sonic's expression table into a single stage-selectable Blackhole program."""
+
+import ctypes as ct
+import json
+from functools import cached_property
+from math import prod
+from types import MappingProxyType
+from uuid import uuid4
+
+import numpy as np
+
+from composit.introspection import class_name
+from composit.numpy.core import Input, get_operands
+from mosaic.backends.x86.passes.evaluate import _embedding_limits
+from mosaic.backends.x86.passes.generate_and_compile import _compile
+
+from . import blackhole_worker, program
+from .blackhole import BlackholeGemm
+from .blackhole_compiler import build
+from .blackhole_performance import cpp_rates
+
+
+def _input_ranges(library, i, stages, size):
+    """Group ranks that need the same slice so the host sends it to the worker once."""
+    readers = library.sonic_readers(i)
+    if readers >> stages:
+        raise ValueError("Invalid Blackhole graph input stage mask")
+    ranges = {}
+    for rank in range(stages):
+        bit = 1 << rank
+        if not readers & bit:
+            continue
+        begin, end = library.sonic_input_begin(i, rank), library.sonic_input_end(i, rank)
+        if not 0 <= begin <= end <= size or begin % 4 or end % 4:
+            raise ValueError("Invalid Blackhole graph input range")
+        if begin != end:
+            ranges[begin, end] = ranges.get((begin, end), 0) | bit
+    return ranges
+
+
+def _output_ranges(library, i, stages, size):
+    """Emit final reads in tensor order. All-zero endpoints designate a single owner."""
+    address = library.sonic_address(i)
+    ends = [library.sonic_output_end(i, rank) for rank in range(stages)]
+    if not any(ends):
+        yield address, library.sonic_stage(i), size
+        return
+    begin = 0
+    for rank, end in enumerate(ends):
+        if not begin <= end <= size or end % 4:
+            raise ValueError("Invalid Blackhole graph output range")
+        if end != begin:
+            yield address + begin, rank, end - begin
+        begin = end
+    if begin != size:
+        raise ValueError("Incomplete Blackhole graph output ranges")
+
+
+def _lower(graph, outputs, frozen, path, chips, reuse, fuse, limit, autotune, performance_model, rejected):
+    table, _, _, inputs, weights, order = program.expressions(graph, outputs, frozen)
+    source = f"""
+#include <sonic/blackhole_emit.hpp>
+#include <sonic/blackhole_search.hpp>
+using sonic::graph::Op;
+using sonic::graph::Packing;
+constexpr sonic::graph::Node expressions[] = {{
+    {table}
+}};
+constexpr sonic::graph::model model(expressions, 1, {int(fuse)}, true);
+// Keep constexpr candidates local to this model. GNU unique template
+// statics would otherwise be shared between separately loaded programs.
+namespace {{
+using Base = sonic::blackhole::Graph<model, {chips}, {int(reuse)}, {limit}ULL>;
+struct Graph : Base {{ using Base::Base; }};
+using Search = sonic::blackhole::Search<Graph, {cpp_rates(performance_model)}, {int(autotune)}, {rejected}u>;
+constexpr auto& plan = Search::best.plan;
+}}
+extern "C" unsigned sonic_next_search() {{ return Search::next_search(); }}
+extern "C" const char* sonic_performance() {{
+    static const auto text = Search::report();
+    return text.c_str();
+}}
+extern "C" const char* sonic_program() {{
+    static const auto text = sonic::blackhole::Emitter<plan>{{}}.generate({chips});
+    return text.c_str();
+}}
+extern "C" unsigned sonic_stages() {{ return plan.stages; }}
+extern "C" unsigned sonic_dram_bytes() {{ return plan.dram_bytes; }}
+extern "C" const char* sonic_method(int i) {{ return plan.method(i); }}
+extern "C" unsigned sonic_sram() {{ return plan.sram_bytes; }}
+extern "C" unsigned sonic_cached_inputs() {{ return plan.cached_input_bytes; }}
+extern "C" unsigned sonic_cores(int i) {{ return plan.workers[i]; }}
+extern "C" unsigned sonic_parallelism(int i) {{ return plan.actions[i].workers; }}
+extern "C" unsigned sonic_shard_count(int i) {{ return plan.shard_count(i); }}
+extern "C" unsigned sonic_input_begin(int i, unsigned rank) {{ return plan.input_begin(i, rank); }}
+extern "C" unsigned sonic_input_end(int i, unsigned rank) {{ return plan.input_end(i, rank); }}
+extern "C" unsigned sonic_output_end(int i, unsigned rank) {{ return plan.output_end(i, rank); }}
+extern "C" unsigned sonic_stage(int i) {{ return plan.actions[i].stage; }}
+extern "C" unsigned sonic_address(int i) {{
+    const auto& action = plan.actions[i];
+    return action.preload ? action.preload - 1 : action.address;
+}}
+extern "C" unsigned sonic_packed_input(int i) {{ return plan.packed_input[i]; }}
+extern "C" unsigned sonic_readers(int i) {{ return plan.actions[i].readers; }}
+"""
+    library = _compile(source, path, backend="sonic")
+    library.sonic_program.restype = library.sonic_method.restype = library.sonic_performance.restype = ct.c_char_p
+    performance = json.loads(library.sonic_performance())
+    performance.update(scope="graph", rates=performance_model, autotune=autotune)
+    for field in ("links", "operations", "candidates"):
+        performance[field] = tuple(performance[field])
+    for name in (
+        "stages",
+        "dram_bytes",
+        "stage",
+        "address",
+        "readers",
+        "cached_inputs",
+        "shard_count",
+        "input_begin",
+        "input_end",
+        "output_end",
+    ):
+        getattr(library, "sonic_" + name).restype = ct.c_uint
+    position = {node: i for i, node in enumerate(order)}
+    methods = tuple(library.sonic_method(i).decode() for i in range(len(order)))
+    # A watchdog bound in simulator steps, not an estimate of hardware cycles.
+    work = sum(prod(graph.nodes[node]["shapes"][0]) for node in order)
+    plan = dict(
+        chips=chips,
+        performance=performance,
+        stages=library.sonic_stages(),
+        methods=methods,
+        dram_bytes=library.sonic_dram_bytes(),
+        max_cycles=1_000_000 + 65536 * work,
+    )
+    plan.update(
+        cores_per_stage=tuple(library.sonic_cores(i) for i in range(plan["stages"])),
+        sram_bytes_per_core=library.sonic_sram(),
+        cached_input_bytes=library.sonic_cached_inputs(),
+        packed_inputs=tuple(i for i in range(len(order)) if library.sonic_packed_input(i)),
+        op_cores=tuple(library.sonic_parallelism(i) for i in range(len(order))),
+        op_chips=tuple(library.sonic_shard_count(i) for i in range(len(order))),
+        op_stages=tuple(library.sonic_stage(i) for i in range(len(order))),
+    )
+
+    # Both FP32 tensors and bounds-checked embedding IDs use one device word.
+    def size(node):
+        return 4 * prod(graph.nodes[node]["shapes"][0])
+
+    uploads = {}
+    for node in inputs + weights:
+        i = position[node]
+        uploads[node] = (
+            library.sonic_address(i),
+            _input_ranges(library, i, plan["stages"], size(node)),
+            i in plan["packed_inputs"],
+        )
+    reads = [span for node in outputs for span in _output_ranges(library, position[node], plan["stages"], size(node))]
+    return library.sonic_program().decode(), plan, uploads, reads, library.sonic_next_search()
+
+
+def compile_program(graph, outputs, frozen, path, limit, reuse, fuse, target, *, autotune, performance_model):
+    chips = {"blackhole": 1, "quietbox": 4, "galaxy": 32}[target]
+    if any(graph.nodes[node]["dtypes"][0] != np.float32 for node in outputs):
+        raise NotImplementedError("Blackhole graph outputs must be float32")
+    # Keep the panel scheduler and the 4 KiB boot image for a standalone
+    # rank-two GEMM. Larger graphs use the same emitted Tensix primitives.
+    if chips == 1 and len(outputs) == 1 and class_name(graph.nodes[outputs[0]]["operation"]) == "matmul":
+        args = [graph.nodes[node] for node, _ in get_operands(graph, outputs[0])]
+        shape = graph.nodes[outputs[0]]["shapes"][0]
+        if all(isinstance(data["operation"], Input) and len(data["shapes"][0]) == 2 for data in args) and (
+            (shape[0] + 7) // 8 * ((shape[1] + 15) // 16) < 120 or limit < 131072
+        ):
+            return BlackholeGemm(
+                graph, outputs, frozen, path, limit, reuse, autotune=autotune, performance_model=performance_model
+            )
+    return BlackholeProgram(graph, outputs, frozen, path, limit, reuse, fuse, chips, autotune, performance_model)
+
+
+class BlackholeProgram:
+    def __init__(self, graph, outputs, frozen, path, limit, reuse, fuse, chips, autotune, performance_model):
+        self._limits = _embedding_limits(graph)
+        path.mkdir(parents=True, exist_ok=True)
+        self.assembly_path = path / f"blackhole_{uuid4().hex}.S"
+        rejected = 0
+        while True:
+            self._source, plan, self._bindings, self._outputs, rejected = _lower(
+                graph, outputs, frozen, path, chips, reuse, fuse, limit, autotune, performance_model, rejected
+            )
+            try:
+                self.firmware, self._layout = self._build(False)
+                self.arena_bytes = self.required_bytes = self._layout["reserved"] + ((len(self.firmware) + 63) & ~63)
+                if self.required_bytes > limit:
+                    raise MemoryError(f"Blackhole firmware and scratch require {self.required_bytes} L1 bytes")
+                break
+            except MemoryError:
+                # Feed the failed policy back to the compile-time search.
+                if not rejected:
+                    raise
+        self.plan = MappingProxyType({**plan, **self._layout, "l1_bytes": self.required_bytes})
+        self._inputs = {key: graph.nodes[key] for key in self._bindings}
+        self._frozen = {key: self._value(key).copy() for key in self._inputs if key in frozen}
+        self._shapes = [tuple(graph.nodes[key]["shapes"][0]) for key in outputs]
+
+    def _build(self, profile):
+        path = self.assembly_path
+        if profile:
+            path = path.with_suffix(".profile.S")
+        src = path.with_suffix(".cpp")
+        src.write_text(self._source)
+        return build(path, src, profile=profile, kernels=("blackhole_tile.inc", "blackhole_vector.inc"), optimize="-Os")
+
+    @cached_property
+    def profile_firmware(self):
+        firmware, layout = self._build(True)
+        if layout != self._layout:
+            raise RuntimeError("Sonic profiling changed the graph layout")
+        return firmware
+
+    def bind(self, arena=None):
+        if arena is not None:
+            raise ValueError("Blackhole SRAM is local to the device")
+        return self
+
+    def _value(self, node):
+        data = self._inputs[node]
+        value = np.asarray(data["operation"]())
+        if value.dtype != data["dtypes"][0] or value.shape != data["shapes"][0]:
+            raise ValueError(f"Blackhole input {node.name} changed shape or dtype")
+        if value.dtype == np.int64:
+            limit = self._limits[node]
+            if np.any(value < 0) or np.any(value >= limit):
+                raise IndexError(f"Embedding index outside [0, {limit}) in {node.name}")
+            return value.astype("<u4", order="C")
+        # C++ selects the upload layout. One physical panel holds all K
+        # rows of 16 output channels. Frozen inputs are converted only once.
+        if self._bindings[node][2]:
+            if value.ndim == 4:  # OHWI filter
+                value = value.reshape(value.shape[0], -1).T
+            k, n = value.shape
+            value = value.reshape(k, n // 16, 16).transpose(1, 0, 2)
+        return np.ascontiguousarray(value, dtype="<f4")
+
+    def _uploads(self):
+        for key, (address, ranges, _) in self._bindings.items():
+            if not ranges:
+                continue
+            value = self._frozen[key] if key in self._frozen else self._value(key)
+            for (begin, end), readers in ranges.items():
+                # _value guarantees contiguous storage, so partial uploads are views.
+                part = value if end - begin == value.nbytes else value.reshape(-1)[begin // 4 : end // 4]
+                yield address + begin, readers, part
+
+    def __call__(self, *, out=None, library=None, profile_path=None):
+        if out is None:
+            outputs = [np.empty(shape, dtype=np.float32) for shape in self._shapes]
+        else:
+            outputs = [out] if isinstance(out, np.ndarray) else list(out)
+            if len(outputs) != len(self._shapes):
+                raise ValueError("Wrong number of Blackhole output buffers")
+            for i, (value, shape) in enumerate(zip(outputs, self._shapes, strict=True)):
+                if (
+                    not isinstance(value, np.ndarray)
+                    or value.shape != shape
+                    or value.dtype != np.float32
+                    or not value.flags.writeable
+                    or not value.flags.c_contiguous
+                ):
+                    raise ValueError(f"Expected a writable, contiguous float32 output of shape {shape}")
+                if any(np.shares_memory(value, other) for other in outputs[:i]):
+                    raise ValueError("Blackhole outputs must not overlap")
+        firmware = self.firmware if profile_path is None else self.profile_firmware
+        blackhole_worker.run(
+            firmware, self.plan, self._uploads(), self._outputs, out=outputs, library=library, profile_path=profile_path
+        )
+        return outputs[0] if len(outputs) == 1 else outputs

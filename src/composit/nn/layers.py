@@ -69,16 +69,29 @@ def batch_norm(input_tensor, mean, var, weight, bias, *, epsilon=1e-5):
     return output
 
 
-def scaled_dot_product_attention(query, key, value):
+@cnp.wrap_as_operation(infer_output=lambda scores: scores)
+def causal_mask(scores):
+    """Mask future keys with upper-left alignment for unequal query and key lengths."""
+    import numpy as np
+
+    return np.where(np.tri(*scores.shape[-2:], dtype=bool), scores, -np.inf)
+
+
+def scaled_dot_product_attention(query, key, value, *, attn_mask=None, is_causal=False, scale=None):
+    """Scaled attention with an optional broadcastable additive mask."""
+
     def hw_transpose_order(shape):
         key_transpose_order = list(range(len((shape))))
         key_transpose_order[-2:] = reversed(key_transpose_order[-2:])
         return tuple(key_transpose_order)
 
-    attn_weight = softmax(
-        (query @ cnp.transpose(key, hw_transpose_order(key.shape)) / (query.shape[-1] ** 0.5)), axis=-1
-    )
-    return attn_weight @ value
+    scores = query @ cnp.transpose(key, hw_transpose_order(key.shape))
+    scores = scores / (query.shape[-1] ** 0.5) if scale is None else scores * scale
+    if attn_mask is not None:
+        scores = scores + attn_mask
+    if is_causal:
+        scores = causal_mask(scores)
+    return softmax(scores, axis=-1) @ value
 
 
 def multi_head_attention(
@@ -225,6 +238,7 @@ __all__ = [
     "batch_norm",
     # NLP
     "multi_head_attention",
+    "scaled_dot_product_attention",
     "feedforward",
     # CNN
     "resnet_module",

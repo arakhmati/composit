@@ -1,0 +1,74 @@
+
+# Compute one 8x16 result tile from L1. The caller counts completed
+# tiles once per projection. a3 is the positive number of K tiles.
+.section .text
+.option norvc
+.global bh_tile
+.type bh_tile, @function
+bh_tile:
+    li t0, 0xffef0000
+    li t1, 0xffe00000
+    bh_zero
+.Ltile_depth:
+    bh_matmul a0, a1, 0
+    addi a0, a0, 512
+    addi a1, a1, 1024
+    addi a3, a3, -1
+    bnez a3, .Ltile_depth
+    bh_pack_reg a2
+    ret
+.size bh_tile, .-bh_tile
+
+.ifdef SONIC_ROW_INPUT
+# Describe a row-major LHS as [8, pitch/16, 16]. Z steps through
+# the eight rows and Y steps along K. Both input bases stay fixed.
+.global bh_tile_rows
+.type bh_tile_rows, @function
+bh_tile_rows:
+    li t0, 0xffef0000
+    li t1, 0xffe00000
+    bh_lhs1
+    bh_cfg 59, 64            # SrcB channel 1 Z stride, in bytes
+    bh_cfg 112, 0x00100010   # Uncompressed FP32, 16 words per K tile
+    srli t3, a4, 4
+    sw t3, 452(t0)           # Config 113, YDim = pitch / 16
+    slli t3, a5, 19          # Pack_L1_Acc adds this FP32 slice in L1
+    sw t3, 284(t0)           # Config 71, packer context 0
+    bh_zero
+    bh_operands a0, a1
+    # The last MVMUL phase releases both input banks. Alternate banks
+    # let the unpackers start the next tile without a BRISC round trip.
+    bh_record_rows
+    bh_unpack_rows
+    bh_mma8
+    addi a3, a3, -1
+    beqz a3, .Lrow_pack
+.Lrow_depth:
+    bh_replay_rows
+    addi a3, a3, -1
+    bnez a3, .Lrow_depth
+.Lrow_pack:
+    bh_pack_address a2
+    li t3, 16
+    beq a6, t3, .Lcontiguous
+    # A wider panel receives each 16-word result directly at its final
+    # column. Ystride is in bytes in the high half of config 14.
+    slli t3, a6, 18
+    sw t3, 56(t0)
+    bh_pack_rows
+    bh_wait 8
+    sw zero, 56(t0)
+    j .Lrestore
+.Lcontiguous:
+    bh_pack8
+    bh_wait 8
+.Lrestore:
+    sw zero, 284(t0)         # Restore overwrite mode after the pack completes
+    bh_reset_panel
+    bh_lhs8
+    bh_cfg 59, 0x100
+    bh_cfg 112, 0x00800010
+    bh_cfg 113, 1
+    ret
+.size bh_tile_rows, .-bh_tile_rows
+.endif

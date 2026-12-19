@@ -1,0 +1,278 @@
+#pragma once
+
+#include "blackhole_estimate.hpp"
+#include "blackhole_report.hpp"
+
+namespace sonic::blackhole {
+
+// The allocator owns the launch grid, which also determines the SRAM
+// stripe owners. Only change participation inside an operation's grid.
+template <class Plan>
+struct Candidate {
+  Plan plan;
+  Policy policy;
+  Estimate total{}, operations[Plan::size]{};
+  Traffic network{};
+  Roofline roofline{};
+
+  static constexpr const char* name(Policy policy) {
+    constexpr const char* names[]{"baseline", "blocked", "streaming", "single_stage", "pipeline", "separate_norm", "wider_shards", "shard_flash",
+                                    "fused_stage", "fused_shards"};
+    return names[static_cast<unsigned>(policy)];
+  }
+
+  // Charge a cached input only at its first use on each rank. Single-use
+  // row operands are preloaded by band, including any convolution halos.
+  constexpr unsigned preload(Estimate& e, int i, unsigned* loaded) const {
+    const auto& a = plan.actions[i];
+    unsigned barriers = 0;
+    for (int arg : a.args) {
+      if (arg < 0) continue;
+      const int id = plan.root(arg);
+      const auto& input = plan.actions[id];
+      if (!input.preload) continue;
+      const unsigned ranks = (a.split ? ~0u : 1u << a.stage) & ~loaded[id];
+      if (!ranks) continue;
+      loaded[id] |= ranks;
+      if (a.split && input.load_before == i) ++barriers;
+      else barriers = std::max(barriers, 1u);
+      const Count span = plan.volumes[id] * 4;
+      if (a.split && input.load_before == i && plan.row_source(i) == id && plan.row_only(i)) {
+        for (unsigned r = 0; r < plan.stages; ++r) {
+          const auto band = plan.source_slice(i, r);
+          const auto bytes = band.end - band.begin;
+          if (bytes) e.dram(false, input.preload - 1 + band.begin, bytes, bytes);
+        }
+      } else {
+        const unsigned copies = std::popcount(ranks);
+        e.dram(false, input.preload - 1, span, span * copies);
+        if (plan.packed_input[id]) e.packed_ports(input.preload - 1, input.address, span, copies);
+      }
+    }
+    return barriers;
+  }
+
+  consteval Candidate(const Plan& placement, Policy policy, Rates rates) : plan(placement), policy(policy) {
+    if (!plan.fits) return;
+    unsigned loaded[Plan::size]{};
+    blocking::Footprints cache;
+    for (int i = 0; i < Plan::size; ++i) {
+      if (plan.skip[i]) continue;
+      auto& a = plan.actions[i];
+      Estimate initial;
+      const auto t = traffic(plan, i, [&](int id, bool write, std::size_t offset, std::size_t bytes) {
+        initial.dram(write, plan.actions[id].address + offset, bytes, bytes);
+      });
+      network += t;
+      initial.grid = plan.workers[a.stage];
+      const unsigned grid = initial.grid;
+      const unsigned cached = preload(initial, i, loaded);
+      initial.access(plan, i, plan.volumes[i] * 4, true);
+      const unsigned levels = (std::bit_width(3 * (grid - 1) + 1) - 1) / 2;
+      initial.sync_events = 2 * levels * (1 + cached + (t.commands != 0) + (a.groups ? 4 : 0));
+      auto& winner = operations[i];
+      const auto kind = plan.nodes[i].kind;
+      const auto chips = plan.shard_count(i);
+      if (a.channel_chain) {
+        if (!channel_cost(winner, initial, plan, i, t, rates)) {
+          plan.fits = false;
+          return;
+        }
+      } else if (a.flash || (kind != Op::matmul && kind != Op::convolution)) {
+        winner = initial;
+        if (a.flash) flash_cost(winner, plan, i);
+        else if (a.layer_norm) layer_norm_cost(winner, plan, i);
+        else other_cost(winner, plan, i);
+        winner.finish(t, a.workers, chips, rates);
+        if (a.flash && a.split) try_flash_teams(winner, plan, i, t, rates, levels);
+        if (policy != Policy::baseline && !a.flash && !a.groups && !a.layer_norm) {
+          try_pointwise(winner, initial, plan, i, t, rates);
+          try_sfpu(winner, initial, plan, i, t, rates);
+        }
+      } else {
+        const auto original = a.workers;
+        const unsigned blocks = policy == Policy::baseline ? 1 :
+                                a.packed_rhs ? blocking::count : blocking::ordinary_count;
+        unsigned trials = 0;
+        for (unsigned w = original; ; w = (w + 1) / 2) {
+          const auto work = product_work(plan, i, w);
+          const auto* footprints = work.footprints(cache, blocks);
+          for (unsigned b = 0; b < blocks; ++b) {
+            auto reads = footprints[b];
+            reads.lhs *= work.k;
+            reads.rhs *= work.k;
+            for (unsigned mode = 0; mode <= unsigned(policy != Policy::baseline); ++mode) {
+              auto trial = initial;
+              product_cost(trial, plan, i, work, reads, b, mode != 0);
+              trial.finish(t, w, chips, rates);
+              if (!trials || trial.estimated_cycles < winner.estimated_cycles) {
+                winner = trial;
+                a.workers = w;
+                a.blocking = b;
+                a.row_input = mode != 0;
+              }
+              ++trials;
+            }
+          }
+          // Collectives have a fixed grid and barrier participation.
+          if (policy == Policy::baseline || a.split || w <= (original + 3) / 4) break;
+        }
+        winner.alternatives = trials;
+      }
+      total.accumulate(winner);
+      roofline.add(winner, chips, a.workers, rates);
+    }
+    total.busiest_link_bytes = network.busiest_link_bytes;
+    roofline.aggregate(total, std::size(plan.workers), plan.stages, Plan::cores, rates, total.secondary_reads());
+  }
+};
+
+template <class Plan, Rates rates, bool Tune, unsigned Rejected = 0>
+struct Search {
+  // Placement and kernel scoring are independent constant expressions.
+  // Each gets the compiler's normal evaluation budget. Keep alternatives
+  // uninstantiated on the default path.
+  template <Policy P>
+  static constexpr Plan placement{P};
+  template <Policy P>
+  static constexpr Candidate<Plan> trial{placement<P>, P, rates};
+
+  static constexpr auto options = [] consteval {
+    constexpr auto& base = trial<Policy::baseline>;
+    std::array<const Candidate<Plan>*, 10> list{&base};
+    if constexpr (Tune) {
+      list[1] = &trial<Policy::blocked>;
+      if constexpr (base.plan.cached_input_bytes) list[2] = &trial<Policy::streaming>;
+      if constexpr (base.plan.stages > 1) list[3] = &trial<Policy::single_stage>;
+      if constexpr (base.plan.collective) list[4] = &trial<Policy::pipeline>;
+      if constexpr (std::ranges::any_of(base.plan.actions, [](const auto& a) { return a.groups != 0; }))
+        list[5] = &trial<Policy::separate_norm>;
+      if constexpr (base.plan.has_wider_shards()) list[6] = &trial<Policy::wider_shards>;
+      if constexpr (base.plan.has_sharded_flash()) list[7] = &trial<Policy::shard_flash>;
+      // Retain the same placements without fusion. Tight L1 budgets,
+      // small tensors or different rates can favor separate operations.
+      if constexpr (Plan::fuse && std::ranges::any_of(Plan::nodes, [](const auto& op) {
+        if (op.rank() < 2) return false;
+        if (op.kind == Op::divide) return Plan::nodes[op.input()].kind == Op::subtract;
+        if (op.kind == Op::add) return Plan::nodes[op.input()].kind == Op::multiply;
+        return (op.kind == Op::relu || op.kind == Op::gelu || op.kind == Op::silu) &&
+               Plan::nodes[op.input()].kind == Op::add;
+      })) {
+        list[8] = &trial<Policy::fused_stage>;
+        if constexpr (base.plan.collective || base.plan.has_wider_shards() || base.plan.has_sharded_flash())
+          list[9] = &trial<Policy::fused_shards>;
+      }
+    }
+    return list;
+  }();
+
+  // Only the linker can give the exact code size. On a failed link,
+  // reconsider the remaining policies without changing their scores.
+  static constexpr unsigned bit(const Candidate<Plan>& c) {
+    return 1u << static_cast<unsigned>(c.policy);
+  }
+
+  static constexpr bool feasible(const Candidate<Plan>& c) {
+    return c.plan.fits && !(Rejected & bit(c));
+  }
+
+  static constexpr auto& best = *[] consteval {
+    const Candidate<Plan>* winner = nullptr;
+    for (const auto* c : options)
+      if (c && feasible(*c) && (!winner || c->total.estimated_cycles < winner->total.estimated_cycles)) winner = c;
+    if (!winner) arena::detail::SONIC_MEMORY_BUDGET_EXCEEDED();
+    return winner;
+  }();
+
+  static consteval unsigned next_search() {
+    for (const auto* c : options)
+      if (c && c != &best && feasible(*c)) return Rejected | bit(best);
+    return 0;
+  }
+
+  static std::string report() {
+    std::ostringstream out;
+    out << "{";
+    write_cost(out, best.total);
+    write_roofline(out, best.roofline);
+    out << ",\"selected\":\"" << best.name(best.policy) << "\",\"baseline_cycles\":";
+    if (feasible(*options[0])) out << options[0]->total.estimated_cycles;
+    else out << "null";
+    out << ",\"idle_mma_slots\":" << best.total.idle_mma_slots;
+    auto banks = [&](const char* key, const auto& values) {
+      out << ",\"" << key << "\":[";
+      for (unsigned b = 0; b < 8; ++b) out << (b ? "," : "") << values[b];
+      out << "]";
+    };
+    banks("dram_read_bytes_per_bank", best.total.reads);
+    banks("dram_read_bytes_port1_per_bank", best.total.port1);
+    banks("dram_write_bytes_per_bank", best.total.writes);
+    out << ",\"candidates\":[";
+    for (const auto* c : options) {
+      if (!c) continue;
+      if (c != options[0]) out << ",";
+      out << "{\"name\":\"" << c->name(c->policy) << "\",\"stages\":" << c->plan.stages
+          << ",\"sram_bytes_per_core\":" << c->plan.sram_bytes << ",\"dram_bytes\":" << c->plan.dram_bytes
+          << ",\"feasible\":" << (feasible(*c) ? "true," : "false,");
+      if (Rejected & bit(*c)) out << "\"rejected\":\"l1_bytes\",";
+      if (c->plan.fits) {
+        write_cost(out, c->total);
+        write_roofline(out, c->roofline);
+      } else out << "\"estimated_cycles\":null";
+      out << "}";
+    }
+    out << "],\"links\":[";
+    bool comma = false;
+    for (unsigned j = 0; j < std::size(best.network.links); ++j) {
+      const auto& link = best.network.links[j];
+      if (!link.commands) continue;
+      if (comma) out << ",";
+      comma = true;
+      out << "{\"from_stage\":" << j / 2 + (j & 1) << ",\"to_stage\":" << j / 2 + 1 - (j & 1)
+          << ",\"payload_bytes\":" << link.payload_bytes << ",\"wire_bytes\":" << link.wire_bytes
+          << ",\"commands\":" << link.commands << ",\"acknowledgments\":" << link.acknowledgments << "}";
+    }
+    out << "],\"operations\":[";
+    comma = false;
+    const auto& plan = best.plan;
+    for (int i = 0; i < Plan::size; ++i) {
+      if (plan.skip[i]) continue;
+      if (comma) out << ",";
+      comma = true;
+      const auto& a = plan.actions[i];
+      const auto& op = best.operations[i];
+      out << "{\"index\":" << i << ",\"method\":\"" << plan.method(i) << "\",\"workers\":" << a.workers
+          << ",\"chips\":" << plan.shard_count(i) << ",\"stage\":" << a.stage
+          << ",\"grid_workers\":" << op.grid << ",\"alternatives\":" << op.alternatives << ",\"idle_mma_slots\":" << op.idle_mma_slots;
+      out << ",\"band_bytes\":" << a.band_bytes
+          << ",\"bias_tiles\":" << (a.bias_columns ? "true" : "false");
+      if (a.bias_columns) out << ",\"bias_columns\":" << a.bias_columns;
+      if (a.sfpu) out << ",\"sfpu\":true";
+      if (const auto bytes = op.secondary_reads()) out << ",\"dram_read_bytes_port1\":" << bytes;
+      if (op.replay_words) out << ",\"replay_words_per_mma\":" << op.replay_words;
+      if (a.channel_chain) {
+        const auto kind = plan.nodes[i].kind;
+        out << ",\"channel_chain\":true,\"fused_ops\":"
+            << 1 + (a.args[2] >= 0) + 2 * (a.args[3] >= 0) + (kind != Op::add);
+      }
+      if (a.groups) out << ",\"centered_cache_bytes\":" << plan.norm_capacity * 4;
+      const auto kind = plan.nodes[i].kind;
+      if (a.flash) out << ",\"value_workers\":" << a.value_workers;
+      if (!a.flash && (kind == Op::matmul || kind == Op::convolution)) {
+        out << ",\"packed_rhs\":" << (a.packed_rhs ? "true" : "false");
+        out << ",\"row_input\":" << (a.row_input ? "true" : "false");
+        const auto b = blocking::block(a.blocking, kind == Op::convolution);
+        out << ",\"block\":[" << b.rows << "," << b.columns << "," << b.depth << "]";
+        if (kind == Op::convolution)
+          out << ",\"patch_cache_bytes\":" << blocking::patch_pixels(a.blocking, a.row_input)
+              * blocking::patch_channels(plan, i, a.blocking, a.row_input) * 4;
+      }
+      out << ",";
+      write_cost(out, op);
+      out << "}";
+    }
+    out << "]}";
+    return out.str();
+  }
+};
+}  // namespace sonic::blackhole

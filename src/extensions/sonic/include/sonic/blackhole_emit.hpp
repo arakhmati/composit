@@ -1,0 +1,439 @@
+#pragma once
+
+#include "blackhole_graph.hpp"
+#include "blackhole_blocking.hpp"
+#include <set>
+#include <sstream>
+#include <vector>
+
+namespace sonic::blackhole {
+// Only the host uses the standard library. The generated translation unit is
+// freestanding and contains direct calls with literal offsets, never an op interpreter.
+using Shape = std::vector<unsigned>;
+
+inline Shape strides(const Node& node, int rank) {
+  Shape result(rank);
+  unsigned stride = 1;
+  for (int j = node.rank(), axis = rank; j;) {
+    const unsigned d = node.dim(--j);
+    result[--axis] = d == 1 ? 0 : stride;
+    stride *= d;
+  }
+  return result;
+}
+
+inline std::string dimensions(const Shape& values) {
+  std::ostringstream text;
+  text << "dims<";
+  for (unsigned i = 0; i < values.size(); ++i) text << (i ? "," : "") << values[i];
+  return text.str() + ">";
+}
+
+template <const auto& Plan>
+class Emitter {
+  static constexpr auto& nodes = Plan.nodes;
+  static constexpr auto& steps = Plan.steps;
+  static constexpr auto& actions = Plan.actions;
+  std::ostringstream code;
+  std::set<std::string> scratch;
+
+  // Instantiate just the selected block shapes. Different shapes share
+  // the same union storage and need no schedule lookup on the device.
+  std::string product(int i) {
+    const bool image = nodes[i].kind == Op::convolution;
+    std::string type = image ? "Image" : "Product", field = image ? "image" : "product";
+    const auto& task = actions[i];
+    if (task.blocking || task.packed_rhs || task.row_input) {
+      const auto b = blocking::block(task.blocking, image);
+      type += "Block<" + std::to_string(b.rows) + "," + std::to_string(b.columns);
+      field += "_" + std::to_string(task.blocking);
+      if (task.packed_rhs || task.row_input) {
+        type += task.packed_rhs ? ",true" : ",false";
+        if (task.packed_rhs) field += "_packed";
+        const auto channels = image ? blocking::patch_channels(Plan, i, task.blocking, task.row_input) : 0;
+        if (image && (channels || task.row_input)) {
+          type += "," + std::to_string(channels);
+          if (channels) field += "_patch" + std::to_string(channels);
+        }
+        if (task.row_input) {
+          type += ",true";
+          field += "_rows";
+        }
+      }
+      type += ">";
+    }
+    scratch.insert(type + " " + field);
+    return "work." + field;
+  }
+
+  // Batch dimensions of the RHS and any mask may be broadcast independently.
+  // Kernels use global offsets, even for a spatial band. Subtract the
+  // rank's logical origin once so the effective address lands in its
+  // local arena. Arithmetic stays unsigned until DeviceIO decodes it.
+  std::string address(int id) const {
+    const auto& a = actions[Plan.root(id)];
+    auto base = std::to_string(a.address) + "u";
+    if (a.band_bytes) return "(" + base + "-state.stage*" + std::to_string(a.band_bytes) + "u)";
+    return base;
+  }
+
+  std::string head_address(int id, const Shape& shape) {
+    if (id < 0) return "~0u";
+    auto stride = strides(nodes[id], shape.size());
+    std::ostringstream out;
+    out << address(id);
+    if (shape.size() > 2) {
+      const Shape batch(shape.begin(), shape.end() - 2);
+      out << "+4*Elementwise::offset(head," << batch.size() << "," << dimensions(batch)
+          << "," << dimensions(stride) << ")";
+    }
+    return out.str();
+  }
+
+  void project(int i, const Shape& shape) {
+    const auto& task = actions[i];
+    auto [q, k, v, scale, mask] = task.args;
+    const unsigned rank = shape.size(), rows = shape[rank - 2], width = shape.back();
+    const unsigned heads = Plan.volumes[i] / rows / width;
+    const unsigned depth = nodes[q].dim(nodes[q].rank() - 1);
+    if (task.split && !task.flash) {
+      // A rank can start or end partway through a batch of matrices. Preserve
+      // the original strides (including broadcast operands) between heads.
+      const auto kernel = product(i);
+      if (heads == 1) {
+        code << "constexpr unsigned head=0;\n"
+             << kernel << ".run(io," << head_address(q, shape) << "+first*" << depth*4 << ","
+             << head_address(k, shape) << "," << head_address(i, shape) << "+first*" << width*4
+             << ",last-first," << depth << "," << width << ",index," << task.workers << ");\n";
+      } else {
+        code << "pipeline::for_heads<" << rows << "," << task.workers << ">(first,last,index,"
+             << "[&](unsigned head,unsigned offset,unsigned count,unsigned worker,unsigned workers){\n"
+             << kernel << ".run(io," << head_address(q, shape) << "+offset*" << depth*4 << ","
+             << head_address(k, shape) << "," << head_address(i, shape) << "+offset*" << width*4
+             << ",count," << depth << "," << width << ",worker,workers);\n});\n";
+      }
+      return;
+    }
+    code << "for(unsigned head=index%" << heads << ";head<" << heads << ";head+=" << task.workers << "){\n";
+    const auto lhs = head_address(q, shape), rhs = head_address(k, shape);
+    const auto out = head_address(i, shape);
+    if (task.flash) {
+      const auto keys = nodes[v].dim(nodes[v].rank() - 2);
+      const auto kind = "Flash<" + std::to_string(rows) + "," + std::to_string(keys) + "," +
+                        std::to_string(depth) + "," + std::to_string(width) + "," +
+                        std::to_string(!task.transpose_key) + "," + std::to_string(task.causal) +
+                        (task.value_workers ? "," + std::to_string(task.value_workers) : "") + ">";
+      const auto field = "attention_" + std::to_string(i);
+      scratch.insert(kind + " " + field);
+      code << "io.bias=" << head_address(mask, shape) << ";\n";
+      if (mask >= 0) {
+        const auto dm = strides(nodes[mask], rank);
+        code << "io.row_stride=" << dm[rank - 2] << "; io.col_stride=" << dm.back() << ";\n";
+      }
+      code << "work." << field << (task.value_workers ? ".run_team(io," : ".run(io,") << lhs << "," << rhs << "," << head_address(v, shape)
+           << "," << out << ",";
+      if (scale == -1) code << "1.0f";
+      else {
+        if (task.divide) code << "Elementwise::divide(1.0f,";
+        code << "io.get(" << address(scale) << ")";
+        if (task.divide) code << ")";
+      }
+      if (task.value_workers) {
+        code << ",state.grid,first,last);\n}\n";
+        return;
+      }
+    } else {
+      code << product(i) << ".run(io," << lhs << "," << rhs << "," << out << ","
+           << rows << "," << depth << "," << width;
+    }
+    // Partition independent heads first, then split the tiles of a head
+    // among its remaining workers. Uneven groups differ by at most one.
+    code << ",index/" << heads << ",(" << task.workers + heads - 1 << "-index%" << heads << ")/" << heads;
+    if (task.split) code << ",first,last";
+    code << ");\n}\n";
+  }
+
+  void command(int i) {
+    const auto& task = actions[i];
+    const auto& node = nodes[i];
+    const int first = task.args[0], second = task.args[1], rank = node.rank();
+    const auto& source = nodes[first];
+    const auto a = address(first), b = second >= 0 ? address(second) : "0u";
+    const auto out = address(i);
+    const Shape shape(node.shape.begin(), node.shape.end());
+    code << "io.invalidate();\n";
+    if (task.channel_chain) {
+      scratch.insert("Channels channels");
+      auto param = [&](int j) { return task.args[j] < 0 ? std::string{"0u"} : address(task.args[j]); };
+      const auto act = node.kind == Op::add ? Op::none : node.kind;
+      code << "work.channels.run<Op(" << int(act) << ")," << task.bias_columns << ","
+           << (task.args[3] >= 0) << "," << (task.args[2] >= 0) << "," << task.sfpu << ">(io," << a << ","
+           << param(3) << "," << param(4) << "," << param(2) << "," << b << "," << out << ","
+           << shape.back() << "," << (task.split ? "last-first" : std::to_string(Plan.volumes[i] / shape.back()))
+           << ",index," << task.workers << (task.split ? ",first" : "") << ");\n";
+      return;
+    }
+    if (task.groups) {
+      scratch.insert(Plan.norm_capacity ? "GroupNormBlock<" + std::to_string(Plan.norm_capacity) + "> norm"
+                                        : "GroupNorm norm");
+      code << "work.norm.run(io,state.grid,routes,state.stage,tx,rx," << a << "," << out
+           << ",io.get(" << b << "),first,last," << Plan.volumes[i] / Plan.row_width(i)
+           << "," << task.groups << "," << shape.back() << ");\n";
+      return;
+    }
+    if (node.kind == Op::matmul) return project(i, shape);
+    if (node.kind == Op::embedding) {
+      code << "io.embedding(" << a << "," << b << "," << out << "," << Plan.volumes[first] << "," << shape.back();
+    } else if (node.kind == Op::convolution || node.kind == Op::pool || node.kind == Op::interpolate) {
+      if (node.kind == Op::convolution) code << product(i) << ".convolution(io," << a << "," << b;
+      else {
+        scratch.insert("Image image");
+        code << (node.kind == Op::pool ? "work.image.pool(io," : "work.image.interpolate(io,") << a;
+      }
+      code << "," << out;
+      for (auto d : source.shape) code << "," << d;
+      if (node.kind != Op::interpolate) {
+        code << "," << shape[1] << "," << shape[2];
+        if (node.kind == Op::convolution) code << "," << shape[3];
+        for (auto d : {node.kh, node.kw, node.sh, node.sw, node.ph, node.pw}) code << "," << d;
+      }
+    } else {
+      scratch.insert("Elementwise element");
+      if (task.layer_norm) {
+        code << "layer_norm<" << shape.back() << ">(work.element,io," << a << "," << b << ","
+             << out << "," << Plan.volumes[i] / shape.back();
+      } else if (steps[i].method == Method::softmax) {
+        code << "work.element.softmax(io," << a << "," << out << "," << Plan.volumes[i] / shape.back()
+             << "," << shape.back();
+      } else if (steps[i].method == Method::reduction) {
+        const auto input = strides(source, source.rank());
+        Shape keep, reduced, stride;
+        for (int axis = 0; axis < source.rank(); ++axis) {
+          if (std::ranges::find(node.axes, axis) == node.axes.end()) keep.push_back(input[axis]);
+          else {
+            reduced.push_back(source.dim(axis));
+            stride.push_back(input[axis]);
+            if (node.keepdims) keep.push_back(0);
+          }
+        }
+        code << "work.element.reduce(io,Op(" << int(node.kind) << ")," << a << "," << out << ","
+             << Plan.volumes[i] << "," << rank << "," << dimensions(shape) << "," << dimensions(keep)
+             << "," << Plan.volumes[first] / Plan.volumes[i] << "," << reduced.size() << ","
+             << dimensions(reduced) << "," << dimensions(stride);
+      } else if (task.sfpu) {
+        code << "work.element.vector<Op(" << int(node.kind) << ")>(io," << a << "," << b << "," << out << ",";
+        if (task.split) code << "(last-first)*" << shape.back();
+        else code << Plan.volumes[i];
+        code << "," << shape.back() << "," << task.bias_columns << ",index," << task.workers
+             << (task.split ? ",first" : "") << ");\n";
+        return;
+      } else if (task.bias_columns) {
+        code << "work.element.bias_tiles<Op(" << int(node.kind) << ")," << shape.back() << ","
+             << task.workers << "," << task.bias_columns << ">(io," << a << "," << b << "," << out << ","
+             << Plan.volumes[i] / shape.back() << ",index);\n";
+        return;
+      } else {
+        auto sa = strides(source, rank);
+        if (node.kind == Op::transpose) {
+          const auto original = sa;
+          for (int axis = 0; axis < rank; ++axis) sa[axis] = original[node.axes.begin()[axis]];
+        }
+        code << "work.element.pointwise(io,Op(" << int(node.kind) << ")," << a << "," << b << ","
+             << out << "," << Plan.volumes[i] << "," << rank << "," << dimensions(shape)
+             << "," << dimensions(sa) << "," << (second < 0 ? "nullptr" : dimensions(strides(nodes[second], rank)));
+      }
+    }
+    code << ",index," << task.workers;
+    if (task.split) code << ",first,last-first";
+    code << ");\n";
+  }
+
+  // Forward a value at every intervening cut up to its last reader. Inputs
+  // are resident on their consumer chips and do not cross the pipeline.
+  bool crossing(unsigned cut, bool send) {
+    bool active = false;
+    for (int i = 0; i < Plan.size; ++i) {
+      const auto& action = actions[i];
+      if (Plan.skip[i] || action.distributed || Plan.direct(i) || action.stage > cut ||
+          !(action.readers >> (cut + 1))) continue;
+      if (!active) code << "if(!index){\n";
+      active = true;
+      code << "pipeline::transfer<" << send << ">(io,routes[" << cut << "]."
+           << (send ? "parent_port" : "child_port") << "," << action.address << ","
+           << ((Plan.slots[i].bytes+63)&~63uz) << "," << (send ? "tx" : "rx") << ");\n";
+    }
+    if (active) code << "}\n";
+    return active;
+  }
+
+  // Emit the partition once, shared by every chip. Only the rank lookup is
+  // dynamic. The table contains byte offsets, independent of the L1 layout.
+  void bands(int i, bool input) {
+    code << "static constexpr pipeline::Band " << (input ? "in" : "out") << "[]={";
+    for (unsigned r = 0; r < Plan.stages; ++r) {
+      const auto span = input ? Plan.source_slice(i, r) : Plan.result_slice(i, r);
+      code << "{" << span.begin << "u," << span.end << "u},";
+    }
+    code << "};\n";
+  }
+
+  void exchange(int id, unsigned owner, const char* spans, bool gather) {
+    code << "if(!index) pipeline::exchange_bands<" << gather << ">(io,routes,state.stage,"
+         << owner << "," << address(id) << "," << Plan.volumes[id] * 4 << "u,"
+         << spans << ",tx,rx);\nstate.grid.barrier();\n";
+  }
+
+  void collective(int i) {
+    const auto& op = actions[i];
+    const int lhs = Plan.row_source(i);
+    code << "{\n";
+    bands(i, false);
+    const unsigned pitch = 4 * Plan.row_width(i);
+    code << "const unsigned first=out[state.stage].begin/" << pitch
+         << ",last=out[state.stage].end/" << pitch << ";\n";
+    for (int src : Plan.collective_sources(i)) {
+      if (src < 0 || Plan.all_gather(src)) continue;
+      const auto& a = actions[src];
+      if (a.distributed) {
+        if (src == lhs && Plan.halo_bytes(i))
+          code << "if(!index) pipeline::halo(io,routes,state.stage," << address(src) << ","
+               << Plan.volumes[src] * 4 / Plan.stages << "u," << Plan.halo_bytes(i)
+               << "u,tx,rx);\nstate.grid.barrier();\n";
+        continue;
+      }
+      if (nodes[src].kind == Op::Input && a.load_before != i) continue;
+      const bool slice = src == lhs && Plan.row_only(i);
+      if (slice) bands(i, true);
+      if (nodes[src].kind == Op::Input) {
+        code << "io.preload(" << address(src);
+        if (slice) code << "+in[state.stage].begin";
+        code << "," << a.preload - 1 << "u";
+        if (slice) code << "+in[state.stage].begin,in[state.stage].end-in[state.stage].begin";
+        else code << "," << Plan.volumes[src] * 4 << "u";
+        if (Plan.packed_input[src]) code << ",true";
+        code << ");\nstate.grid.barrier();\n";
+      } else {
+        // A residual kept whole for another reader can still be scattered
+        // by output band on either side of a pointwise expression.
+        const bool same = steps[i].method == Method::pointwise && Plan.volumes[src] == Plan.volumes[i];
+        const char* spans = slice ? "in" : same ? "out" : "nullptr";
+        exchange(src, Plan.direct(src) ? Plan.home(src) : op.stage, spans, false);
+      }
+    }
+    // Flash teams use grid-wide barriers between score packets.
+    const bool partial = op.workers < Plan.cores && !op.value_workers;
+    if (partial) code << "if(index<" << op.workers << "){\n";
+    command(i);
+    if (partial) code << "}\n";
+    code << "state.grid.barrier();\n";
+    if (Plan.all_gather(i)) {
+      code << "if(!index) pipeline::all_gather(io,routes,state.stage," << address(i) << ","
+           << Plan.volumes[i] * 4 << "u,out,tx,rx);\nstate.grid.barrier();\n";
+    } else if (!op.distributed) exchange(i, Plan.home(i), "out", true);
+    code << "}\n";
+  }
+
+ public:
+  std::string generate(unsigned chips) {
+    std::ostringstream out;
+    out << "#include \"blackhole_device.hpp\"\n";
+    if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.channel_chain; }))
+      out << "#include \"blackhole_channels.hpp\"\n";
+    if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.layer_norm; }))
+      out << "#include \"blackhole_layer_norm.hpp\"\n";
+    if (Plan.collective)
+      out << "#include \"blackhole_shard.hpp\"\n#include \"blackhole_halo.hpp\"\n"
+             "#include \"blackhole_group_norm.hpp\"\n";
+    if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.sfpu; }))
+      out << "asm(\".equ SONIC_VECTOR, 1\");\n";
+    if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.row_input; }))
+      out << "asm(\".equ SONIC_ROW_INPUT, 1\");\n";
+    out << "namespace sonic::blackhole {\n";
+    if (Plan.stages > 1) {
+      out << "[[gnu::used,gnu::section(\".routes\")]] constexpr pipeline::Edge routes[]={\n";
+      for (unsigned i = 1; i < Plan.stages; ++i)
+        out << "pipeline::" << (chips == 4 ? "quietbox" : "galaxy") << "[" << i-1 << "],\n";
+      out << "};\n";
+    }
+    if (Plan.collective) {
+      // A later stage can participate in a shard before its local operations
+      // run. Load persistent operands on every reader before any such use.
+      bool barrier = false;
+      for (int i = 0; i < Plan.size; ++i) {
+        const auto& a = actions[i];
+        if (!a.preload || a.load_before != -1) continue;
+        code << "if((" << a.readers << "u>>state.stage)&1u) io.preload(" << a.address
+             << "u," << a.preload-1 << "u," << Plan.volumes[i]*4 << "u"
+             << (Plan.packed_input[i] ? ",true" : "") << ");\n";
+        barrier = true;
+      }
+      if (barrier) code << "state.grid.barrier();\n";
+    } else code << "switch(state.stage) {\n";
+    for (unsigned stage = 0; stage < Plan.stages; ++stage) {
+      if (Plan.collective) {
+        if (stage < Plan.first_stage || stage >= Plan.first_stage + Plan.length) continue;
+        code << "if(state.stage==" << stage << "){\n";
+      } else code << "case " << stage << ":{\n";
+      const bool receive = stage && crossing(stage - 1, false);
+      auto preload = [&](int op) {
+        bool loaded = false;
+        for (int i = 0; i < Plan.size; ++i) {
+          const auto& a = actions[i];
+          if (!a.preload || a.load_before != op || !(a.readers & (1u << stage))) continue;
+          code << "io.preload(" << a.address << "u," << a.preload - 1 << "u," << Plan.volumes[i] * 4
+               << (Plan.packed_input[i] ? ",true" : "") << ");\n";
+          loaded = true;
+        }
+        return loaded;
+      };
+      bool pending = (!Plan.collective && preload(-1)) || receive;
+      for (int i = 0; i < Plan.size; ++i) {
+        if (Plan.skip[i] || actions[i].stage != stage) continue;
+        if (actions[i].split) {
+          if (pending) code << "state.grid.barrier();\n";
+          pending = false;
+          code << "}\n";
+          collective(i);
+          code << "if(state.stage==" << stage << "){\n";
+          continue;
+        }
+        if ((preload(i) || pending) && Plan.workers[stage] > 1) code << "state.grid.barrier();\n";
+        pending = false;
+        const bool subset = actions[i].workers < Plan.workers[stage];
+        if (subset) code << "if(index<" << actions[i].workers << "){\n";
+        command(i);
+        if (subset) code << "}\n";
+        if (Plan.workers[stage] > 1) code << "state.grid.barrier();\n";
+      }
+      const bool send = stage + 1 < Plan.stages && crossing(stage, true);
+      if (Plan.collective && send) code << "state.grid.barrier();\n";
+      code << (Plan.collective ? "}\n" : "break;}\n");
+    }
+    if (!Plan.collective) code << "}\n";
+    out << "union Scratch {\n";
+    for (const auto& field : scratch) out << field << ";\n";
+    out << "};\nusing Memory = DeviceMemory<Scratch," << std::max<std::size_t>(16, Plan.sram_bytes / 4) << ">;\n";
+    out << R"(
+constexpr unsigned reserve = sizeof(Memory) + 16384 + 64;
+static_assert(reserve < 1536 * 1024, "SONIC_MEMORY_BUDGET_EXCEEDED");
+constexpr unsigned done = 1536 * 1024 - reserve;
+[[gnu::section(".layout"),gnu::used]] constexpr Entry layout[] = {
+  {"grid_address",done+64}, {"stage_address",done+64+__builtin_offsetof(Memory,stage)}, {"done",done}, {"reserved",reserve}
+};
+extern "C" void block(){
+  auto& state = *reinterpret_cast<Memory*>(done+64);
+  auto& io = state.io;
+  auto& work = state.work;
+  const unsigned index = state.grid.index;
+  io.core_index = index;
+  io.core_count = state.grid.count;
+  io.arena = state.sram;
+  unsigned tx = 0, rx = 0;
+)" << code.str() << R"(  *reinterpret_cast<volatile unsigned*>(done) = 1;
+}
+}
+)";
+    return out.str();
+  }
+};
+}  // namespace sonic::blackhole

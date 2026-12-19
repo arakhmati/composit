@@ -52,17 +52,27 @@ def compile(
     constants=(),
     num_threads=1,
     backend="x86",
+    target="cpu",
+    autotune=False,
+    performance_model=None,
     memory_limit_bytes=None,
     arena_sizes=(),
 ):
-    """Compile fixed-shape Composit outputs to a callable CPU model.
+    """Compile fixed-shape Composit outputs to a callable model.
 
     Calling the returned function reads the current input arrays and returns
     independent NumPy results. Pass input tensors in constants to copy them
     once during compilation. Each callable owns its scratch buffers and
     worker pool. num_threads includes the caller and defaults to one.
     Choose backend="sonic" to lower supported FP32 graphs to Sonic C++ templates.
+    Sonic supports simulated Blackhole devices via target="blackhole", "quietbox" or "galaxy".
+    Set autotune=True to search Blackhole schedules at compile time. Supply
+    performance_model to override individual cost model rates.
     """
+    if backend != "sonic" and (autotune is not False or performance_model is not None):
+        raise ValueError("Performance tuning requires a Sonic Blackhole target")
+    if backend != "sonic" and target != "cpu":
+        raise ValueError("Only Sonic supports a non-CPU target")
     if backend == "sonic":
         from mosaic.backends.sonic.runtime import compile_graph
 
@@ -70,6 +80,9 @@ def compile(
             *output_vars,
             output_path=output_path,
             constants=constants,
+            target=target,
+            autotune=autotune,
+            performance_model=performance_model,
             reuse_buffers=reuse_buffers,
             fuse_kernels=fuse_kernels,
             num_threads=num_threads,
@@ -181,11 +194,20 @@ def evaluate(
     fuse_kernels=True,
     num_threads=1,
     backend="x86",
+    target="cpu",
+    autotune=False,
+    performance_model=None,
     memory_limit_bytes=None,
     arena_sizes=(),
 ):
     """Run a native graph with current inputs. Use compile to freeze inputs."""
     scheme = pmap({var: tuple(levels) for var, levels in (input_var_to_scheme or {}).items()})
+    if performance_model is not None:
+        from mosaic.backends.sonic.blackhole_performance import rates
+
+        performance_model = pmap(rates(performance_model))
+    if type(autotune) is not bool:
+        raise TypeError("autotune must be a bool")
     run = _cached_compile(
         *output_vars,
         output_path=Path(output_path),
@@ -194,6 +216,9 @@ def evaluate(
         fuse_kernels=fuse_kernels,
         num_threads=_thread_count(num_threads),
         backend=backend,
+        target=target,
+        autotune=autotune,
+        performance_model=performance_model,
         memory_limit_bytes=memory_limit_bytes,
         arena_sizes=tuple(arena_sizes),
     )
