@@ -38,7 +38,10 @@ struct GraphIO : DeviceIO {
   void embedding(unsigned indices, unsigned table, unsigned out, unsigned count, unsigned width, unsigned index, unsigned cores) {
     alignas(64) float strip[256];
     for (unsigned i = index; i < count; i += cores) {
-      const unsigned row = __builtin_bit_cast(unsigned, get(indices + 4 * i));
+      // With a stride of one cache line or more, this worker never
+      // reuses another ID in the line. Fetch only its own 32-bit word.
+      if (cores >= 16) read(indices + 4 * i, strip, sizeof(float));
+      const unsigned row = __builtin_bit_cast(unsigned, cores >= 16 ? strip[0] : get(indices + 4 * i));
       for (unsigned col = 0; col < width; col += 256) {
         const unsigned bytes = 4 * (width - col > 256 ? 256 : width - col);
         read(table + (row * width + col) * 4, strip, bytes);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "blackhole_online.hpp"
+#include "blackhole_vector.hpp"
 #include "graph_op.hpp"
 
 namespace sonic::blackhole {
@@ -109,6 +110,34 @@ struct Elementwise {
     }
   }
 
+  // Address both operands in whole 64-float SFPU groups. For a
+  // broadcast, keep the second operand resident across the team's rows.
+  template <Op op, class IO>
+  void vector(IO& io, unsigned a, unsigned b, unsigned out, unsigned size, unsigned width,
+              unsigned tile, unsigned index, unsigned workers, unsigned first = 0) {
+    static_assert(op == Op::add || op == Op::subtract || op == Op::multiply);
+    float* right = scratch + block;
+    auto apply = [&](unsigned offset, unsigned count) {
+      io.read(a + offset, scratch, count * 4);
+      if (!tile && a != b) io.read(b + offset, right, count * 4);
+      auto* rhs = !tile && a == b ? scratch : right;
+      if constexpr (op == Op::add) bh_add(scratch, rhs, count);
+      if constexpr (op == Op::subtract) bh_sub(scratch, rhs, count);
+      if constexpr (op == Op::multiply) bh_mul(scratch, rhs, count);
+      io.write(out + offset, scratch, count * 4);
+    };
+    if (tile) {
+      const unsigned columns = width / tile, col = index % columns * tile;
+      auto [begin, end] = partition(size / width, index / columns, workers / columns, 1);
+      io.read(b + col * 4, right, tile * 4);
+      for (unsigned row = begin; row < end; ++row) apply(((first + row) * width + col) * 4, tile);
+    } else {
+      auto [begin, end] = partition(size, index, workers, 64);
+      for (unsigned j = begin; j < end; j += block)
+        apply((first * width + j) * 4, end - j < block ? end - j : block);
+    }
+  }
+
   // A team covers one row in contiguous column tiles. Keep each worker's
   // slice of the channel vector in private L1 for every row in its band.
   template <Op op, unsigned width, unsigned workers, unsigned bias_columns, class IO>
@@ -140,7 +169,14 @@ struct Elementwise {
                  unsigned index = 0, unsigned cores = 1, unsigned first = 0, unsigned rows = 0) {
     // Partition only this chip's rows but keep global indices for broadcasts.
     const unsigned pitch = rows ? shape[rank - 1] : 0;
-    auto [begin, end] = partition(rows ? rows * pitch : size, index, cores);
+    // For planar inputs with a short channel axis, give each worker
+    // whole cache lines from every plane. Otherwise adjacent workers
+    // reload the same line at each cut through the interleaved output.
+    unsigned unit = 16;
+    if (op == Op::transpose && rank && shape[rank - 1] <= 16 && strides_a[rank - 1] >= 16 &&
+        strides_a[rank - 1] % 16 == 0 && size / 16 / shape[rank - 1] >= cores)
+      unit *= shape[rank - 1];
+    auto [begin, end] = partition(rows ? rows * pitch : size, index, cores, unit);
     begin += first * pitch;
     end += first * pitch;
     float* left = scratch;

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "fusion.hpp"
+#include "blackhole_channel_plan.hpp"
+#include "blackhole_layer_norm_plan.hpp"
 #include <cstdint>
 
 namespace sonic::blackhole {
@@ -22,16 +24,18 @@ struct Action {
   unsigned blocking{};  // Index into the product kernel block shapes.
   bool packed_rhs{}, row_input{};
   unsigned bias_columns{};
+  bool layer_norm{}, channel_chain{}, sfpu{};
   unsigned band_bytes{};  // Rank-relative SRAM origin for distributed intermediates.
   unsigned preload{};  // DRAM source for a shared SRAM input, plus one.
 };
 
 // Each policy rebuilds ownership, lifetimes and addresses before scoring.
 // Single-stage and pipeline policies execute all operations locally per stage.
-enum class Policy { baseline, blocked, streaming, single_stage, pipeline, separate_norm, wider_shards, shard_flash };
+enum class Policy { baseline, blocked, streaming, single_stage, pipeline, separate_norm, wider_shards, shard_flash, fused_stage, fused_shards };
 
 template <const auto& Model, unsigned Chips, bool Reuse, std::size_t Limit>
 struct Graph {
+  static constexpr bool fuse = Model.fused;
   static constexpr auto& nodes = Model.nodes;
   static constexpr auto& steps = Model.steps;
   static constexpr int size = Model.size;
@@ -61,6 +65,8 @@ struct Graph {
     const auto volume = volumes[i];
     // A matrix unit owns a whole 8x16 result tile, Flash a whole strip of
     // eight queries. Never split one softmax denominator across workers.
+    if (actions[i].layer_norm) return std::min<std::size_t>(cores, volume / n);
+    if (actions[i].channel_chain) return std::min<std::size_t>(cores, volume / 16);
     std::size_t tasks;
     if (op.kind == Op::matmul) {
       const auto m = op.dim(op.rank()-2);
@@ -165,7 +171,7 @@ struct Graph {
   constexpr bool row_only(int i) const {
     const int row = row_source(i);
     if (common_source(i) == row) return false;
-    if (actions[i].flash) {
+    if (actions[i].flash || actions[i].channel_chain) {
       for (int j = 2; j < 5; ++j) {
         const int arg = actions[i].args[j];
         if (arg >= 0 && root(arg) == row) return false;
@@ -179,7 +185,7 @@ struct Graph {
   constexpr auto collective_sources(int i) const {
     std::array<int, 5> ids{row_source(i), common_source(i), -1, -1, -1};
     if (ids[0] == ids[1]) ids[1] = -1;
-    if (actions[i].flash) {
+    if (actions[i].flash || actions[i].channel_chain) {
       for (int j = 2; j < 5; ++j) {
         const int arg = actions[i].args[j];
         if (arg < 0) continue;
@@ -260,6 +266,12 @@ struct Graph {
     if (!nodes[i].same_shape(nodes[actions[i].args[row_arg(i)]])) return false;
     const int other = common_source(i);
     return other < 0 || (nodes[other].kind == Op::Input && volumes[other] <= width(i));
+  }
+
+  constexpr bool step_is_channel(int i, int arg) const {
+    return steps[i].method == Method::pointwise && nodes[i].rank() >= 2 && arg != actions[i].args[0] &&
+           nodes[arg].rank() && volumes[arg] == width(i) && width(arg) == width(i) &&
+           volumes[i] > volumes[arg] && width(i) >= 64;
   }
 
   // With complete rows on each rank, 2x nearest-neighbour expansion
@@ -377,6 +389,7 @@ struct Graph {
         if (steps[i].method == Method::pointwise) {
           const int bias = common_source(i);
           if (bias >= 0 && nodes[bias].kind == Op::Input) shared[bias] = true;
+          if (a.channel_chain && a.args[2] >= 0) shared[root(a.args[2])] = true;
         }
         for (int arg : a.args) {
           if (arg >= 0 && nodes[root(arg)].kind == Op::Input) actions[root(arg)].readers = ~0u;
@@ -705,7 +718,9 @@ struct Graph {
   }
 
   consteval explicit Graph(Policy policy) {
-    const bool shard = policy != Policy::single_stage && policy != Policy::pipeline;
+    const bool single = policy == Policy::single_stage || policy == Policy::fused_stage;
+    const bool shard = !single && policy != Policy::pipeline;
+    const bool flash_shards = policy == Policy::shard_flash || policy == Policy::fused_shards;
     for (int i = 0; i < size; ++i) {
       volumes[i] = nodes[i].volume();
       // GCC 14 can zero these sentinels on repeated constexpr construction.
@@ -721,7 +736,7 @@ struct Graph {
     // A singleton head may be moved in the same transpose that exchanges
     // key columns and rows. Its original storage is still [keys,depth].
     // Use that order directly so the producing projection stays sharded.
-    if (policy == Policy::shard_flash) for (int i = 0; i < size; ++i) {
+    if (flash_shards) for (int i = 0; i < size; ++i) {
       auto& a = actions[i];
       if (!a.flash || a.transpose_key || !can_split(i, true, true)) continue;
       const int id = a.args[1];
@@ -748,8 +763,12 @@ struct Graph {
       // keeping all centered values would need over 64 KiB per worker.
       if (norm_capacity > 16384) norm_capacity = 0;
     }
+    if (Model.fused && (policy == Policy::fused_stage || policy == Policy::fused_shards)) {
+      if (single) for (int i = 0; i < size; ++i) layer_norm(*this, i);
+      for (int i = size; i-- > 0;) channel_chain(*this, i, !single);
+    }
     for (bool erased : skip) length += !erased;
-    stages = policy == Policy::single_stage ? 1 : std::max(1u, std::min(Chips, length));
+    stages = single ? 1 : std::max(1u, std::min(Chips, length));
     // More than one stage shares a firmware image. Its stage ID selects a
     // statically compiled sequence, connected to the next by Ethernet.
     for (auto& n : workers) n = 1;
@@ -773,6 +792,10 @@ struct Graph {
         actions[source].readers |= 1u << action.stage;
         if ((nodes[i].kind == Op::matmul || nodes[i].kind == Op::convolution) && action.workers > 1)
           shared[source] = true;
+        // The shared channel vectors are read by multiple row teams.
+        // Cache one copy, including the standalone biases between fused
+        // regions. Leave full-size activations and scalar arguments alone.
+        if (policy == Policy::fused_stage && step_is_channel(i, j)) shared[source] = true;
         slots[source].last_use = i;
       }
     }
@@ -784,8 +807,7 @@ struct Graph {
     }
     // Integer embedding IDs are bounds checked and stored as one word on chip.
     // All other tensors contain FP32 words. Inputs have fixed independent slots.
-    if (shard) partition(policy == Policy::wider_shards || policy == Policy::shard_flash,
-                         policy == Policy::shard_flash);
+    if (shard) partition(policy == Policy::wider_shards || flash_shards, flash_shards);
     reduce_traffic();
     if (policy == Policy::streaming) for (bool& cache : shared) cache = false;
     if (policy != Policy::baseline) pack_weights();
@@ -795,6 +817,7 @@ struct Graph {
   constexpr const char* method(int i) const {
     if (actions[i].flash) return "flash_attention";
     if (actions[i].groups) return "group_norm";
+    if (actions[i].layer_norm) return "layer_norm";
     if (skip[i] && steps[i].materialized()) return "inline";
     if (steps[i].method == Method::softmax) return "online_softmax";
     return graph::name(steps[i].method);

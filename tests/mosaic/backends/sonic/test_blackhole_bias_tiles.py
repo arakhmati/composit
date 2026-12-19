@@ -30,19 +30,20 @@ def test_tiled_channel_vectors(tmp_path):
         assert len(p["operations"]) == 4
         assert all(op["bias_tiles"] == tune for op in p["operations"])
         reads = x.nbytes
-        for op in p["operations"]:
+        for index, op in enumerate(p["operations"]):
             teams = 77
             if tune:
                 tile = op["bias_columns"]
-                assert tile in (16, 32, 64)
+                assert tile in ((128, 192, 256, 384) if op.get("sfpu") else (16, 32, 64))
                 columns = 768 // tile
                 teams = 116 // columns
                 if op["dram_write_bytes"]:
-                    assert tile == 64 and op["alternatives"] == 2
+                    assert tile == 64 and op["alternatives"] == 2  # Final divide stays scalar.
                 else:
-                    assert op["alternatives"] == 4
+                    assert index < 3 and op["alternatives"] == 8  # Four scalar and four SFPU options.
                 assert op["workers"] == teams * columns and op["grid_workers"] == 116
-                assert op["scalar_ops"] == ((77 + teams - 1) // teams) * tile
+                cost = 72 + 10 * (tile // 64) if op.get("sfpu") else tile
+                assert op["scalar_ops"] == ((77 + teams - 1) // teams) * cost
             reads += a.nbytes * teams
         assert p["dram_read_bytes"] == reads
         assert p["dram_write_bytes"] == x.nbytes

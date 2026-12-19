@@ -16,7 +16,8 @@ struct Candidate {
   Roofline roofline{};
 
   static constexpr const char* name(Policy policy) {
-    constexpr const char* names[]{"baseline", "blocked", "streaming", "single_stage", "pipeline", "separate_norm", "wider_shards", "shard_flash"};
+    constexpr const char* names[]{"baseline", "blocked", "streaming", "single_stage", "pipeline", "separate_norm", "wider_shards", "shard_flash",
+                                    "fused_stage", "fused_shards"};
     return names[static_cast<unsigned>(policy)];
   }
 
@@ -69,13 +70,22 @@ struct Candidate {
       auto& winner = operations[i];
       const auto kind = plan.nodes[i].kind;
       const auto chips = plan.shard_count(i);
-      if (a.flash || (kind != Op::matmul && kind != Op::convolution)) {
+      if (a.channel_chain) {
+        if (!channel_cost(winner, initial, plan, i, t, rates)) {
+          plan.fits = false;
+          return;
+        }
+      } else if (a.flash || (kind != Op::matmul && kind != Op::convolution)) {
         winner = initial;
         if (a.flash) flash_cost(winner, plan, i);
+        else if (a.layer_norm) layer_norm_cost(winner, plan, i);
         else other_cost(winner, plan, i);
         winner.finish(t, a.workers, chips, rates);
         if (a.flash && a.split) try_flash_teams(winner, plan, i, t, rates, levels);
-        if (policy != Policy::baseline && !a.flash) try_pointwise(winner, initial, plan, i, t, rates);
+        if (policy != Policy::baseline && !a.flash && !a.groups && !a.layer_norm) {
+          try_pointwise(winner, initial, plan, i, t, rates);
+          try_sfpu(winner, initial, plan, i, t, rates);
+        }
       } else {
         const auto original = a.workers;
         const unsigned blocks = policy == Policy::baseline ? 1 :
@@ -118,7 +128,7 @@ struct Search {
 
   static constexpr auto options = [] consteval {
     constexpr auto& base = trial<Policy::baseline>;
-    std::array<const Candidate<Plan>*, 8> list{&base};
+    std::array<const Candidate<Plan>*, 10> list{&base};
     if constexpr (Tune) {
       list[1] = &trial<Policy::blocked>;
       if constexpr (base.plan.cached_input_bytes) list[2] = &trial<Policy::streaming>;
@@ -128,6 +138,19 @@ struct Search {
         list[5] = &trial<Policy::separate_norm>;
       if constexpr (base.plan.has_wider_shards()) list[6] = &trial<Policy::wider_shards>;
       if constexpr (base.plan.has_sharded_flash()) list[7] = &trial<Policy::shard_flash>;
+      // Retain the same placements without fusion. Tight L1 budgets,
+      // small tensors or different rates can favor separate operations.
+      if constexpr (Plan::fuse && std::ranges::any_of(Plan::nodes, [](const auto& op) {
+        if (op.rank() < 2) return false;
+        if (op.kind == Op::divide) return Plan::nodes[op.input()].kind == Op::subtract;
+        if (op.kind == Op::add) return Plan::nodes[op.input()].kind == Op::multiply;
+        return (op.kind == Op::relu || op.kind == Op::gelu || op.kind == Op::silu) &&
+               Plan::nodes[op.input()].kind == Op::add;
+      })) {
+        list[8] = &trial<Policy::fused_stage>;
+        if constexpr (base.plan.collective || base.plan.has_wider_shards() || base.plan.has_sharded_flash())
+          list[9] = &trial<Policy::fused_shards>;
+      }
     }
     return list;
   }();
@@ -212,6 +235,12 @@ struct Search {
       out << ",\"band_bytes\":" << a.band_bytes
           << ",\"bias_tiles\":" << (a.bias_columns ? "true" : "false");
       if (a.bias_columns) out << ",\"bias_columns\":" << a.bias_columns;
+      if (a.sfpu) out << ",\"sfpu\":true";
+      if (a.channel_chain) {
+        const auto kind = plan.nodes[i].kind;
+        out << ",\"channel_chain\":true,\"fused_ops\":"
+            << 1 + (a.args[2] >= 0) + 2 * (a.args[3] >= 0) + (kind != Op::add);
+      }
       if (a.groups) out << ",\"centered_cache_bytes\":" << plan.norm_capacity * 4;
       const auto kind = plan.nodes[i].kind;
       if (a.flash) out << ",\"value_workers\":" << a.value_workers;

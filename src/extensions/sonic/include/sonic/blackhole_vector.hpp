@@ -1,0 +1,24 @@
+#pragma once
+
+#include "graph_op.hpp"
+
+namespace sonic::blackhole {
+
+// In-place FP32 strips in L1, aligned to 64 bytes. count is 64..512 in
+// multiples of 64. Aliasing the inputs is safe: all loads precede packing.
+extern "C" void bh_add(float* lhs, const float* rhs, unsigned count);
+extern "C" void bh_sub(float* lhs, const float* rhs, unsigned count);
+extern "C" void bh_mul(float* lhs, const float* rhs, unsigned count);
+extern "C" void bh_affine(float* lhs, const float* gain, const float* bias, unsigned count);
+extern "C" void bh_normalize_affine(float* lhs, const float* means, const float* inverses,
+                                    const float* gain, const float* bias, unsigned count);
+
+// Round up the fixed issue counts (call, operand setup, one pass through
+// each completion poll and state restoration). Per 64 values charge the
+// expanded SFPU sequence, one REPLAY and one PACR, including the first
+// group executed as it is recorded. Device stalls are not measured here.
+constexpr unsigned vector_cost(graph::Op, unsigned count) { return 72 + (8 + 2) * (count / 64); }
+constexpr unsigned affine_cost(unsigned count) { return 88 + (12 + 2) * (count / 64); }
+constexpr unsigned normalized_cost(unsigned count) { return 112 + (20 + 2) * (count / 64); }
+
+}  // namespace sonic::blackhole

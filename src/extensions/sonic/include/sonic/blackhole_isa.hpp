@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <string>
 
+#include "blackhole_vector_isa.hpp"
+
 // Blackhole instruction layout: ttsim/data/bh/tensix_isa.json.
 // BRISC pushes these words through the .ttinsn macro (rotate left by two).
 namespace sonic::blackhole::isa {
@@ -108,6 +110,31 @@ consteval auto generate() {
     issue(single ? "PACR row 0" : "PACR rows 4..7", pacr(single, true));
     end();
   }
+
+  begin("bh_vector_setup");
+  setc16(15, 0);  // Address mode 3 holds SrcA and SrcB.
+  setc16(31, 4);  // Step Dst by four rows for every 64 FP32 values.
+  setc16(5, 0);  // Address Dst, not SrcA's four groups of 16 rows.
+  end();
+  begin("bh_vector_restore");
+  issue("SETRWC reset Dst", encode(0x37, 4));
+  setc16(31, 0);
+  setc16(5, 4);
+  issue("SETADCXX RHS", setadcxx(1, 256));
+  end();
+  begin("bh_vector_unpack");
+  issue("UNPACR FP32 directly to Dst", unpacr(false, 0, false));
+  end();
+  begin("bh_vector_wait_unpack");
+  issue("STALLWAIT SFPU for unpacker 0", encode(0xa2, (256 << 15) | 2));
+  end();
+  begin("bh_vector_wait_math");
+  issue("STALLWAIT packer for SFPU", encode(0xa2, (0x1c4 << 15) | (1 << 11)));
+  end();
+  begin("bh_vector_pack");
+  for (word i = 0; i < 8; ++i) issue("PACR four FP32 rows", pacr(false, i == 7));
+  end();
+  vector_instructions(begin, end, issue, encode);
   return text;
 }
 

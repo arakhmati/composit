@@ -162,6 +162,17 @@ class Emitter {
     const auto out = address(i);
     const Shape shape(node.shape.begin(), node.shape.end());
     code << "io.invalidate();\n";
+    if (task.channel_chain) {
+      scratch.insert("Channels channels");
+      auto param = [&](int j) { return task.args[j] < 0 ? std::string{"0u"} : address(task.args[j]); };
+      const auto act = node.kind == Op::add ? Op::none : node.kind;
+      code << "work.channels.run<Op(" << int(act) << ")," << task.bias_columns << ","
+           << (task.args[3] >= 0) << "," << (task.args[2] >= 0) << "," << task.sfpu << ">(io," << a << ","
+           << param(3) << "," << param(4) << "," << param(2) << "," << b << "," << out << ","
+           << shape.back() << "," << (task.split ? "last-first" : std::to_string(Plan.volumes[i] / shape.back()))
+           << ",index," << task.workers << (task.split ? ",first" : "") << ");\n";
+      return;
+    }
     if (task.groups) {
       scratch.insert(Plan.norm_capacity ? "GroupNormBlock<" + std::to_string(Plan.norm_capacity) + "> norm"
                                         : "GroupNorm norm");
@@ -188,7 +199,10 @@ class Emitter {
       }
     } else {
       scratch.insert("Elementwise element");
-      if (steps[i].method == Method::softmax) {
+      if (task.layer_norm) {
+        code << "layer_norm<" << shape.back() << ">(work.element,io," << a << "," << b << ","
+             << out << "," << Plan.volumes[i] / shape.back();
+      } else if (steps[i].method == Method::softmax) {
         code << "work.element.softmax(io," << a << "," << out << "," << Plan.volumes[i] / shape.back()
              << "," << shape.back();
       } else if (steps[i].method == Method::reduction) {
@@ -206,6 +220,13 @@ class Emitter {
              << Plan.volumes[i] << "," << rank << "," << dimensions(shape) << "," << dimensions(keep)
              << "," << Plan.volumes[first] / Plan.volumes[i] << "," << reduced.size() << ","
              << dimensions(reduced) << "," << dimensions(stride);
+      } else if (task.sfpu) {
+        code << "work.element.vector<Op(" << int(node.kind) << ")>(io," << a << "," << b << "," << out << ",";
+        if (task.split) code << "(last-first)*" << shape.back();
+        else code << Plan.volumes[i];
+        code << "," << shape.back() << "," << task.bias_columns << ",index," << task.workers
+             << (task.split ? ",first" : "") << ");\n";
+        return;
       } else if (task.bias_columns) {
         code << "work.element.bias_tiles<Op(" << int(node.kind) << ")," << shape.back() << ","
              << task.workers << "," << task.bias_columns << ">(io," << a << "," << b << "," << out << ","
@@ -315,9 +336,15 @@ class Emitter {
   std::string generate(unsigned chips) {
     std::ostringstream out;
     out << "#include \"blackhole_device.hpp\"\n";
+    if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.channel_chain; }))
+      out << "#include \"blackhole_channels.hpp\"\n";
+    if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.layer_norm; }))
+      out << "#include \"blackhole_layer_norm.hpp\"\n";
     if (Plan.collective)
       out << "#include \"blackhole_shard.hpp\"\n#include \"blackhole_halo.hpp\"\n"
              "#include \"blackhole_group_norm.hpp\"\n";
+    if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.sfpu; }))
+      out << "asm(\".equ SONIC_VECTOR, 1\");\n";
     if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.row_input; }))
       out << "asm(\".equ SONIC_ROW_INPUT, 1\");\n";
     out << "namespace sonic::blackhole {\n";

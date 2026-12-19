@@ -211,7 +211,8 @@ def test_linker_can_reject_winning_schedule(tmp_path, monkeypatch):
     run = mosaic.compile(cnp.nn.relu(x) + x, backend="sonic", target="quietbox", output_path=tmp_path, autotune=True)
     p = _check_cost(run)
     assert attempts == 2
-    assert p["selected"] == "baseline"
+    assert p["selected"] == "blocked"
+    assert p["operations"][-1]["sfpu"] and p["estimated_cycles"] < p["baseline_cycles"]
     assert run.plan["stages"] == 2
     (rejected,) = [c for c in p["candidates"] if not c["feasible"]]
     assert rejected["name"] == "single_stage" and rejected["rejected"] == "l1_bytes"

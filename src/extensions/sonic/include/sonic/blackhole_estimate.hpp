@@ -331,7 +331,8 @@ constexpr void other_cost(Estimate& e, const auto& p, int i) {
   if (pointwise && op.rank() && input == p.width(i)) reads = n;
   e.access(p, a.args[0], 4 * reads);
   const int second = a.args[1];
-  if (second < 0 || (pointwise && second == a.args[0])) return;
+  if (second < 0 || (pointwise && p.root(second) == p.root(a.args[0]) &&
+                     p.nodes[second].same_shape(p.nodes[a.args[0]]))) return;
   Count count = op.kind == Op::embedding ? n : p.volumes[second];
   if (pointwise && op.rank() && count == p.width(i))
     count = count > 512 ? n : std::min(n, count * a.workers * p.shard_count(i));

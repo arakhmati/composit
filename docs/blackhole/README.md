@@ -314,13 +314,15 @@ alternatives. It breaks ties in favor of the first candidate.
 
 | Graph policy | Decision |
 | --- | --- |
-| `blocked` | Keep placement and tune local matrix products and convolutions. |
+| `blocked` | Keep placement and tune local products, convolutions and pointwise loops. |
 | `streaming` | Read operands directly from DRAM and keep the intermediate arena. |
 | `single_stage` | Run on one active chip and remove inter-chip transfers. |
 | `pipeline` | Use stage-local kernels in place of Galaxy collectives. |
 | `separate_norm` | Keep the normal sharding heuristic and evaluate GroupNorm as separate operations. |
 | `wider_shards` | Try all 32 chips for products with more tiles than one chip has workers, including partial grids. Keep at least 32 row strips and the batched alignment requirement. |
 | `shard_flash` | Extend `wider_shards` to long single-head FlashAttention. Divide whole query strips across the chips. Keep the softmax denominator for each query on one worker and optionally divide the value columns among peers on its chip. |
+| `fused_stage` | On one chip, combine private channel expressions and row-local LayerNorm. Cache reusable channel vectors in SRAM when they fit. |
+| `fused_shards` | Extend `shard_flash` with channel fusion on distributed activations. Keep whole rows on the same rank. |
 
 Each alternative rebuilds lifetimes, placements, transfers and SRAM/DRAM
 allocations. Each product tries four output block shapes, plus two wider
@@ -354,11 +356,37 @@ The planner can reduce data movement and divide work across cores in several way
   divisible by eight, a worker can cache eight pixels plus their two
   neighbors. All three horizontal taps share the same data. This path
   supports 128, 256 or 512 input channels within a 96 KiB scratch limit.
-* Broadcast channel vectors can use 16, 32 or 64 columns per worker
-  for SRAM outputs. For DRAM destinations the planner keeps 64-column
-  tiles to avoid short writes. Distributed GroupNorm can retain centered
+* [Dense FP32 loops](../../src/extensions/sonic/include/sonic/blackhole_pointwise.hpp)
+  can use the Tensix special function unit (SFPU) for add, subtract and
+  multiply. The [instruction generator](../../src/extensions/sonic/include/sonic/blackhole_vector_isa.hpp)
+  records the first group of 64 values and uses `REPLAY` for additional
+  groups in a strip of at most 512. The packer writes back into the left
+  L1 buffer. Multiplication uses a negative zero addend to preserve the
+  sign of zero. Unsupported shapes keep the scalar traversal.
+* [Channel fusion](../../src/extensions/sonic/include/sonic/blackhole_channel_plan.hpp)
+  combines a trailing bias with a scale, activation or both. A single
+  chip can include the preceding centering and division by a channel
+  vector. The kernel caches the reciprocals and evaluates each FP32
+  operation separately. Large denominators that need numerator rescaling
+  use the scalar path. ReLU, GELU and SiLU still run on BRISC before
+  the worker writes the result. Exposed or shared intermediates prevent
+  their elimination.
+* The planner tries scalar channel tiles and wider SFPU tiles. A team
+  loads each slice of a parameter once for its band of rows. On narrow
+  inputs a fused strip can cover several complete rows. `bias_columns`
+  reports the strip length in words, `channel_chain` marks a fused
+  traversal, `fused_ops` counts the operations it replaces, and `sfpu`
+  marks vector arithmetic. Distributed GroupNorm can retain centered
   values between variance and normalization when the largest worker
   slice fits in 64 KiB.
+* [Row-local LayerNorm](../../src/extensions/sonic/include/sonic/blackhole_layer_norm.hpp)
+  computes both last-axis means, centering and normalization in one
+  kernel for widths up to 1,024. The worker uses the existing elementwise
+  scratch buffer and preserves reduction order. The following gain and
+  bias can use a separate vector strip.
+* Embedding workers whose index stride reaches a cache line read one
+  ID word at a time. When converting planar images to interleaved channels,
+  workers can take complete cache lines from every plane.
 * For evenly distributed activations whose readers agree on the row
   partition, each rank can reserve just its own band plus enough halo
   rows on both sides for all readers. The report records `band_bytes`
@@ -398,6 +426,14 @@ Ethernet = busiest directed link bytes / ethernet_bytes_per_cycle
 sync     = synchronization events × sync_cycles + acknowledgments × ack_cycles
 score    = max(compute, DRAM, NoC) + Ethernet + sync
 ```
+
+For SFPU strips the `scalar_ops` term includes estimated instruction
+issue on the busiest worker. A binary strip costs 72 fixed work units
+plus 10 per 64 values. A scale and bias cost 88 plus 14 per group,
+and normalized scale and bias cost 112 plus 22 per group. These estimates
+include expanded instructions, replay, packing and state restoration.
+The model prices scalar activations and parameter preparation separately.
+Variable device stalls and exceptional scalar fallback costs are excluded.
 
 The graph sums **operation scores**. It also sums each component across
 operations, so different layers can have different limiting resources.
@@ -458,31 +494,31 @@ program. Exact scores can vary with tensor placement in the DRAM banks.
 
 | Model | Selected policy | Active chips | Baseline cycles | Tuned cycles | Tile MMAs |
 | --- | --- | ---: | ---: | ---: | ---: |
-| BERT | `single_stage` | 1 | 11,674,838 | 2,329,384 | 5,455,872 |
-| BERT QA | `single_stage` | 1 | 11,685,160 | 2,337,028 | 5,456,640 |
-| ResNet-50 | `single_stage` | 1 | 8,649,754 | 1,335,770 | 2,072,704 |
-| VAE decoder | `shard_flash` | 32 | 40,802,563 | 9,540,657 | 615,825,408 |
+| BERT | `fused_stage` | 1 | 11,674,838 | 2,195,464 | 5,455,872 |
+| BERT QA | `fused_stage` | 1 | 11,685,160 | 2,203,214 | 5,456,640 |
+| ResNet-50 | `fused_stage` | 1 | 8,652,282 | 1,021,829 | 2,072,704 |
+| VAE decoder | `fused_shards` | 32 | 40,802,563 | 9,263,446 | 615,825,408 |
 
 The first three programs avoided inter-chip transfers. The VAE kept
-219 of 221 operations distributed. For 4,096 queries, each chip uses
+160 of 162 operations distributed. For 4,096 queries, each chip uses
 16 FlashAttention teams of one producer and seven value workers. This
 raises participation from 16 to 128 workers per chip and halves the
 busiest worker's tile count from 16,384 to 8,192. The attention score
 falls from 1,507,840 to 395,008 cycles including the extra NoC traffic
 and 256 grid barriers per chip.
 
-A host functional check ran the complete VAE program across 4,160
-logical workers using synthetic weights, truncated TF32 operands and
-FP32 fused multiply-add. The relative L2 error against PyTorch was
-0.437%. Total DRAM traffic stayed at 6.34 GB. The value workers
-communicate within each chip, leaving the Ethernet transfer schedule
-unchanged.
+Full-size host checks with synthetic weights reproduced the previous
+BERT, BERT QA and ResNet-50 outputs byte for byte. Their counted DRAM
+reads match the new plans at 341,024,772, 341,030,924 and 103,110,048
+bytes respectively. These checks execute the generated C++ with a
+functional model of device arithmetic using truncated TF32 matrix
+inputs and FP32 fused multiply-add.
 
-An earlier transport-only check on stock 32-chip TTSim matched the
-predicted 1,074,216,960 payload bytes and 1,076,504,544 wire bytes on
-all 62 directed links. The probe ran one controller per chip and skipped
-tensor arithmetic. It used the same 5,890 ordered transfers as the
-current kernels. Hardware timing is still needed to verify a speedup.
+A transport-only check on stock 32-chip TTSim matched the predicted
+1,074,216,960 payload bytes and 1,076,504,544 wire bytes on all 62 directed
+links. The probe ran one controller per chip and skipped tensor arithmetic.
+The 5,890 ordered transfers were unchanged. Hardware timing is still needed
+to verify a speedup.
 
 #### Comparing the model with a roofline
 
@@ -522,23 +558,35 @@ that idealized roofline.
 
 At an **illustrative 1 GHz**, one model cycle is 1 ns. The raw system
 floor uses all 32 chips. The placed floor uses the chosen placement.
-The previous column uses the tuned schedules from [5b95ef7](https://github.com/arakhmati/composit/commit/5b95ef703600f16b12604e7b936b93919bffe58b)
+The previous column uses the tuned schedules from [aa45e91](https://github.com/arakhmati/composit/commit/aa45e91b66487bfa88fec608f685ae85964d59f6)
 with the same shapes and rates.
 
 | Model | FLOP/byte | Raw floor (µs) | Placed floor (ms) | Previous (ms) | New estimate (ms) | Estimate / placed floor |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| BERT | 65.15 | 27.91 | 0.911 | 2.780 | 2.329 | 2.56× |
-| BERT QA | 65.24 | 27.88 | 0.911 | 2.787 | 2.337 | 2.56× |
-| ResNet-50 | 79.44 | 8.70 | 0.390 | 1.864 | 1.336 | 3.43× |
-| VAE decoder | 397.99 | 2,368.56 | 2.445 | 14.198 | 9.541 | 3.90× |
+| BERT | 65.45 | 27.79 | 0.907 | 2.329 | 2.195 | 2.42× |
+| BERT QA | 65.54 | 27.75 | 0.907 | 2.337 | 2.203 | 2.43× |
+| ResNet-50 | 82.33 | 8.39 | 0.380 | 1.336 | 1.022 | 2.69× |
+| VAE decoder | 397.99 | 2,368.56 | 2.445 | 9.541 | 9.263 | 3.79× |
 
-The raw floor ignores dependencies, placement and Ethernet. It is
-especially optimistic for a single-chip schedule. The VAE's raw floor
-stayed fixed while the extra attention workers lowered its placed floor
-from 2.674 to 2.445 ms. The estimated gap above that floor shrank from
-11.523 to 7.096 ms. Scalar work accounts for 3.559 ms of the remaining
-gap, followed by Ethernet (1.378 ms), synchronization (1.251 ms),
-NoC (0.676 ms) and uneven load (0.232 ms).
+To compare equivalent pointwise work, both BERT rows include reductions
+and the new LayerNorm kernels. ResNet-50 and VAE use pointwise operations
+alone. Times include the communication and barriers charged to those
+operations. The last column measures the reduction in the **whole forward**
+estimate minus its corresponding placed floor.
+
+| Model | Kernels before → after | Using SFPU | Before (µs) | After (µs) | Time saved | Forward gap closed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BERT | 334 → 147 | 122 | 633.3 | 499.4 | 21.1% | 9.2% |
+| BERT QA | 335 → 148 | 122 | 632.0 | 498.1 | 21.2% | 9.1% |
+| ResNet-50 | 384 → 192 | 69 | 568.5 | 254.6 | 55.2% | 32.1% |
+| VAE decoder | 143 → 84 | 61 | 2,455.8 | 2,178.6 | 11.3% | 3.9% |
+
+The largest remaining gap by method comes from projections on BERT
+and convolutions on ResNet-50 and VAE. The VAE gap fell from 7.096 to
+6.818 ms. Its remaining costs include 3.336 ms of scalar and vector
+work, 1.378 ms of Ethernet, 1.236 ms of synchronization, 0.665 ms of
+NoC pressure and 0.204 ms of load imbalance. The raw floor ignores
+dependencies, placement and Ethernet.
 
 ### Model zoo checks
 
@@ -558,6 +606,7 @@ to DRAM.
 ```bash
 python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{attention,ops,pipeline,sharding,spatial,zoo}.py
 python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{isa,tuning,packing,patch,bias_tiles,flash_sharding,flash_teams}.py
+python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{channels,layer_norm,vector}.py
 ```
 
 ## Profile Sonic on stock TTSim
