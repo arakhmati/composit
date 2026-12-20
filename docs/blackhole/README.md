@@ -534,8 +534,11 @@ The planner can reduce data movement and divide work across cores in several way
   including padding to a whole eight-row strip. The grid finishes
   all operand reads before BRISC writes the completed blocks to
   shared SRAM. This avoids contention between readers and writers.
-  The compiler only uses this schedule when the busiest worker
-  needs at most 208 tiles of 8×16 FP32 values and filters are staged.
+  The compiler uses this schedule for staged filters and channel
+  teams when the busiest worker needs at most 208 tiles of 8×16 FP32
+  values. For teams the bound uses the smallest team, since its
+  workers cover the most spatial strips. The barrier lets every team
+  finish reading the same input pixels before stores start.
   Otherwise two 64×128 slots in the same scratch overlap calculation
   and stores. Normalization parameters have separate double buffers.
   For eligible layers the planner tries aligning worker boundaries to

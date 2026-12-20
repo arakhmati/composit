@@ -422,9 +422,10 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
       const auto math = plus(issue, packing);
       const auto output = plus(times(visits, 8 * 180), times(round_up_div(reads.blocks, workers), 1024));
       // A worker can keep its entire interval of padded results
-      // locally until all readers finish. With a resident filter
-      // there is less read contention and BRISC can overlap stores.
-      if (!e.replica_bytes && peak <= StreamLayout::output_tiles) {
+      // locally until all readers finish. Channel teams read the same
+      // pixels, so overlapping their stores can block several readers
+      // at once. A full per-worker filter has no such team fan-out.
+      if ((!e.replica_bytes || teams > 1) && peak <= StreamLayout::output_tiles) {
         e.defer_stores = true;
         e.sync_events += 2 * firmware::barrier_levels(workers);
       }
