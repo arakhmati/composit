@@ -61,6 +61,37 @@ struct gemm {
     std::size_t a_read_bytes, b_read_bytes, requests;
   };
 
+  static constexpr Count burst_bytes = 16384;
+
+  // blackhole_gemm.S uses one blocking NoC command buffer and drains the
+  // matrix unit at every K step. Charge the extra time needed to serialize
+  // the transfers and compute, keeping the resource floors unchanged.
+  static consteval Count firmware(const Cost& cost, Count outer, Count panel, Count inner) {
+    const auto peak = std::max(round_up_div(cost.busiest_bank_bytes, rates.dram_bytes_per_cycle),
+                               round_up_div(cost.noc_bytes, rates.noc_bytes_per_cycle));
+    const auto payload = round_up_div(cost.noc_bytes, std::min(rates.dram_bytes_per_cycle, rates.noc_bytes_per_cycle));
+    // compute + payload - max(compute, peak), without overflowing the sum.
+    const auto serialized = payload - peak + std::min(peak, times(cost.mma, rates.mma_cycles));
+
+    // bh_transfer issues about 20 instructions. Budget 12 cycles of NoC
+    // startup and 80 for DRAM, with the first status read overlapping.
+    // Scale the excess with sync_cycles so zero still removes command costs.
+    constexpr Count excess = 20 + 12 + 80 - 1 - Rates{}.sync_cycles;
+    constexpr auto command = round_up_div(excess * rates.sync_cycles, Rates{}.sync_cycles);
+
+    // bh_prefetch loads the L1 pointer, steps two pointers and loops for
+    // each full burst. A partial burst needs only the final DRAM advance.
+    auto prefetch = [](Count bytes) -> Count {
+      const auto full = bytes / burst_bytes;
+      return (bytes != 0) + (full != 0) + 5 * full + 2 * (bytes % burst_bytes != 0);
+    };
+    // Boot/configuration, traversal, zero/pack and K-loop control. Each K
+    // step uses 19 bh_matmul instructions, 5 pointer/loop slots and about
+    // 14 wait cycles, including the 16 cycles already budgeted per tile.
+    const auto control = 80 + outer * (6 + prefetch(panel)) + prefetch(inner) + 21 * rows * cols + 22 * cost.mma;
+    return plus(serialized, plus(times(command, cost.sync_events), times(control, rates.scalar_cycles)));
+  }
+
   // bh_prefetch splits each panel into bursts of up to 16 KiB. An uncached
   // operand instead needs a blocking read for every (possibly padded) MMA.
   static consteval schedule candidate(const char* name, bool b_outer, std::size_t tiles_a, std::size_t tiles_b) {
@@ -68,7 +99,7 @@ struct gemm {
     const auto a = tiles_a * a_bytes, b = tiles_b * b_bytes;
     const auto reads_a = (tiles_a ? rows * depth : mma) * a_bytes;
     const auto reads_b = (tiles_b ? cols * depth : mma) * b_bytes;
-    auto bursts = [](std::size_t bytes) { return round_up_div(bytes, 16384); };
+    auto bursts = [](std::size_t bytes) { return round_up_div(bytes, burst_bytes); };
     const auto requests = (a ? bursts(a) * (b_outer ? 1 : rows) : mma) +
                           (b ? bursts(b) * (b_outer ? cols : 1) : mma);
     Cost cost{};
@@ -78,9 +109,9 @@ struct gemm {
     cost.busiest_bank_bytes = std::max({reads_a, reads_b, rows * cols * c_bytes});
     cost.noc_bytes = cost.busiest_noc_bytes = cost.dram_read_bytes + cost.dram_write_bytes;
     cost.sync_events = requests + rows * cols;
-    cost.score(rates);
-    return {name, b_outer, b_outer ? b : a, b_outer ? a : b, allocate(tiles_a, tiles_b),
-            cost, reads_a, reads_b, requests};
+    const auto panel = b_outer ? b : a, inner = b_outer ? a : b;
+    cost.score(rates, 0, firmware(cost, b_outer ? cols : rows, panel, inner));
+    return {name, b_outer, panel, inner, allocate(tiles_a, tiles_b), cost, reads_a, reads_b, requests};
   }
 
   static constexpr std::array options{
@@ -132,6 +163,7 @@ struct gemm {
       first = false;
       out << "{\"name\":\"" << s.name << "\",\"l1_bytes\":" << s.storage.required_bytes
           << ",\"dram_reads\":" << s.requests << ",\"dram_read_bytes\":" << s.cost.dram_read_bytes
+          << ",\"firmware_cycles\":" << s.cost.firmware_cycles
           << ",\"estimated_cycles\":" << s.cost.estimated_cycles << '}';
     }
     out << "],\"operations\":[{\"index\":2,\"method\":\"projection\",\"workers\":1,\"chips\":1,";

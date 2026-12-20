@@ -34,6 +34,9 @@ def test_performance_inputs(tmp_path):
         _compile(tmp_path, x, performance_model=42)
     with pytest.raises(ValueError, match="Unknown Blackhole rate"):
         _compile(tmp_path, x, performance_model={"not_a_rate": 1})
+    for rate in (False, 1.5, -1, 2**32):
+        with pytest.raises(ValueError, match="firmware_percent"):
+            _compile(tmp_path, x, performance_model={"firmware_percent": rate})
     for rate in (False, 1.5, -1, 0, 2**32, "1"):
         with pytest.raises(ValueError, match="mma_cycles"):
             _compile(tmp_path, x, performance_model={"mma_cycles": rate})
@@ -49,7 +52,7 @@ def _check_cost(run):
     assert best["stages"] == run.plan["stages"]
     for key in ("dram_bytes", "sram_bytes_per_core"):
         assert best[key] == run.plan[key]
-    for key in ("estimated_cycles", "mma", "dram_read_bytes", "dram_write_bytes", "wire_bytes"):
+    for key in ("estimated_cycles", "firmware_cycles", "mma", "dram_read_bytes", "dram_write_bytes", "wire_bytes"):
         assert best[key] == p[key] == sum(op[key] for op in p["operations"])
     for key in ("dram_read_bytes", "dram_write_bytes"):
         assert sum(p[key + "_per_bank"]) == p[key]
@@ -59,7 +62,7 @@ def _check_cost(run):
             run.plan[key][i] for key in ("methods", "op_cores", "op_chips", "op_stages")
         )
         local = max(op["compute_cycles"], op["noc_cycles"], op["dram_cycles"])
-        assert op["estimated_cycles"] == local + op["sync_cycles"] + op["ethernet_cycles"]
+        assert op["estimated_cycles"] == local + op["sync_cycles"] + op["ethernet_cycles"] + op["firmware_cycles"]
     r, rates = p["roofline"], p["rates"]
     assert best["roofline"] == r
     assert r["tile_flops"] == p["mma"] * 4096
@@ -81,8 +84,34 @@ def _check_cost(run):
     assert r["placed_cycles"] == sum(ideal(op, op["chips"], op["workers"]) for op in p["operations"])
     assert r["system_cycles"] <= r["active_cycles"] <= r["placed_cycles"] <= r["with_hotspots_cycles"]
     assert r["with_hotspots_cycles"] <= r["with_scalar_cycles"] <= r["with_noc_cycles"]
-    assert r["with_noc_cycles"] + p["ethernet_cycles"] + p["sync_cycles"] == p["estimated_cycles"]
+    assert (
+        r["with_noc_cycles"] + p["ethernet_cycles"] + p["sync_cycles"] + p["firmware_cycles"] == p["estimated_cycles"]
+    )
     return p
+
+
+@compiler
+def test_firmware_cost_is_separate_from_the_roofline(tmp_path):
+    # Hold placement and firmware fixed while scaling the extra costs.
+    x, y = (cnp.asarray(np.full((64, 128), v, dtype=np.float32)) for v in (2, 3))
+    output = cnp.nn.gelu(cnp.transpose((x + y) / y, (1, 0)))
+    plans = []
+    for percent in (0, 100, 150):
+        run = _compile(tmp_path, output, performance_model={"firmware_percent": percent})
+        plans.append(_check_cost(run))
+        assert plans[-1]["rates"]["firmware_percent"] == percent
+        assert "firmware_cycles" not in run.assembly_path.read_text()
+
+    legacy, default, high = plans
+    assert legacy["roofline"] == default["roofline"] == high["roofline"]
+    assert legacy["firmware_cycles"] == 0
+    assert default["estimated_cycles"] == legacy["estimated_cycles"] + default["firmware_cycles"]
+    for old, base, scaled in zip(*(p["operations"] for p in plans), strict=True):
+        assert old["firmware_cycles"] == 0 < base["firmware_cycles"]
+        assert scaled["firmware_cycles"] == ceil(base["firmware_cycles"] * 1.5)
+        assert scaled["estimated_cycles"] == old["estimated_cycles"] + scaled["firmware_cycles"]
+    add, divide, transpose, gelu = (op["firmware_cycles"] for op in default["operations"])
+    assert add < divide < gelu and transpose > add
 
 
 @compiler

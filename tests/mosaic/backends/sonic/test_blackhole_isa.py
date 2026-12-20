@@ -48,7 +48,8 @@ device = pytest.mark.skipif(
 def test_row_unpack_restores_contiguous_configuration(tmp_path, tuned):
     # The first projection spans three K slices and the last strip has
     # only five rows. The second projection is bandwidth bound at
-    # these rates, so a tie retains the original contiguous unpack.
+    # these rates with firmware costs disabled, so a tie retains the
+    # original contiguous unpack. This exercises the transition itself.
     rng = np.random.default_rng(91)
     x, w, v = (rng.integers(-1, 2, size=shape).astype(np.float32) / 4 for shape in [(21, 528), (528, 32), (672, 512)])
     run = mosaic.compile(
@@ -57,7 +58,7 @@ def test_row_unpack_restores_contiguous_configuration(tmp_path, tuned):
         target="blackhole",
         output_path=tmp_path,
         autotune=tuned,
-        performance_model={"scalar_cycles": 8, "dram_bytes_per_cycle": 4},
+        performance_model={"scalar_cycles": 8, "dram_bytes_per_cycle": 4, "firmware_percent": 0},
     )
     assert [op["row_input"] for op in run.plan["performance"]["operations"]] == [tuned, False]
     assert (".equ SONIC_ROW_INPUT, 1" in run.assembly_path.read_text()) == tuned

@@ -34,7 +34,11 @@ def test_gemm_tuning_uses_burst_cost_and_l1_limit(tmp_path):
     assert roof["system_cycles"] == 66
     assert roof["system_noc_fed_cycles"] == 98
     assert roof["placed_cycles"] == 16 * 16
-    assert roof["with_noc_cycles"] + tuned["sync_cycles"] == tuned["estimated_cycles"]
+    assert roof["with_noc_cycles"] + tuned["sync_cycles"] + tuned["firmware_cycles"] == tuned["estimated_cycles"]
+    assert 0 < tuned["firmware_cycles"] < base["firmware_cycles"]
+    assert tuned["operations"][0]["firmware_cycles"] == tuned["firmware_cycles"]
+    selected = next(c for c in tuned["candidates"] if c["name"] == tuned["selected"])
+    assert selected["firmware_cycles"] == tuned["firmware_cycles"]
     assert tuned["estimated_cycles"] == min(c["estimated_cycles"] for c in tuned["candidates"])
     assert run.plan["PANEL_BYTES"] and run.plan["INNER_BYTES"]
     assert "estimated_cycles" not in run.assembly
@@ -47,6 +51,42 @@ def test_gemm_tuning_uses_burst_cost_and_l1_limit(tmp_path):
     assert [c["name"] for c in small.plan["performance"]["candidates"]] == ["stream"]
     with pytest.raises(MemoryError):
         _compile(tmp_path, a, b, autotune=True, memory_limit_bytes=5631)
+
+
+def test_gemm_traversal_breaks_equal_traffic_tie(tmp_path):
+    # All panels are multiples of 16 KiB. Keeping B in L1 reduces the
+    # number of outer iterations from 16 to 2 with identical burst counts.
+    a = np.ones((16, 512), dtype=np.float32)
+    b = np.ones((512, 256), dtype=np.float32)
+    legacy = _compile(tmp_path, a, b, autotune=True, performance_model={"firmware_percent": 0}).plan["performance"]
+    tuned = _compile(tmp_path, a, b, autotune=True).plan["performance"]
+    assert legacy["selected"] == "panel_b_cache_a"
+    assert tuned["selected"] == "panel_a_cache_b"
+    assert legacy["dram_reads"] == tuned["dram_reads"] == 34
+    assert legacy["roofline"] == tuned["roofline"]
+    assert tuned["estimated_cycles"] < tuned["baseline_cycles"]
+    for old, new in zip(legacy["candidates"], tuned["candidates"], strict=True):
+        assert old["name"] == new["name"]
+        assert old["firmware_cycles"] == 0
+        assert new["estimated_cycles"] == old["estimated_cycles"] + new["firmware_cycles"]
+
+
+def test_gemm_serialized_rates_and_saturation(tmp_path):
+    a = np.ones((8, 16), dtype=np.float32)
+    b = np.ones((16, 16), dtype=np.float32)
+
+    def estimate(**rates):
+        return _compile(tmp_path, a, b, performance_model=rates).plan["performance"]
+
+    # Blocking commands pay for all three banks even when the busiest
+    # resource changes from the NoC to a DRAM bank.
+    noc = estimate(noc_bytes_per_cycle=1)
+    dram = estimate(dram_bytes_per_cycle=1)
+    assert dram["dram_cycles"] < noc["noc_cycles"]
+    assert dram["estimated_cycles"] == noc["estimated_cycles"]
+    assert estimate(mma_cycles=256, dram_bytes_per_cycle=1)["estimated_cycles"] == dram["estimated_cycles"] + 256 - 16
+    saturated = estimate(scalar_cycles=2**32 - 1, firmware_percent=2**32 - 1)
+    assert saturated["estimated_cycles"] == saturated["firmware_cycles"] == 2**64 - 1
 
 
 @pytest.mark.skipif(not os.environ.get("TT_METAL_SIMULATOR"), reason="requires Blackhole TTSim")

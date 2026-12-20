@@ -43,6 +43,8 @@ def test_pipeline_packet_windows(tmp_path):
     run = _spill(result, "quietbox", tmp_path)
     links = _links(run)
     assert len(links) == 6
+    assert run.plan["performance"]["serial_commands"] == 5 * (33 + 2)
+    assert run.plan["performance"]["controller_copy_bytes"] == 0
     # The last element needs one more 64-byte line, a 33rd packet and a second ACK.
     # Each tensor drains its own window. The residual crosses all three cuts.
     size = 262144 + 64
@@ -100,6 +102,9 @@ def test_galaxy_halo_and_group_statistics(tmp_path):
     payload = (68 * 64 + 2 * 16) * 4
     assert len(links) == 62
     assert set(links.values()) == {(payload, payload + 8 * 16, 8, 3)}
+    # Two rounds of halo exchange, then two reductions over 16 hops
+    # each way. Parallel links contribute traffic but overlap in time.
+    assert run.plan["performance"]["serial_commands"] == 2 * 2 * (3 + 1) + 2 * 16 * 2 * (1 + 1)
     assert run.plan["performance"]["dram_write_bytes"] == (2 * 128 + 62) * 68 * 64 * 4
 
 

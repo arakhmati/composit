@@ -2,6 +2,7 @@
 
 #include "blackhole_activation.hpp"
 #include "blackhole_cost.hpp"
+#include "blackhole_firmware.hpp"
 #include "blackhole_vector.hpp"
 #include "fusion.hpp"
 
@@ -124,6 +125,7 @@ constexpr void prepare_cost(auto& best, const auto& initial, auto& p, int i, con
     trial.access(p, a.args[0], n * 4);
     trial.access(p, a.args[1], workers * 4);
     trial.scalar_ops = 3 * round_up_div(n / 16, workers) * 16 * workers;
+    trial.loop_cycles = 600 + trial.scalar_ops / workers * 32;
     trial.finish(t, workers, 1, rates);
     if (!trials || trial.estimated_cycles < best.estimated_cycles) {
       best = trial;
@@ -187,6 +189,11 @@ constexpr bool channel_cost(auto& best, const auto& initial, auto& p, int i, con
       for (int j = 1; j < 5; ++j)
         if (a.args[j] >= 0) trial.access(p, a.args[j], Count(width) * readers * 4);
       trial.scalar_ops = times(work, workers * chips);
+      trial.loop_cycles = sfpu ? plus(firmware::vector(steps, 1), times(work, 5))
+                               : times(steps, 420 + tile * (8 * arithmetic + 18 * activation));
+      // Channels::apply scans the divisors and prepares one reciprocal
+      // per channel unless a preceding kernel already produced it.
+      if (norm && !inverse) trial.loop_cycles = plus(trial.loop_cycles, 55ull * span);
       trial.finish(t, workers, chips, rates);
       if (!trials || trial.estimated_cycles < best.estimated_cycles) {
         best = trial;
@@ -220,6 +227,7 @@ constexpr void residual_cost(auto& e, const auto& p, int i) {
   if (p.root(a.args[0]) != p.root(a.args[1])) e.access(p, a.args[1], n * 4);
   const Count peak = round_up_div(n / 64, a.workers);
   e.scalar_ops = dense_vector_cost(peak, graph::Op::add, true) * a.workers;
+  e.loop_cycles = plus(firmware::vector(round_up_div(peak, 8)), times(peak, 200));
 }
 
 // A dense strip uses two L1 buffers. Strips never cross a rank boundary.
@@ -245,6 +253,8 @@ constexpr void try_sfpu(auto& best, const auto& initial, auto& p, int i, const a
     trial.access(p, x, n * 4);
     if (!dense || p.root(x) != p.root(y)) trial.access(p, y, rhs * 4);
     trial.scalar_ops = times(work, workers * chips);
+    const auto strips = round_up_div(n, Count(workers) * chips * (columns ? columns : 512));
+    trial.loop_cycles = plus(firmware::vector(strips, dense ? 2 : 1), times(work, 4));
     trial.finish(t, workers, chips, rates);
     ++trials;
     if (trial.estimated_cycles < best.estimated_cycles) {

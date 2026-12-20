@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 
-# Order matches sonic::blackhole::Rates. Values represent cycles or bytes/cycle.
+# Order matches sonic::blackhole::Rates. Values represent cycles, bytes/cycle or a percentage.
 _DEFAULTS = dict(
     mma_cycles=16,
     scalar_cycles=1,
@@ -11,6 +11,7 @@ _DEFAULTS = dict(
     ethernet_bytes_per_cycle=20,
     sync_cycles=32,
     ack_cycles=128,
+    firmware_percent=100,
 )
 
 
@@ -23,7 +24,7 @@ def rates(overrides=None):
     for key, value in overrides.items():
         if key not in result:
             raise ValueError(f"Unknown Blackhole rate {key!r}")
-        minimum = 0 if key in ("sync_cycles", "ack_cycles") else 1
+        minimum = 0 if key in ("sync_cycles", "ack_cycles", "firmware_percent") else 1
         if type(value) is not int or not minimum <= value < 2**32:
             raise ValueError(f"{key} must be an integer in [{minimum}, 2**32)")
         result[key] = value

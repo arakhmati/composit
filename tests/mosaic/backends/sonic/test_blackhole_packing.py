@@ -16,7 +16,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _compile(path, *outputs, **kwargs):
+def _compile(path, *outputs, firmware_percent=100, **kwargs):
     # Favor removing scalar packing work regardless of input bank placement.
     return mosaic.compile(
         *outputs,
@@ -24,7 +24,7 @@ def _compile(path, *outputs, **kwargs):
         backend="sonic",
         target="blackhole",
         autotune=True,
-        performance_model={"scalar_cycles": 4},
+        performance_model={"scalar_cycles": 4, "firmware_percent": firmware_percent},
         **kwargs,
     )
 
@@ -85,7 +85,9 @@ def test_row_unpack_and_direct_first_slice(tmp_path):
     x = rng.integers(-2, 3, size=(120, 32)).astype(np.float32)
     weight = rng.integers(-2, 3, size=(32, 1024)).astype(np.float32)
     inputs, matrix = cnp.asarray(x), cnp.asarray(weight)
-    run = _compile(tmp_path, inputs @ matrix, cnp.nn.relu(inputs) @ matrix)
+    # Isolate the issue count for contiguous packs. With firmware
+    # costing, a wider panel can trade scatter issue for fewer loads.
+    run = _compile(tmp_path, inputs @ matrix, cnp.nn.relu(inputs) @ matrix, firmware_percent=0)
     products = [op for op in run.plan["performance"]["operations"] if op["method"] == "projection"]
     assert len(products) == 2
     for op in products:

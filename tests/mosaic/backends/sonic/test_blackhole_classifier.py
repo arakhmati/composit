@@ -20,7 +20,8 @@ def _compile(path, *outputs, tune=True, **kwargs):
     return mosaic.compile(*outputs, output_path=path, backend="sonic", target="blackhole", autotune=tune, **kwargs)
 
 
-def test_padded_classifier(tmp_path):
+@pytest.mark.parametrize("firmware", [0, 100])
+def test_padded_classifier(tmp_path, firmware):
     # The final partial panel of the ResNet-50 classifier needs another
     # eight columns on upload. The logical output remains 1 x 1000.
     rng = np.random.default_rng(211)
@@ -29,7 +30,7 @@ def test_padded_classifier(tmp_path):
     bias = rng.integers(-2, 3, 1000).astype(np.float32)
     weight = cnp.asarray(matrix)
     output = cnp.asarray(x) @ weight + cnp.asarray(bias)
-    run = _compile(tmp_path, output, constants=[weight])
+    run = _compile(tmp_path, output, constants=[weight], performance_model={"firmware_percent": firmware})
     p = run.plan["performance"]
     projection = next(op for op in p["operations"] if op["method"] == "projection")
     assert projection["packed_rhs"] and projection["broadcast_lhs"]
@@ -38,8 +39,15 @@ def test_padded_classifier(tmp_path):
     assert projection["scalar_ops"] == 8 * 23
     assert projection["replay_words_per_mma"] == 7
     assert projection["rhs_padding_bytes"] == 2048 * 8 * 4
-    assert projection["dram_read_bytes_port1"] > 0
-    assert p["dram_read_bytes"] == x.nbytes + matrix.nbytes + projection["rhs_padding_bytes"] + bias.nbytes
+    # Streaming avoids the initial barriers but reads one copy of
+    # the input row on each worker. Both layouts pad the same RHS.
+    if firmware:
+        assert p["selected"] == "streaming" and not projection.get("dram_read_bytes_port1")
+        copies = projection["workers"]
+    else:
+        assert p["selected"] == "blocked" and projection["dram_read_bytes_port1"] > 0
+        copies = 1
+    assert p["dram_read_bytes"] == copies * x.nbytes + matrix.nbytes + projection["rhs_padding_bytes"] + bias.nbytes
     assert p["dram_write_bytes"] == bias.nbytes
     assert p["estimated_cycles"] < p["baseline_cycles"]
     source = run.assembly_path.read_text()

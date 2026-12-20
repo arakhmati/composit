@@ -274,7 +274,9 @@ struct Search {
       } else out << "\"estimated_cycles\":null";
       out << "}";
     }
-    out << "],\"links\":[";
+    out << "],\"serial_commands\":" << best.network.serial_commands
+        << ",\"controller_copy_bytes\":" << best.network.controller_bytes
+        << ",\"links\":[";
     bool comma = false;
     for (unsigned j = 0; j < std::size(best.network.links); ++j) {
       const auto& link = best.network.links[j];

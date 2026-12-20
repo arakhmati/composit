@@ -2,6 +2,7 @@
 
 #include "blackhole_blocking.hpp"
 #include "blackhole_cost.hpp"
+#include "blackhole_firmware.hpp"
 #include "blackhole_graph.hpp"
 #include "blackhole_flash_tile.hpp"
 #include "blackhole_pointwise.hpp"
@@ -14,6 +15,7 @@ namespace sonic::blackhole {
 // on a single bank, worker or link, not the sum of concurrent transfers.
 struct Estimate : Cost {
   Count reads[8]{}, writes[8]{}, port1[8]{};
+  Count loop_cycles{}, first_page_bytes{};
   Count replay_words{};
   Count padding_tiles{};  // Zero-filled 8x16 blocks, no matrix multiply.
   Count local_bytes{};  // Worker-to-worker SRAM reads and writes.
@@ -67,11 +69,17 @@ struct Estimate : Cost {
     const auto& a = plan.actions[id];
     if (a.address < plan.local) return dram(write, a.address, plan.volumes[id] * 4, bytes);
     // Assume uniform worker placement across the owners of the SRAM pages.
+    // The first SRAM page belongs to worker zero. Short operations
+    // assigned to a single worker do local word copies here, even on
+    // a large launch grid. Count only the portion known to fit.
+    const auto start = a.address - plan.local;
+    if (start < plan.stripe)
+      first_page_bytes = plus(first_page_bytes, std::min<Count>(bytes, plan.stripe - start));
     const unsigned team = grid;
     if (team > 1) local_bytes = plus(local_bytes, bytes - bytes / team);
   }
 
-  constexpr void finish(const Traffic& t, unsigned workers, unsigned chips, Rates rates) {
+  constexpr void finish(const Traffic& t, unsigned workers, unsigned chips, Rates rates, Count endpoint_floor = 0) {
     payload_bytes = t.payload_bytes;
     wire_bytes = t.wire_bytes;
     commands = t.commands;
@@ -82,7 +90,7 @@ struct Estimate : Cost {
     const Count lanes = workers * chips;
     // A FlashAttention team can rescore an existing estimate with more
     // workers. Recompute the endpoint maximum for the new team size.
-    busiest_noc_bytes = 0;
+    busiest_noc_bytes = endpoint_floor;
     for (unsigned b = 0; b < 8; ++b) {
       const Count bytes = plus(reads[b], writes[b]);
       busiest_bank_bytes = std::max({busiest_bank_bytes, round_up_div(bytes, chips),
@@ -97,7 +105,9 @@ struct Estimate : Cost {
     busiest_noc_bytes = std::max({round_up_div(noc_bytes, lanes), busiest_link_bytes, busiest_noc_bytes});
     scalar_ops = round_up_div(scalar_ops, lanes);
     idle_mma_slots = std::max(mma, times(grid * chips, max_mma_per_core)) - mma;
-    score(rates, replay_words * rates.scalar_cycles);
+    const auto control = plus(firmware::exchange(t), firmware::dispatch(sync_events, rates));
+    const auto copies = lanes == 1 ? times(first_page_bytes, 2) : 0;
+    score(rates, replay_words * rates.scalar_cycles, plus(plus(loop_cycles, copies), control));
   }
 
   constexpr void accumulate(const Estimate& op) {
@@ -110,7 +120,7 @@ struct Estimate : Cost {
                        &Cost::busiest_bank_bytes, &Cost::noc_bytes, &Cost::busiest_noc_bytes, &Cost::scalar_ops,
                        &Cost::sync_events, &Cost::payload_bytes, &Cost::wire_bytes, &Cost::commands,
                        &Cost::acknowledgments, &Cost::compute_cycles, &Cost::dram_cycles, &Cost::noc_cycles,
-                       &Cost::ethernet_cycles, &Cost::sync_cycles, &Cost::estimated_cycles})
+                       &Cost::ethernet_cycles, &Cost::sync_cycles, &Cost::firmware_cycles, &Cost::estimated_cycles})
       this->*field = plus(this->*field, op.*field);
     idle_mma_slots = plus(idle_mma_slots, op.idle_mma_slots);
   }
@@ -287,6 +297,31 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     const Count sums = times(times(strips * nt, 8 * 16), slices);
     e.scalar_ops = plus(times(plus(lhs_words, rhs_words), pieces), sums);
   }
+  // BlockedProduct traverses panels serially. Include blocking calls
+  // and local copies at the busiest worker, beyond the bandwidth floor.
+  const Count lanes = workers * chips;
+  const Count bytes = round_up_div(plus(e.local_bytes, plus(e.dram_read_bytes, e.dram_write_bytes)), lanes);
+  const Count words = round_up_div(e.scalar_ops, lanes);
+  const Count issue = times(e.max_mma_per_core, row_input ? 64 : 120);
+  // Copying a prepacked panel only needs tail fills. Ordinary
+  // panels walk the scalar packing loops, with contiguous OHWI filters.
+  const Count packing = times(words, row_input && a.packed_rhs ? 5 : image ? 16 : 22);
+  const Count transfer = round_up_div(times(bytes, 5), 16);
+  const Count rows_io = times(peak, image ? 2400 : workers == 1 ? 2300 : 4200);
+  // A sole worker bypasses the worker cut traversal entirely.
+  e.loop_cycles = plus(plus(workers == 1 ? 300 : 2800, issue), plus(transfer, plus(packing, rows_io)));
+  if (image) {
+    // ImageBlock::patch divides the flattened pixel address and
+    // gathers at least one segment per kernel row and K slice. Cached
+    // windows pay for a full strip only once, not for each pixel.
+    const auto segments = std::max<Count>(slices, op.kh);
+    const auto pixels = times(peak, std::min(rows, 8u));
+    const auto gather = cached ? 0 : times(times(pixels, segments), 350);
+    e.loop_cycles = plus(e.loop_cycles, gather);
+  } else if (row_input) {
+    // Set up row unpack and restore the packer for every depth slice.
+    e.loop_cycles = plus(e.loop_cycles, times(peak * slices, 320));
+  }
 }
 
 // Flash workers take every team-th query strip. The worker assigned
@@ -311,11 +346,12 @@ constexpr void flash_cost(Estimate& e, const auto& p, int i) {
   const Count team = std::max(1ull, a.workers / heads);
   // Each query band starts a fresh team. Its last strip belongs to a
   // busiest worker, whose previous strips are spaced one team apart.
-  Count peak = 0;
+  Count peak = 0, busiest_strips = 0;
   for (unsigned r = 0; r < p.shard_count(i); ++r) {
     const Count first = a.split ? p.row_cut(i, r) / 8 : 0;
     const Count last = a.split ? round_up_div(p.row_cut(i, r + 1), 8) : qt;
     const Count strips = round_up_div(last - first, team);
+    busiest_strips = std::max(busiest_strips, strips);
     Count work = strips * kt;
     if (a.causal) {
       work = causal_pairs(last, kt, team);
@@ -335,6 +371,8 @@ constexpr void flash_cost(Estimate& e, const auto& p, int i) {
   if (scale >= 0) e.access(p, scale, 4);
   if (mask >= 0) e.access(p, mask, p.volumes[mask] * 4);
   e.scalar_ops = times(heads * pairs, 8 * 16 * 6 + 8 * width);
+  const auto serial = round_up_div(heads, a.workers);
+  e.loop_cycles = firmware::flash(peak * serial, busiest_strips * serial, depth, width, !a.transpose_key);
 }
 
 // Split V by columns where a single long head leaves many idle workers.
@@ -366,13 +404,12 @@ constexpr void try_flash_teams(Estimate& winner, auto& p, int i, const Traffic& 
     const Count scalar = std::max(scores, values) * kt + std::min(scores, values) + values;
     const unsigned active = (1 + peers) * strips;
     trial.scalar_ops = scalar * active * chips;
-    trial.finish(t, active, chips, rates);
+    trial.loop_cycles = firmware::flash(kt, 1, depth, columns, !a.transpose_key, peers);
     // A producer serves all copies of its packets. Even when the mean
     // endpoint is lightly loaded, its own K stream can set the limit.
     const Count producer = (keys + 8) * depth * 4 + packet * peers;
     const Count consumer = (keys + 8) * columns * 4 + packet;
-    trial.busiest_noc_bytes = std::max({trial.busiest_noc_bytes, producer, consumer});
-    trial.score(rates);
+    trial.finish(t, active, chips, rates, std::max(producer, consumer));
     if (trial.estimated_cycles < winner.estimated_cycles) {
       winner = trial;
       a.workers = active;
@@ -387,10 +424,11 @@ constexpr void other_cost(Estimate& e, const auto& p, int i, unsigned workers) {
   const auto& op = p.nodes[i];
   const auto method = p.steps[i].method;
   const Count n = p.volumes[i], input = p.volumes[a.args[0]];
+  const Count lanes = workers * p.shard_count(i);
+  const Count values = round_up_div(n, lanes);
   Count reads = input;
   e.scalar_ops = n;
   if (a.groups) {
-    const Count lanes = p.shard_count(i) * a.workers;
     if (!p.norm_capacity && n > 8192 * lanes) reads += 2 * (n - 6144 * lanes);
     e.scalar_ops = (p.norm_capacity ? 5 : 6) * n;
   } else if (method == Method::softmax) {
@@ -411,6 +449,23 @@ constexpr void other_cost(Estimate& e, const auto& p, int i, unsigned workers) {
   } else if (op.kind == Op::exp || op.kind == Op::gelu || op.kind == Op::silu) {
     e.scalar_ops = 8 * n;
   }
+  if (a.groups || method == Method::softmax)
+    e.loop_cycles = times(values, a.groups ? 36 : 86);
+  else if (method == Method::reduction) e.loop_cycles = firmware::reduction(p, i, values);
+  else if (op.kind == Op::transpose) e.loop_cycles = firmware::transpose(p, i, values);
+  else if (op.kind == Op::pool) {
+    const Count taps = op.kh * op.kw;
+    const Count pixels = round_up_div(values, p.width(i));
+    e.loop_cycles = plus(times(values, 12 * taps), times(pixels, 220 * (taps + 1)));
+  } else if (op.kind == Op::embedding) {
+    // One row lookup and pairs of 256-word IO calls per selected row.
+    e.loop_cycles = times(round_up_div(input, lanes), 260 + 480 * round_up_div(p.width(i), 256));
+  } else if (op.kind == Op::interpolate) {
+    // Each depth slice is read once and written to four neighbours.
+    const auto pixels = round_up_div(values, 4ull * p.width(i));
+    e.loop_cycles = times(pixels, 120 + 1100 * round_up_div(p.width(i), 128));
+  } else e.loop_cycles = firmware::pointwise(p, i, values);
+
   // Elementwise always loads the left strip, reuses identical operands
   // and can cache a trailing right-hand bias of at most one 512-word strip.
   const bool pointwise = !a.groups && method == Method::pointwise;
@@ -476,6 +531,7 @@ constexpr void try_pointwise(Estimate& winner, const Estimate& initial, auto& p,
       trial.access(p, lhs, n * 4);
       trial.access(p, rhs, Count(width) * teams * 4);
       trial.scalar_ops = round_up_div(rows, teams) * tile * workers;
+      trial.loop_cycles = times(round_up_div(rows, teams), 460 + tile * (op.kind == Op::divide ? 70 : 8));
       consider(trial, workers, tile);
     }
   }

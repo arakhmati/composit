@@ -26,6 +26,7 @@ inline void write_cost(std::ostringstream& out, const Cost& cost) {
       << ",\"noc_cycles\":" << cost.noc_cycles
       << ",\"ethernet_cycles\":" << cost.ethernet_cycles
       << ",\"sync_cycles\":" << cost.sync_cycles
+      << ",\"firmware_cycles\":" << cost.firmware_cycles
       << ",\"estimated_cycles\":" << cost.estimated_cycles;
 }
 

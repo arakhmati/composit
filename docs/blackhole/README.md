@@ -338,7 +338,7 @@ for op in sorted(p["operations"], key=lambda op: -op["estimated_cycles"])[:5]:
           op.get("block"), op["estimated_cycles"])
 ```
 
-The current rates are **uncalibrated**. Use scores to rank schedules under
+The rates are **uncalibrated on silicon**. Use scores to rank schedules under
 the same assumptions. TTSim can check output values, tile counts and byte
 counts. It cannot determine hardware cycles, latency or peak utilization.
 The illustrative clock rescales time with all rates held fixed per cycle.
@@ -530,8 +530,35 @@ DRAM     = busiest bank bytes / dram_bytes_per_cycle
 NoC      = busiest endpoint bytes / noc_bytes_per_cycle
 Ethernet = busiest directed link bytes / ethernet_bytes_per_cycle
 sync     = synchronization events × sync_cycles + acknowledgments × ack_cycles
-score    = max(compute, DRAM, NoC) + Ethernet + sync
+firmware = ceil(extra firmware cycles × firmware_percent / 100)
+score    = max(compute, DRAM, NoC) + Ethernet + sync + firmware
 ```
+
+The [firmware estimate](../../src/extensions/sonic/include/sonic/blackhole_firmware.hpp)
+prices work outside the overlapping resource limits. The host C++26
+compiler evaluates it for every candidate before selecting a schedule.
+It uses the emitted loop structure, shapes and placement. No simulator
+or runtime profiling step is required.
+
+* Grid dispatch includes tag invalidation, partition setup and the
+  serialized release signals at each level of the four-way barrier.
+* Products pay for panel packing, blocking transfers and depth slices.
+  An implicit convolution also gathers image patches. Reusing a window
+  avoids repeated address calculations for individual pixels.
+* Elementwise kernels pay per strip and per value. A broadcast can
+  shorten a strip. A transpose or reduction with a large stride can
+  replace contiguous loads with individual cache lookups. The model
+  distinguishes scalar math from vector setup and drain.
+* FlashAttention uses the busiest query worker's visible key blocks.
+  When a team splits the value columns, the slower of the score and
+  value loops determines steady-state time. The first and final
+  packets also contribute to elapsed time.
+* Graph reports include `serial_commands`, the estimated number of
+  Ethernet commands on the critical path, including replies. Halo
+  exchanges use two rounds of adjacent links. Group reductions use
+  the longer arm of the route. `controller_copy_bytes` counts local
+  SRAM copies by stage forwarding controllers. The `commands` and
+  `wire_bytes` totals still include every active link.
 
 The row kernel counts 15 issued words per tile including replay.
 The single-row broadcast variant counts seven. For image windows,
@@ -586,12 +613,22 @@ maximum cumulative wire traffic over those directions.
 | `ethernet_bytes_per_cycle` | 20 | bytes per directed link per cycle |
 | `sync_cycles` | 32 | cycles per blocking event |
 | `ack_cycles` | 128 | cycles per Ethernet acknowledgment |
+| `firmware_percent` | 100 | percent of the estimated extra firmware work |
 
 Pass any subset as `performance_model` to `mosaic.compile`,
 `mosaic.compile_graph` or `mosaic.evaluate`. Use positive 32-bit integers.
-The two synchronization rates may also be zero. The effective rates appear
-in `p["rates"]`. Changing rates without enabling tuning rescores the default
-schedule. Cached evaluation includes the rate values and tuning flag in its key.
+The two synchronization rates and `firmware_percent` may also be zero.
+The effective rates appear in `p["rates"]`. Changing rates without enabling
+tuning rescores the default schedule. Cached evaluation includes the rate values and tuning flag in its key.
+
+Use `performance_model={"firmware_percent": 0}` to restore the original
+bandwidth and issue score. With tuning enabled this can change which
+schedule wins. To isolate the prediction change, keep `autotune=False`
+and use the same graph and target for both builds. The firmware term
+appears in `p["firmware_cycles"]` and in each graph operation and
+candidate. The compiler rounds and sums the individual operations.
+For example, at an assumed 1 GHz, divide `p["estimated_cycles"]` by
+1,000 for microseconds or by 1,000,000 for milliseconds.
 
 Tile counts include edge padding and causal FlashAttention skips. The
 [traffic model](../../src/extensions/sonic/include/sonic/blackhole_traffic.hpp)
@@ -600,16 +637,21 @@ The [local estimates](../../src/extensions/sonic/include/sonic/blackhole_estimat
 approximate partial blocks, SRAM locality, scalar work, synchronization and
 accesses to the eight DRAM banks. They exclude compilation, host packing
 and transfers, instruction fetch, routing contention and launch time.
-The graph model charges transfer bytes without a per-request startup
-cost, so a traversal with more short reads can look optimistic. Compare the selected plan with
-`run(profile_path=...)` to check actual counters for a given workload.
+The loop budgets are approximate. Cache conflicts, short tails, bank
+queueing and data-dependent fallback paths can change the result.
+Compare `run(profile_path=...)` counters against the selected plan to
+check the predicted work. Hardware timing still requires a device run.
 
 Two specialized schedules have separate reports.
 
 * `scope="gemm"` compares streaming, single-operand panels and both
   whole-operand cache orders that fit the L1 limit. The model counts
-  padded transfers and 16 KiB bursts. For 8×256 by 256×16, the tuned
-  program reads the same 24,576 bytes in two requests instead of 32.
+  padded transfers and 16 KiB bursts. A single blocking endpoint
+  serializes command issue, payloads and matrix work. The firmware
+  term includes this serialization and the traversal loop. For 8×256
+  by 256×16, caching reduces the number of reads from 32 to two for
+  the same 24,576 bytes. The corresponding compiler estimates are
+  5,162 and 1,842 cycles.
 * `scope="v4_projections"` reports entries such as
   `p["projections"]["gate"]["batch"]` for one projection invocation on
   one chip. The [projection search](../../src/extensions/sonic/include/sonic/blackhole_v4_cost.hpp)
@@ -617,11 +659,13 @@ Two specialized schedules have separate reports.
   It scores producers and consumers of resident inputs together and
   requires each mode to score at least as well as its baseline. The decoder
   has no single static score because cache lengths and expert routes vary.
+  These specialized assembly projections retain their own issue and
+  bandwidth model. `firmware_percent` has no effect on their scores.
 
-#### Full-size Galaxy example
+#### Full-size Galaxy example with firmware costs disabled
 
 Compiling the [standard model-zoo cases](../../tests/mosaic/backends/sonic/test_blackhole_zoo.py)
-with the default rates produced these scores for one forward pass. All
+with `firmware_percent=0` produced these scores for one forward pass. All
 four builds targeted Galaxy. Active chips count the stages in the selected
 program. Exact scores can vary with tensor placement in the DRAM banks.
 
@@ -687,17 +731,20 @@ ResNet-50 and compute-limited for the VAE.
   chip and worker counts. These floors still assume perfect balance.
 * `with_hotspots_cycles`, `with_scalar_cycles` and `with_noc_cycles`
   successively restore the busiest worker and bank, scalar work and NoC
-  pressure. Add `p["ethernet_cycles"]` and `p["sync_cycles"]` to the
-  last value to recover the full score. The differences depend on this
-  order because local resources can overlap.
+  pressure. Add `p["ethernet_cycles"]`, `p["sync_cycles"]` and
+  `p["firmware_cycles"]` to the last value to recover the
+  full score. The differences depend on this order because local resources can overlap.
 
+The tables below compare the earlier resource-only estimates at
+[`b8128d1`](https://github.com/arakhmati/composit/commit/b8128d1)
+with their predecessor, both with firmware costs disabled.
 At an **illustrative 1 GHz**, one model cycle is 1 ns. The raw system
 floor uses all 32 chips. The placed floor uses the chosen placement.
 The previous estimates use [e5e517e](https://github.com/arakhmati/composit/commit/e5e517e8902a70b15d97d2f6c3b0a5c931bd8093)
 with the same logical inputs, tile counts and rates.
 A hardware benchmark is needed to determine the actual latency.
 
-| Model | FLOP/byte | Raw floor (µs) | Placed floor (ms) | Previous (ms) | New estimate (ms) | Estimate / placed floor |
+| Model | FLOP/byte | Raw floor (µs) | Placed floor (ms) | Previous (ms) | Resource estimate (ms) | Estimate / placed floor |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | BERT | 65.45 | 27.79 | 0.907 | 1.520 | 1.520 | 1.68× |
 | BERT QA | 65.54 | 27.75 | 0.907 | 1.532 | 1.532 | 1.69× |

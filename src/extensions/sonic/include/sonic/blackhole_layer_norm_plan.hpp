@@ -46,6 +46,7 @@ constexpr void layer_norm_cost(auto& e, const auto& p, int i) {
   // Price the busiest worker's whole rows. Each row needs two sums,
   // subtraction, square and division, two mean scales, epsilon and sqrt.
   e.scalar_ops = round_up_div(rows, a.workers) * a.workers * (5 * width + 4);
+  e.loop_cycles = times(round_up_div(rows, a.workers), 550 + 15 * width);
 }
 
 }  // namespace sonic::blackhole

@@ -24,15 +24,25 @@ def test_tiled_channel_vectors(tmp_path):
     a, b, c, d = (rng.integers(1, 9, size=768).astype(np.float32) for _ in range(4))
     y = ((cnp.asarray(x) + cnp.asarray(a)) - cnp.asarray(b)) * cnp.asarray(c) / cnp.asarray(d)
 
-    def compile_and_check(tune):
-        run = mosaic.compile(y, output_path=tmp_path, backend="sonic", target="blackhole", autotune=tune)
+    def compile_and_check(tune, firmware=100):
+        run = mosaic.compile(
+            y,
+            output_path=tmp_path,
+            backend="sonic",
+            target="blackhole",
+            autotune=tune,
+            performance_model={"firmware_percent": firmware},
+        )
         p = run.plan["performance"]
         assert len(p["operations"]) == 4
-        assert all(op["bias_tiles"] == tune for op in p["operations"])
+        # The bandwidth model favours narrow tiles. Charging the IO loop
+        # makes wide SFPU strips and a contiguous scalar divide cheaper.
+        calibrated = tune and firmware > 0
+        assert [op["bias_tiles"] for op in p["operations"]] == [tune, tune, tune, tune and not calibrated]
         reads = x.nbytes
         for index, op in enumerate(p["operations"]):
             teams = 77
-            if tune:
+            if op["bias_tiles"]:
                 tile = op["bias_columns"]
                 assert tile in ((128, 192, 256, 384) if op.get("sfpu") else (16, 32, 64))
                 columns = 768 // tile
@@ -48,7 +58,7 @@ def test_tiled_channel_vectors(tmp_path):
         assert p["dram_read_bytes"] == reads
         assert p["dram_write_bytes"] == x.nbytes
         if os.getenv("TT_METAL_SIMULATOR"):
-            path = tmp_path / f"bias-{tune}.json"
+            path = tmp_path / f"bias-{tune}-{firmware}.json"
             result = run(profile_path=path)
             np.testing.assert_allclose(result, ((x + a) - b) * c / d, rtol=2e-6)
             counters = json.loads(path.read_text())["totals"]
@@ -59,7 +69,11 @@ def test_tiled_channel_vectors(tmp_path):
     base = compile_and_check(False)
     tuned = compile_and_check(True)
     assert tuned["estimated_cycles"] < tuned["baseline_cycles"] == base["estimated_cycles"]
-    assert tuned["dram_read_bytes"] < x.nbytes + 4 * a.nbytes * 9  # Previous 64-column traversal.
+    assert all(op["sfpu"] and op["bias_columns"] >= 128 for op in tuned["operations"][:3])
+    legacy = compile_and_check(True, firmware=0)
+    assert legacy["estimated_cycles"] < legacy["baseline_cycles"]
+    assert legacy["dram_read_bytes"] < x.nbytes + 4 * a.nbytes * 9  # Previous 64-column traversal.
+    assert legacy["dram_read_bytes"] < tuned["dram_read_bytes"] < base["dram_read_bytes"]
 
 
 def test_small_vectors_share_the_launch_grid(tmp_path):

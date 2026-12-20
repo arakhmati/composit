@@ -9,6 +9,7 @@ struct Rates {
   unsigned noc_bytes_per_cycle = 32;   // Per endpoint.
   unsigned ethernet_bytes_per_cycle = 20;  // Per directed link.
   unsigned sync_cycles = 32, ack_cycles = 128;
+  unsigned firmware_percent = 100;  // Zero restores bandwidth/issue scoring.
 };
 
 using Count = unsigned long long;
@@ -22,9 +23,11 @@ struct Cost {
   Count payload_bytes{}, wire_bytes{}, commands{}, acknowledgments{}, busiest_link_bytes{};
   Count compute_cycles{}, dram_cycles{}, noc_cycles{}, ethernet_cycles{}, sync_cycles{}, estimated_cycles{};
 
+  Count firmware_cycles{};
+
   // Model the slowest concurrent resource in a kernel. Firmware completes
   // link exchanges and synchronization separately from the local kernel.
-  constexpr void score(Rates rates, Count issue_floor = 0) {
+  constexpr void score(Rates rates, Count issue_floor = 0, Count firmware_base = 0) {
     const Count tile_cycles = issue_floor > rates.mma_cycles ? issue_floor : rates.mma_cycles;
     compute_cycles = plus(times(max_mma_per_core, tile_cycles), times(scalar_ops, rates.scalar_cycles));
     dram_cycles = round_up_div(busiest_bank_bytes, rates.dram_bytes_per_cycle);
@@ -32,7 +35,10 @@ struct Cost {
     ethernet_cycles = round_up_div(busiest_link_bytes, rates.ethernet_bytes_per_cycle);
     sync_cycles = plus(times(sync_events, rates.sync_cycles), times(acknowledgments, rates.ack_cycles));
     auto local = compute_cycles > dram_cycles ? compute_cycles : dram_cycles;
-    estimated_cycles = plus(plus(local > noc_cycles ? local : noc_cycles, ethernet_cycles), sync_cycles);
+    firmware_cycles = plus(times(firmware_base / 100, rates.firmware_percent),
+                           round_up_div((firmware_base % 100) * rates.firmware_percent, 100));
+    estimated_cycles = plus(plus(local > noc_cycles ? local : noc_cycles, ethernet_cycles),
+                            plus(sync_cycles, firmware_cycles));
   }
 };
 }  // namespace sonic::blackhole

@@ -22,7 +22,16 @@ def test_preloads_share_expired_activation_storage(tmp_path):
         rng.integers(-1, 2, shape).astype(np.float32) for shape in ((16, 16), (16, 960), (960, 64), (64, 1792))
     )
     result = cnp.asarray(x) @ cnp.asarray(a) @ cnp.asarray(b) @ cnp.asarray(c)
-    run = mosaic.compile(result, output_path=tmp_path, backend="sonic", target="blackhole", autotune=True)
+    # Isolate the allocation decision. At a low DRAM rate the planner
+    # prefers to preload every reusable weight even after dispatch costs.
+    run = mosaic.compile(
+        result,
+        output_path=tmp_path,
+        backend="sonic",
+        target="blackhole",
+        autotune=True,
+        performance_model={"dram_bytes_per_cycle": 1},
+    )
     plan = run.plan
     perf = plan["performance"]
     assert perf["selected"] == "blocked"
