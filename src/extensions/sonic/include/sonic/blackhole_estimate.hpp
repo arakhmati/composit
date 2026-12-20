@@ -15,6 +15,7 @@ namespace sonic::blackhole {
 struct Estimate : Cost {
   Count reads[8]{}, writes[8]{}, port1[8]{};
   Count replay_words{};
+  Count padding_tiles{};  // Zero-filled 8x16 blocks, no matrix multiply.
   Count local_bytes{};  // Worker-to-worker SRAM reads and writes.
   Count idle_mma_slots{};
   unsigned alternatives{1}, grid{1};
@@ -171,11 +172,13 @@ struct ProductWork {
   unsigned n, k, heads, chips, rows, workers;
   Count strips, nt, kt, peak;
 
-  constexpr auto footprints(blocking::Footprints& cache, unsigned blocks) const {
+  constexpr bool broadcast_lhs() const { return !image && rows == heads; }
+
+  constexpr auto footprints(blocking::Footprints& cache, unsigned blocks, blocking::WindowLayout layout) const {
     // A sharded head can cross a rank boundary. Approximate its reads by
     // the mean local submatrix, keeping the full K for each output tile.
     return cache.lookup(round_up_div(rows, std::max(heads, chips)), n,
-                        std::max(1u, workers / ((heads + chips - 1) / chips)), image, blocks);
+                        std::max(1u, workers / ((heads + chips - 1) / chips)), image, blocks, layout);
   }
 };
 
@@ -215,7 +218,21 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
   const unsigned pieces = std::max(heads, chips);
   auto lhs = times(reads.lhs, pieces);
   Count zeroes = 0;
-  if (image && (op.ph || op.pw)) {
+  const auto cached = image ? blocking::patch_channels(p, i, block, row_input) : 0;
+  if (cached && row_input) {
+    if (reads.windows.pixels) {
+      lhs = times(reads.windows.pixels, cached * 4);
+      e.padding_tiles = times(reads.windows.padding, cached / 128);
+    } else {
+      // Unequal shard cuts use the mean window over the full image.
+      const auto window = blocking::window_traffic(op.dim(0), op.dim(1), op.dim(2));
+      const Count windows = times(reads.lhs_strips, pieces);
+      lhs = times(times(windows, window.pixels), cached * 4) / strips;
+      e.padding_tiles = round_up_div(times(times(windows, window.padding), cached / 128), strips);
+    }
+    // ZEROACC, pack address, PACR pair, completion wait and loop control.
+    zeroes = times(e.padding_tiles, 20);
+  } else if (image && (op.ph || op.pw)) {
     // ImageBlock::patch synthesizes padding locally. Apply the mean
     // valid tap fraction to reads, preserving all packing work and MMAs.
     const auto& input = p.nodes[a.args[0]];
@@ -223,20 +240,19 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     // One read per center pixel plus one halo pixel on each side of
     // every interior strip boundary. Image borders are synthesized zeros.
     const Count width = op.dim(2);
-    const bool window = blocking::patch_channels(p, i, block, row_input) != 0;
-    const Count w = window ? width + 2 * (width / 8 - 1)
+    const Count w = cached ? width + 2 * (width / 8 - 1)
                            : valid_taps(input.dim(2), width, op.kw, op.sw, op.pw);
     const Count pixels = Count(op.dim(1)) * op.dim(2), valid = h * w;
     const Count channels = lhs / 4 / op.kh / op.kw, tail = channels % pixels;
     const Count extra = tail * (valid / pixels) + tail * (valid % pixels) / pixels;
     lhs = times(4, plus(times(channels / pixels, valid), extra));
-    // Row unpacking still synthesizes zeros on image boundaries. In
-    // the cached case, padding is created just once per ten-pixel span.
-    const Count filled = window ? times(channels / 8, 10 * op.kh) : times(channels, op.kh * op.kw);
+    const Count filled = times(channels, op.kh * op.kw);
     if (filled > lhs / 4) zeroes = filled - lhs / 4;
   }
   e.access(p, a.args[0], lhs);
-  e.access(p, a.args[1], times(reads.rhs, pieces));
+  // The upload includes a whole final 16-column panel for a packed RHS.
+  const Count rhs = a.packed_rhs ? times(reads.rhs_panels, 64ull * k) : reads.rhs;
+  e.access(p, a.args[1], times(rhs, pieces));
   const Count slices = round_up_div(k, blocking::block(block, image).depth);
   // The scalar loops visit complete physical tiles even on short rows,
   // columns and K slices. A prepacked panel only needs its K tail filled.
@@ -248,13 +264,16 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     // the slower of matrix throughput and expanded issue (ten address
     // and unpack words, four MVMULs and REPLAY). Setup and restoration
     // still serialize once per K slice on the busiest worker.
-    e.replay_words = 15;
+    // A single LHS row uses MVMUL broadcast, one unpack per
+    // operand, and one PACR even for adjacent column tiles.
+    const bool broadcast = work.broadcast_lhs();
+    e.replay_words = broadcast ? 7 : 15;
     const Count calls = times(times(peak, slices), workers * chips);
     // A multi-column panel uses eight strided PACRs per tile instead
     // of two contiguous packs. The final write is already row major.
-    const Count scatter = times(times(reads.joined_tiles, pieces), slices);
+    const Count scatter = broadcast ? 0 : times(times(reads.joined_tiles, pieces), slices);
     const Count setup = plus(times(calls, 23), times(scatter, 10));
-    const Count tails = lhs_words - reads.lhs / 4;
+    const Count tails = cached ? 0 : broadcast ? times(reads.lhs_strips, padded - k) : lhs_words - reads.lhs / 4;
     e.scalar_ops = plus(plus(setup, zeroes), times(plus(tails, rhs_words), pieces));
   } else {
     const Count sums = times(times(strips * nt, 8 * 16), slices);
@@ -355,7 +374,7 @@ constexpr void try_flash_teams(Estimate& winner, auto& p, int i, const Traffic& 
   winner.alternatives = trials;
 }
 
-constexpr void other_cost(Estimate& e, const auto& p, int i) {
+constexpr void other_cost(Estimate& e, const auto& p, int i, unsigned workers) {
   const auto& a = p.actions[i];
   const auto& op = p.nodes[i];
   const auto method = p.steps[i].method;
@@ -387,14 +406,19 @@ constexpr void other_cost(Estimate& e, const auto& p, int i) {
   // Elementwise always loads the left strip, reuses identical operands
   // and can cache a trailing right-hand bias of at most one 512-word strip.
   const bool pointwise = !a.groups && method == Method::pointwise;
-  if (pointwise && op.rank() && input == p.width(i)) reads = n;
+  // A zero-stride scalar uses io.get, which fetches an entire cache
+  // line once on every participating worker, even without tuning.
+  const Count scalar_words = 16ull * workers * p.shard_count(i);
+  if (pointwise && input == 1) reads = scalar_words;
+  else if (pointwise && op.rank() && input == p.width(i)) reads = n;
   e.access(p, a.args[0], 4 * reads);
   const int second = a.args[1];
   if (second < 0 || (pointwise && p.root(second) == p.root(a.args[0]) &&
                      p.nodes[second].same_shape(p.nodes[a.args[0]]))) return;
   Count count = op.kind == Op::embedding ? n : p.volumes[second];
-  if (pointwise && op.rank() && count == p.width(i))
-    count = count > 512 ? n : std::min(n, count * a.workers * p.shard_count(i));
+  if (pointwise && count == 1) count = scalar_words;
+  else if (pointwise && op.rank() && count == p.width(i))
+    count = count > 512 ? n : std::min(n, count * workers * p.shard_count(i));
   e.access(p, second, 4 * count);
 }
 
@@ -424,8 +448,7 @@ constexpr void try_pointwise(Estimate& winner, const Estimate& initial, auto& p,
     const unsigned workers = std::min<unsigned>(scalar ? std::min(initial.grid, 32u) : initial.grid, n / 16);
     if (workers > a.workers && n % 16 == 0) {
       auto trial = initial;
-      other_cost(trial, p, i);
-      if (scalar) trial.access(p, rhs, workers * 64 - 4);
+      other_cost(trial, p, i, workers);
       trial.scalar_ops = times(trial.scalar_ops / n, round_up_div(n / 16, workers) * 16 * workers);
       consider(trial, workers, 0);
     }

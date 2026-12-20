@@ -151,10 +151,15 @@ extern "C" unsigned sonic_readers(int i) {{ return plan.actions[i].readers; }}
     uploads = {}
     for node in inputs + weights:
         i = position[node]
+        packed = i in plan["packed_inputs"]
+        shape = graph.nodes[node]["shapes"][0]
+        upload_size = size(node)
+        if packed and len(shape) == 2:
+            upload_size += 4 * shape[0] * (-shape[1] % 16)
         uploads[node] = (
             library.sonic_address(i),
-            _input_ranges(library, i, plan["stages"], size(node)),
-            i in plan["packed_inputs"],
+            _input_ranges(library, i, plan["stages"], upload_size),
+            packed,
         )
     reads = [span for node in outputs for span in _output_ranges(library, position[node], plan["stages"], size(node))]
     return library.sonic_program().decode(), plan, uploads, reads, library.sonic_next_search()
@@ -239,6 +244,13 @@ class BlackholeProgram:
             if value.ndim == 4:  # OHWI filter
                 value = value.reshape(value.shape[0], -1).T
             k, n = value.shape
+            if n % 16:
+                # The last panel has fewer than 16 output columns. Populate
+                # it directly in panel order, without a padded K x N copy.
+                panels = np.zeros(((n + 15) // 16, k, 16), dtype="<f4")
+                panels[:-1] = value[:, : n // 16 * 16].reshape(k, n // 16, 16).transpose(1, 0, 2)
+                panels[-1, :, : n % 16] = value[:, n // 16 * 16 :]
+                return panels
             value = value.reshape(k, n // 16, 16).transpose(1, 0, 2)
         return np.ascontiguousarray(value, dtype="<f4")
 

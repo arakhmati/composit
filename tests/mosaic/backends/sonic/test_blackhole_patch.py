@@ -24,10 +24,12 @@ def _compile(path, image, filters, limit):
 
 
 @pytest.mark.skipif(not os.environ.get("TT_METAL_SIMULATOR"), reason="requires stock Blackhole TTSim")
-@pytest.mark.parametrize("width,channels", [(8, 128), (16, 256), (16, 512), (9, 128)])
-def test_horizontal_patch_reads(tmp_path, width, channels):
+@pytest.mark.parametrize(
+    "width,channels,batch", [(8, 128, 1), (16, 256, 1), (16, 512, 1), (9, 128, 1), (14, 256, 2), (7, 128, 1)]
+)
+def test_horizontal_patch_reads(tmp_path, width, channels, batch):
     rng = np.random.default_rng(30)
-    image = rng.integers(-2, 3, size=(1, 3, width, channels)).astype(np.float32)
+    image = rng.integers(-2, 3, size=(batch, 3, width, channels)).astype(np.float32)
     filters = rng.integers(-2, 3, size=(16, 3, 3, channels)).astype(np.float32)
     run = _compile(tmp_path, image, filters, 524288)
     (op,) = run.plan["performance"]["operations"]
@@ -37,21 +39,50 @@ def test_horizontal_patch_reads(tmp_path, width, channels):
     expected = sum(padded[:, i : i + 3, j : j + width] @ filters[:, i, j].T for i in range(3) for j in range(3))
     np.testing.assert_array_equal(run(profile_path=profile), expected)
 
-    # Seven valid kernel rows across the three output rows. Each complete
-    # strip needs its eight centers, plus two halos per interior boundary.
-    aligned = width % 8 == 0
-    pixels = width + 2 * (width // 8 - 1) if aligned else 3 * width - 2
-    reads = 7 * pixels * channels * 4 + op["workers"] * filters.nbytes
-    # Strided unpack consumes the same ten-pixel window in place for
-    # all three taps. A tile-packed gather only caches its eight centers.
-    cached = (op["block"][0] // 8) * (10 if op["row_input"] else 8)
-    assert op["patch_cache_bytes"] == (cached * channels * 4 if aligned else 0)
-    if aligned:
-        assert op["row_input"]
+    # Count the union of the three horizontal taps on each strip. A
+    # strip can straddle a row, an image boundary or the final tail.
+    pixels = 0
+    for start in range(0, batch * 3 * width, 8):
+        for dy in (-1, 0, 1):
+            sources = []
+            for pos in range(start, min(start + 8, batch * 3 * width)):
+                row, x = divmod(pos, width)
+                if 0 <= row % 3 + dy < 3:
+                    sources.extend((row + dy, ix) for ix in (x - 1, x, x + 1) if 0 <= ix < width)
+            pixels += len(set(sources)) if width >= 8 else len(sources)
+    reads = pixels * channels * 4 + op["workers"] * filters.nbytes
+    if width >= 8:
+        assert op["row_input"] and op["packer_zero_tiles"] > 0
+        assert op["patch_cache_bytes"] == (op["block"][0] // 8) * 10 * channels * 4
+        assert "bh_zero_tiles:" in next(tmp_path.glob("blackhole_*.S")).read_text()
+    else:
+        assert not op["patch_cache_bytes"] and "packer_zero_tiles" not in op
     assert op["patch_cache_bytes"] <= 96 * 1024
     totals = json.loads(profile.read_text())["totals"]
     assert totals["dram_read_bytes"] == op["dram_read_bytes"] == reads
-    assert totals["mma"] == op["mma"]
+    assert totals["mma"] == op["mma"] == ((batch * 3 * width + 7) // 8) * (9 * channels // 16)
+
+
+@pytest.mark.skipif(not os.environ.get("TT_METAL_SIMULATOR"), reason="requires stock Blackhole TTSim")
+def test_patch_worker_cuts(tmp_path):
+    # Full ResNet bottleneck. Disable shared SRAM caching to expose every
+    # repeated panel read to the simulator's DRAM counters. Worker cuts
+    # duplicate different bands, so an average halo count would be wrong.
+    rng = np.random.default_rng(351)
+    image = rng.integers(-2, 3, (1, 14, 14, 256)).astype(np.float32)
+    filters = rng.integers(-2, 3, (256, 3, 3, 256)).astype(np.float32)
+    run = _compile(tmp_path, image, filters, 524288)
+    (op,) = run.plan["performance"]["operations"]
+    assert not run.plan["cached_input_bytes"]
+    assert op["row_input"] and op["patch_cache_bytes"] and op["packer_zero_tiles"]
+    path = tmp_path / "cuts.json"
+    padded = np.pad(image, ((0, 0), (1, 1), (1, 1), (0, 0)))
+    expected = sum(padded[:, i : i + 14, j : j + 14] @ filters[:, i, j].T for i in range(3) for j in range(3))
+    np.testing.assert_array_equal(run(profile_path=path), expected)
+    totals = json.loads(path.read_text())["totals"]
+    assert totals["mma"] == op["mma"] == 25 * 16 * 144
+    for key in ("dram_read_bytes", "dram_write_bytes"):
+        assert totals[key] == op[key]
 
 
 def test_patch_scratch_exceeds_l1_limit(tmp_path):

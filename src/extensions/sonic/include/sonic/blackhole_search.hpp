@@ -5,6 +5,46 @@
 
 namespace sonic::blackhole {
 
+// The candidate's product shapes depend only on placement. Compute all
+// worker cuts once, independently of the rate model and the two unpack
+// modes. These tables exist only during constant evaluation.
+struct ProductChoices {
+  struct Team {
+    ProductWork work;
+    blocking::Reads footprints[blocking::count];
+  };
+  Team teams[3];  // Original grid, half grid and quarter grid.
+  unsigned count, blocks;
+};
+
+template <class Plan>
+consteval auto product_choices(const Plan& plan, Policy policy) {
+  constexpr auto products = std::ranges::count_if(Plan::nodes, [](const auto& n) {
+    return n.kind == Op::matmul || n.kind == Op::convolution;
+  });
+  std::array<ProductChoices, products> result{};
+  if (!plan.fits) return result;
+  blocking::Footprints cache;
+  unsigned next = 0;
+  for (int i = 0; i < Plan::size; ++i) {
+    const auto& a = plan.actions[i];
+    const auto kind = plan.nodes[i].kind;
+    if (plan.skip[i] || a.flash || (kind != Op::matmul && kind != Op::convolution)) continue;
+    const auto layout = blocking::window_layout(plan, i);
+    auto& choices = result[next++];
+    choices.blocks = policy == Policy::baseline ? 1 : a.packed_rhs ? blocking::count : blocking::ordinary_count;
+    for (unsigned w = a.workers; ; w = (w + 1) / 2) {
+      auto& team = choices.teams[choices.count++];
+      team.work = product_work(plan, i, w);
+      const auto* reads = team.work.footprints(cache, choices.blocks, layout);
+      for (unsigned b = 0; b < choices.blocks; ++b) team.footprints[b] = reads[b];
+      // Collectives have fixed barrier participation.
+      if (policy == Policy::baseline || a.split || w <= (a.workers + 3) / 4) break;
+    }
+  }
+  return result;
+}
+
 // The allocator owns the launch grid, which also determines the SRAM
 // stripe owners. Only change participation inside an operation's grid.
 template <class Plan>
@@ -52,10 +92,11 @@ struct Candidate {
     return barriers;
   }
 
-  consteval Candidate(const Plan& placement, Policy policy, Rates rates) : plan(placement), policy(policy) {
+  consteval Candidate(const Plan& placement, Policy policy, Rates rates, const auto& products)
+      : plan(placement), policy(policy) {
     if (!plan.fits) return;
     unsigned loaded[Plan::size]{};
-    blocking::Footprints cache;
+    unsigned next_product = 0;
     for (int i = 0; i < Plan::size; ++i) {
       if (plan.skip[i]) continue;
       auto& a = plan.actions[i];
@@ -69,11 +110,13 @@ struct Candidate {
       const unsigned cached = preload(initial, i, loaded);
       initial.access(plan, i, plan.volumes[i] * 4, true);
       const unsigned levels = (std::bit_width(3 * (grid - 1) + 1) - 1) / 2;
-      initial.sync_events = 2 * levels * (1 + cached + (t.commands != 0) + (a.groups ? 4 : 0));
+      initial.sync_events = 2 * levels * (1 - a.defer_barrier + cached + (t.commands != 0) + (a.groups ? 4 : 0));
       auto& winner = operations[i];
       const auto kind = plan.nodes[i].kind;
       const auto chips = plan.shard_count(i);
-      if (a.residual_relu) {
+      if (a.prepare_norm) {
+        prepare_cost(winner, initial, plan, i, t, rates);
+      } else if (a.residual_relu) {
         winner = initial;
         residual_cost(winner, plan, i);
         winner.finish(t, a.workers, chips, rates);
@@ -86,7 +129,7 @@ struct Candidate {
         winner = initial;
         if (a.flash) flash_cost(winner, plan, i);
         else if (a.layer_norm) layer_norm_cost(winner, plan, i);
-        else other_cost(winner, plan, i);
+        else other_cost(winner, plan, i, a.workers);
         winner.finish(t, a.workers, chips, rates);
         if (a.flash && a.split) try_flash_teams(winner, plan, i, t, rates, levels);
         if (policy != Policy::baseline && !a.flash && !a.groups && !a.layer_norm) {
@@ -94,14 +137,12 @@ struct Candidate {
           try_sfpu(winner, initial, plan, i, t, rates);
         }
       } else {
-        const auto original = a.workers;
-        const unsigned blocks = policy == Policy::baseline ? 1 :
-                                a.packed_rhs ? blocking::count : blocking::ordinary_count;
+        const auto& choices = products[next_product++];
         unsigned trials = 0;
-        for (unsigned w = original; ; w = (w + 1) / 2) {
-          const auto work = product_work(plan, i, w);
-          const auto* footprints = work.footprints(cache, blocks);
-          for (unsigned b = 0; b < blocks; ++b) {
+        for (unsigned j = 0; j < choices.count; ++j) {
+          const auto& [work, footprints] = choices.teams[j];
+          const unsigned w = work.workers;
+          for (unsigned b = 0; b < choices.blocks; ++b) {
             auto reads = footprints[b];
             reads.lhs *= work.k;
             reads.rhs *= work.k;
@@ -109,17 +150,20 @@ struct Candidate {
               auto trial = initial;
               product_cost(trial, plan, i, work, reads, b, mode != 0);
               trial.finish(t, w, chips, rates);
-              if (!trials || trial.estimated_cycles < winner.estimated_cycles) {
+              // Padded final panels can make the projection DRAM bound.
+              // Break a tie by removing dummy rows and scalar packing.
+              const bool less_packing = a.packed_rhs && work.n % 16 &&
+                  trial.estimated_cycles == winner.estimated_cycles && trial.scalar_ops < winner.scalar_ops;
+              if (!trials || trial.estimated_cycles < winner.estimated_cycles || less_packing) {
                 winner = trial;
                 a.workers = w;
                 a.blocking = b;
                 a.row_input = mode != 0;
+                a.broadcast_lhs = a.row_input && work.broadcast_lhs();
               }
               ++trials;
             }
           }
-          // Collectives have a fixed grid and barrier participation.
-          if (policy == Policy::baseline || a.split || w <= (original + 3) / 4) break;
         }
         winner.alternatives = trials;
       }
@@ -133,13 +177,15 @@ struct Candidate {
 
 template <class Plan, Rates rates, bool Tune, unsigned Rejected = 0>
 struct Search {
-  // Placement and kernel scoring are independent constant expressions.
+  // Placement, operand traffic and scoring are independent constant expressions.
   // Each gets the compiler's normal evaluation budget. Keep alternatives
   // uninstantiated on the default path.
   template <Policy P>
   static constexpr Plan placement{P};
   template <Policy P>
-  static constexpr Candidate<Plan> trial{placement<P>, P, rates};
+  static constexpr auto products = product_choices(placement<P>, P);
+  template <Policy P>
+  static constexpr Candidate<Plan> trial{placement<P>, P, rates, products<P>};
 
   static constexpr auto options = [] consteval {
     constexpr auto& base = trial<Policy::baseline>;
@@ -253,10 +299,13 @@ struct Search {
       if (a.bias_columns) out << ",\"bias_columns\":" << a.bias_columns;
       if (a.sfpu) out << ",\"sfpu\":true";
       if (a.residual_relu) out << ",\"residual_relu\":true,\"fused_ops\":2";
+      if (a.prepare_norm) out << ",\"prepare_norm\":true,\"fused_ops\":2";
       if (const auto bytes = op.secondary_reads()) out << ",\"dram_read_bytes_port1\":" << bytes;
       if (op.replay_words) out << ",\"replay_words_per_mma\":" << op.replay_words;
+      if (op.padding_tiles) out << ",\"packer_zero_tiles\":" << op.padding_tiles;
       if (a.channel_chain) {
         const auto kind = plan.nodes[i].kind;
+        if (a.args[4] >= 0 && plan.actions[a.args[4]].prepare_norm) out << ",\"prepared_inverse\":true";
         out << ",\"channel_chain\":true,\"fused_ops\":"
             << 1 + (a.args[2] >= 0) + 2 * (a.args[3] >= 0) + (kind != Op::add);
         if (a.sfpu && vector_nonlinear(kind, a.args[2] >= 0, a.args[3] >= 0))
@@ -268,6 +317,11 @@ struct Search {
       if (!a.flash && (kind == Op::matmul || kind == Op::convolution)) {
         out << ",\"packed_rhs\":" << (a.packed_rhs ? "true" : "false");
         out << ",\"row_input\":" << (a.row_input ? "true" : "false");
+        if (a.broadcast_lhs) out << ",\"broadcast_lhs\":true";
+        if (a.packed_rhs && plan.width(i) % 16) {
+          const int rhs = a.args[1];
+          out << ",\"rhs_padding_bytes\":" << std::size_t(plan.nodes[rhs].dim(0)) * (16 - plan.width(i) % 16) * 4;
+        }
         const auto b = blocking::block(a.blocking, kind == Op::convolution);
         out << ",\"block\":[" << b.rows << "," << b.columns << "," << b.depth << "]";
         if (kind == Op::convolution)

@@ -329,9 +329,9 @@ allocations. Each product tries four output block shapes, plus three more
 panels for eligible packed operands. Stage-local products can also use
 the original worker count, half, or a quarter, rounded up. The launch grid stays
 fixed for barriers and SRAM ownership. The planner caches per-depth
-operand counts for identical output shapes and worker counts during
-constant evaluation. Placement and kernel scoring use separate constant
-expressions. The device retains only the chosen schedule.
+operand counts for identical output shapes, patch layouts and worker
+counts during constant evaluation. Placement, operand traffic and kernel
+scoring use separate constant expressions. The device retains only the chosen schedule.
 Sharded products use the full grid. FlashAttention can assign a team
 to each eight-row query strip. Idle cores still join the grid barriers.
 K slices and accumulation order stay fixed. The search respects
@@ -347,6 +347,11 @@ The planner can reduce data movement and divide work across cores in several way
   reader needing the original layout prevents packing. See
   `run.plan["packed_inputs"]`. The host packs frozen weights once
   and repacks mutable inputs on each call.
+* A multi-worker projection with a single output row can also pack an
+  incomplete final panel. The host appends zero columns to that panel.
+  `rhs_padding_bytes` counts the extra upload and storage. The result
+  keeps its logical width. A shared view or another consumer that needs
+  the original order prevents this transformation.
 * [Preloading](../../src/extensions/sonic/include/sonic/blackhole_device.hpp)
   packed weights alternates 4 KiB destination pages between two NoC
   ports on each DRAM bank. The eight banks and 64 KiB DRAM stripes stay
@@ -361,15 +366,24 @@ The planner can reduce data movement and divide work across cores in several way
   four MVMUL precision phases. Each subsequent tile replays that
   sequence. Alternating source banks lets unpacking proceed while
   the previous matrix operation finishes.
+* For a single LHS row, `broadcast_lhs` selects the hardware MVMUL
+  broadcast mode. The worker unpacks a single row, packs one row and
+  restores the 8-row configuration before the next kernel.
 * The packer writes adjacent 8×16 tiles directly into the final row
   layout in L1. The first depth slice overwrites the accumulator.
   Later slices add FP32 results in order with [`Pack_L1_Acc`](https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/TensixCoprocessor/Packers/Accumulation.md).
   The worker writes one contiguous range per output row and restores
   the pack and unpack settings for the next kernel.
-* For 3×3 stride-one convolutions with one pixel of padding and widths
-  divisible by eight, a worker can cache eight pixels plus their two
-  neighbors. All three horizontal taps share the same data. This path
-  supports 128, 256 or 512 input channels within a 96 KiB scratch limit.
+* For 3×3 stride-one convolutions with one pixel of padding, the
+  [row kernel](../../src/extensions/sonic/include/sonic/blackhole_image.hpp)
+  can cache eight pixels and two neighbors. All three horizontal taps
+  share the window. This works at widths of at least eight pixels with
+  128, 256 or 512 input channels within a 96 KiB scratch limit.
+  When a strip crosses a row boundary, the left tap needs a zero before
+  the second row. The center tap restores the last pixel of the first
+  row. The right tap masks the first pixel of the second row. This
+  preserves the flattened tile count and works across batch boundaries.
+  `ZEROACC` and the packer fill padding in 128-float units.
 * [Dense FP32 loops](../../src/extensions/sonic/include/sonic/blackhole_pointwise.hpp)
   can use the Tensix special function unit (SFPU) for add, subtract and
   multiply. The [instruction generator](../../src/extensions/sonic/include/sonic/blackhole_vector_isa.hpp)
@@ -384,6 +398,13 @@ The planner can reduce data movement and divide work across cores in several way
   operation separately. Large denominators that need numerator rescaling
   use the scalar path. A fused SFPU ReLU tests the FP32 sign and
   magnitude together to keep negative zero and NaNs intact.
+* With a private `sqrt(variance + epsilon)` feeding a normalized channel
+  kernel, a single-stage plan can prepare one reciprocal vector per
+  forward pass. The compiler requires a channel vector and a scalar
+  supplied directly as inputs. The `prepare_norm` kernels can share
+  a final barrier when consecutive, and their `prepared_inverse`
+  consumers reuse the values across row teams. Visible or shared
+  intermediate results keep the original computation.
 * A single-stage plan can also combine a dense addition with ReLU
   (`residual_relu`). The inputs must have identical shapes and contain
   a whole number of 64-element groups. The sum must be private. A
@@ -460,6 +481,12 @@ score    = max(compute, DRAM, NoC) + Ethernet + sync
 ```
 
 The row kernel counts 15 issued words per tile including replay.
+The single-row broadcast variant counts seven. For image windows,
+`packer_zero_tiles` counts the estimated padding tiles, charged at
+20 work units each. The planner accounts for the specific bands
+repeated by worker cuts on one chip and on equal, row-aligned shards.
+Other shard layouts use the mean window cost. A scalar read through
+`io.get` costs one 64-byte cache line per worker.
 The model assumes the instruction stream can overlap matrix execution.
 It charges 23 additional setup and restore work units per row-kernel
 call and ten more for a strided pack. The scalar traversal charges
@@ -542,8 +569,8 @@ program. Exact scores can vary with tensor placement in the DRAM banks.
 | --- | --- | ---: | ---: | ---: | ---: |
 | BERT | `fused_stage` | 1 | 11,674,838 | 1,519,720 | 5,455,872 |
 | BERT QA | `fused_stage` | 1 | 11,696,248 | 1,532,099 | 5,456,640 |
-| ResNet-50 | `fused_stage` | 1 | 8,727,795 | 762,874 | 2,072,704 |
-| VAE decoder | `fused_shards` | 32 | 40,809,426 | 7,445,937 | 615,825,408 |
+| ResNet-50 | `fused_stage` | 1 | 8,727,742 | 665,151 | 2,072,704 |
+| VAE decoder | `fused_shards` | 32 | 40,809,426 | 7,439,280 | 615,825,408 |
 
 The first three programs avoided inter-chip transfers. The VAE kept
 160 of 162 operations distributed. For 4,096 queries, each chip uses
@@ -606,31 +633,38 @@ ResNet-50 and compute-limited for the VAE.
 
 At an **illustrative 1 GHz**, one model cycle is 1 ns. The raw system
 floor uses all 32 chips. The placed floor uses the chosen placement.
-The previous estimates use [3a2d22a](https://github.com/arakhmati/composit/commit/3a2d22a90713c4fd50068d1917058494cfedda3a)
-with the same shapes and rates. The new estimates include the cost of
-the generated SFPU activation loops and fused residuals. A hardware
-benchmark is needed to determine the actual latency.
+The previous estimates use [2ba37f2](https://github.com/arakhmati/composit/commit/2ba37f2d142bc6ebe62b51716cf289c6cd1083be)
+with the same logical inputs, tile counts and rates. The new plans
+include updated accounting for padding, broadcast reads and worker cuts.
+A hardware benchmark is needed to determine the actual latency.
 
 | Model | FLOP/byte | Raw floor (µs) | Placed floor (ms) | Previous (ms) | New estimate (ms) | Estimate / placed floor |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| BERT | 65.45 | 27.79 | 0.907 | 1.739 | 1.520 | 1.68× |
-| BERT QA | 65.54 | 27.75 | 0.907 | 1.752 | 1.532 | 1.69× |
-| ResNet-50 | 82.33 | 8.39 | 0.380 | 0.805 | 0.763 | 2.01× |
-| VAE decoder | 397.99 | 2,368.56 | 2.445 | 8.161 | 7.446 | 3.05× |
+| BERT | 65.45 | 27.79 | 0.907 | 1.520 | 1.520 | 1.68× |
+| BERT QA | 65.54 | 27.75 | 0.907 | 1.532 | 1.532 | 1.69× |
+| ResNet-50 | 82.33 | 8.39 | 0.380 | 0.763 | 0.665 | 1.75× |
+| VAE decoder | 397.99 | 2,368.56 | 2.445 | 7.446 | 7.439 | 3.04× |
 
-The pointwise columns sum operations with `method="pointwise"`, including
-their synchronization and communication. Both BERT graphs use 12 bias
-and GELU kernels. ResNet-50 combines all 16 residual additions with ReLU.
-The VAE decoder keeps its scale, bias and SiLU kernels on the chips that
-hold each band. Gap closed measures the change in total estimated time
-above each plan's own placed floor.
+ResNet-50 prepares 53 channel vectors before their consumers. Its
+pointwise work falls from 182.304 to 139.766 µs. The five stride-one
+3×3 convolutions at 14×14 fall from 83.620 to 59.870 µs together.
+Padding the 2,048 × 1,000 classifier weights to 1,008 columns adds
+65,536 bytes. The classifier projection drops from 49.848 to 22.358 µs.
+Preparing normalization vectors saves 62,992 DRAM bytes elsewhere,
+so the net increase is 2,544 bytes per forward.
 
-| Model | Previous pointwise (µs) | New pointwise (µs) | Forward time saved | Remaining gap (ms) | Gap closed |
+Seven 128×128 VAE convolutions switch to 24×80 output blocks, reducing
+modeled NoC traffic by 14.30 GB in total. Their combined estimate
+drops by only 6.657 µs because computation overlaps with transfers.
+The NoC columns below sum modeled traffic, in decimal megabytes.
+Gap closed compares each estimate minus its own placed floor.
+
+| Model | Previous NoC (MB) | New NoC (MB) | Forward time saved (µs) | Remaining gap (ms) | Gap closed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| BERT | 396.9 | 177.5 | 12.6% | 0.612 | 26.4% |
-| BERT QA | 395.6 | 176.2 | 12.5% | 0.625 | 26.0% |
-| ResNet-50 | 224.0 | 182.3 | 5.2% | 0.383 | 9.8% |
-| VAE decoder | 2,178.6 | 1,463.1 | 8.8% | 5.001 | 12.5% |
+| BERT | 4,127.40 | 4,127.40 | 0.000 | 0.612 | 0.0% |
+| BERT QA | 4,127.89 | 4,127.89 | 0.000 | 0.625 | 0.0% |
+| ResNet-50 | 1,917.17 | 1,800.44 | 97.723 | 0.285 | 25.5% |
+| VAE decoder | 358,961.43 | 344,664.33 | 6.657 | 4.994 | 0.1% |
 
 The following breakdown attributes that remaining gap in **microseconds**
 using the order above. The scalar column includes vector work and
@@ -641,8 +675,8 @@ assumptions of the cost model.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | BERT | 54.4 | 424.1 | 18.4 | 0.0 | 115.5 |
 | BERT QA | 54.1 | 437.0 | 17.7 | 0.0 | 116.2 |
-| ResNet-50 | 35.9 | 255.0 | 4.7 | 0.0 | 87.3 |
-| VAE decoder | 203.9 | 1,553.0 | 630.4 | 1,377.8 | 1,235.8 |
+| ResNet-50 | 35.1 | 185.4 | 4.2 | 0.0 | 60.4 |
+| VAE decoder | 203.9 | 1,546.3 | 630.4 | 1,377.8 | 1,235.8 |
 
 ### Model zoo checks
 
@@ -661,8 +695,8 @@ to DRAM.
 
 ```bash
 python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{attention,ops,pipeline,sharding,spatial,zoo}.py
-python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{isa,tuning,packing,patch,bias_tiles,flash_sharding,flash_teams}.py
-python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{channels,layer_norm,vector,vector_relu,residual}.py
+python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{isa,tuning,packing,patch,classifier,bias_tiles,flash_sharding,flash_teams}.py
+python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{channels,layer_norm,vector,vector_relu,residual,prepare_norm}.py
 ```
 
 ## Profile Sonic on stock TTSim

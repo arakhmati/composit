@@ -15,7 +15,7 @@ struct PatchCache<0> {};
 // Keep pixels in NHWC and gather one depth slice of the implicit patch
 // matrix into L1. Filters may be OHWI or uploaded as packed RHS panels.
 template <unsigned Rows, unsigned Columns, bool PackedRHS = false, unsigned CachedChannels = 0,
-          bool RowInput = false>
+          bool RowInput = false, bool RowSeams = false>
 struct ImageBlock : BlockedProduct<Rows, Columns, 128, PackedRHS, RowInput>, PatchCache<Rows / 8 * (RowInput ? 10 : 8) * CachedChannels> {
   static constexpr unsigned depth = 128;
   static_assert(CachedChannels % depth == 0);
@@ -25,6 +25,47 @@ struct ImageBlock : BlockedProduct<Rows, Columns, 128, PackedRHS, RowInput>, Pat
   using Base::tile;
   using Base::smaller;
   using Base::split;
+
+  // The horizontal taps read slots [0,8), [1,9), [2,10) in that order.
+  // When a strip crosses a row boundary, the first tap needs a zero
+  // immediately before the second row. Restore the first row's last
+  // pixel for the center tap, then mask the second row's first pixel
+  // for the right tap. Every real pixel is fetched at most once.
+  template <class IO>
+  void window(IO& io, float* dest, unsigned input, unsigned batch, unsigned height, unsigned width,
+              unsigned pixel, unsigned tap) {
+    constexpr unsigned c = CachedChannels;
+    static_assert(c && c % 128 == 0);
+    const unsigned x = pixel % width, dx = tap % 3, dy = tap / 3;
+    auto clear = [&](unsigned slot, unsigned size) {
+      if (size) bh_zero_tiles(dest + slot * c, size * (c / 128));
+    };
+    auto valid = [&](unsigned pos) { return pos / width % height + dy - 1 < height; };
+    auto read = [&](unsigned slot, unsigned pos, unsigned size) {
+      io.read(input + (pos + dy * width - width) * c * 4, dest + slot * c, size * c * 4);
+    };
+    if constexpr (RowSeams) {
+      const unsigned n = width - x, next = pixel + n;
+      if (n < 8 && next < batch * height * width) {
+        if (!dx) {
+          if (valid(pixel)) read(0, pixel - 1, n);
+          else clear(0, n);
+          clear(n, 1);
+          if (valid(next)) read(n + 1, next, 9 - n);
+          else clear(n + 1, 9 - n);
+        } else if (dx == 1) {
+          if (valid(pixel)) read(n, next - 1, 1);
+        } else if (valid(next)) clear(n + 1, 1);
+        return;
+      }
+    }
+    if (dx) return;
+    if (!valid(pixel)) return clear(0, 10);
+    const unsigned begin = x == 0, end = smaller(10, width - x + 1);
+    clear(0, begin);
+    read(begin, pixel + begin - 1, end - begin);
+    clear(end, 10 - end);
+  }
 
   // Gather a slice of one flattened kh x kw x channels patch. Adjacent
   // horizontal taps can share a read even for a three-channel input.
@@ -58,22 +99,11 @@ struct ImageBlock : BlockedProduct<Rows, Columns, 128, PackedRHS, RowInput>, Pat
       pixel += first;
       const unsigned base = input + (pixel / (oh * ow)) * height * width * channels * 4;
       if constexpr (CachedChannels && RowInput) {
-        // Only complete, row-aligned strips use this path. One read of
-        // the centers and available halos serves three horizontal taps.
         const unsigned tap = start / CachedChannels;
-        auto* window = this->centers + (r / 8) * 10 * CachedChannels;
-        if (start % (3 * CachedChannels) == 0) {
-          const unsigned y = pixel / width % height + tap / 3 - 1;
-          const unsigned x = pixel % width;
-          const unsigned left = x == 0, right = x + 8 == width;
-          const unsigned begin = y < height ? left * CachedChannels : 0;
-          const unsigned end = y < height ? (10 - right) * CachedChannels : 0;
-          for (unsigned j = 0; j < begin; ++j) window[j] = 0;
-          if (end) io.read(base + (y * width + x + left - 1) * CachedChannels * 4,
-                           window + begin, (end - begin) * 4);
-          for (unsigned j = end; j < 10 * CachedChannels; ++j) window[j] = 0;
-        }
-        return window + (tap % 3) * CachedChannels + start % CachedChannels;
+        auto* strip = this->centers + (r / 8) * 10 * CachedChannels;
+        if (start % CachedChannels == 0 && (RowSeams || tap % 3 == 0))
+          window(io, strip, input, batch, height, width, pixel, tap);
+        return strip + (tap % 3) * CachedChannels + start % CachedChannels;
       } else if constexpr (CachedChannels) {
         // For a unit-stride 3x3 filter, eight output pixels reuse the same
         // eight center pixels across all three horizontal taps. Read them

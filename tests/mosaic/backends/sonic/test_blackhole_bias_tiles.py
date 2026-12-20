@@ -78,6 +78,11 @@ def test_small_vectors_share_the_launch_grid(tmp_path):
         result = run(profile_path=path)
         np.testing.assert_allclose(result, np.maximum(x, 0) + np.sqrt(v + 1.0), rtol=2e-6)
         assert json.loads(path.read_text())["totals"]["dram_read_bytes"] == p["dram_read_bytes"]
+        baseline = mosaic.compile(y, output_path=tmp_path, backend="sonic", target="blackhole")
+        baseline(profile_path=path)
+        expected_reads = x.nbytes + v.nbytes + 64  # A single worker fetches the scalar.
+        assert json.loads(path.read_text())["totals"]["dram_read_bytes"] == expected_reads
+        assert baseline.plan["performance"]["dram_read_bytes"] == expected_reads
 
 
 def test_bias_tiles_require_trailing_channel_broadcast(tmp_path):

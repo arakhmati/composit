@@ -74,6 +74,26 @@ struct Elementwise {
     }
   }
 
+  // Match the separate add, sqrt and channel reciprocal operations,
+  // including their FP32 rounding. Even the largest finite FP32 square
+  // root stays below divide's numerator-rescaling threshold.
+  template <class IO>
+  void prepare_norm(IO& io, unsigned variance, unsigned eps, unsigned out,
+                    unsigned size, unsigned index, unsigned workers) {
+    const auto [begin, end] = partition(size, index, workers);
+    io.read(eps, scratch, sizeof(float));
+    const float epsilon = scratch[0];
+    for (unsigned j = begin; j < end; j += block) {
+      const unsigned count = end - j < block ? end - j : block;
+      io.read(variance + j * 4, scratch, count * 4);
+      for (unsigned k = 0; k < count; ++k) {
+        const float sum = __builtin_assoc_barrier(scratch[k] + epsilon);
+        scratch[k] = divide(1.0f, unary(Op::sqrt, sum));
+      }
+      io.write(out + j * 4, scratch, count * 4);
+    }
+  }
+
   // Flatten the largest suffix with a constant input stride. Most
   // elementwise expressions collapse to a single contiguous traversal.
   static unsigned span(unsigned rank, const unsigned* shape, const unsigned* strides, unsigned& step) {

@@ -55,10 +55,11 @@ struct alignas(64) BlockedProduct {
     return {first, first + share + (index < extra)};
   }
 
-  template <bool Transposed, unsigned WindowPitch = 0, class IO, class LoadRow>
+  template <bool Transposed, unsigned WindowPitch = 0, bool Broadcast = false, class IO, class LoadRow>
   void multiply(IO& io, const LoadRow& load_row, unsigned b, unsigned c, unsigned m, unsigned k, unsigned n,
                 unsigned index, unsigned cores) {
     static_assert(!RowInput || (WindowPitch ? WindowPitch : Depth) <= 4080);
+    static_assert(!Broadcast || (RowInput && !Transposed && !WindowPitch));
     auto block = [&](unsigned row, unsigned col, unsigned nr, unsigned nc) {
       const unsigned out_pitch = (nc + 15) / 16 * 16;
       for (unsigned start = 0; start < k; start += Depth) {
@@ -67,7 +68,10 @@ struct alignas(64) BlockedProduct {
         for (unsigned r = 0; r < nr; r += 8) {
           const float* panel = lhs;
           const unsigned lanes = smaller(8, nr - r);
-          if constexpr (WindowPitch) {
+          if constexpr (Broadcast) {
+            load_row(row, start, count, 0, lhs);
+            for (unsigned d = count; d < 16 * tiles; ++d) lhs[d] = 0;
+          } else if constexpr (WindowPitch) {
             // Eight pixels share a ten-pixel, one-row window in L1.
             panel = load_row(row + r, start, count, r, line);
           } else {
@@ -83,7 +87,9 @@ struct alignas(64) BlockedProduct {
             }
           }
           for (unsigned j = 0; j < nc; j += 16) {
-            if constexpr (RowInput) {
+            if constexpr (Broadcast) {
+              bh_tile_row(panel, rhs[j / 16], sums + j, tiles, start != 0);
+            } else if constexpr (RowInput) {
               // Pack the first FP32 slice directly into L1. Each later
               // PACR adds one completed slice at the same address.
               bh_tile_rows(panel, rhs[j / 16], sums + r * Columns + j, tiles,
@@ -140,7 +146,7 @@ struct alignas(64) BlockedProduct {
   }
 };
 
-template <unsigned Rows, unsigned Columns, bool PackedRHS = false, bool RowInput = false>
+template <unsigned Rows, unsigned Columns, bool PackedRHS = false, bool RowInput = false, bool Broadcast = false>
 struct ProductBlock : BlockedProduct<Rows, Columns, 256, PackedRHS, RowInput> {
   static_assert(sizeof(BlockedProduct<Rows, Columns, 256, PackedRHS, RowInput>) <= 148 * 1024);
 
@@ -151,7 +157,7 @@ struct ProductBlock : BlockedProduct<Rows, Columns, 256, PackedRHS, RowInput> {
       io.read(a + (row * k + start) * 4, dest, count * 4);
       return dest;
     };
-    this->template multiply<false>(io, load, b, c, m, k, n, index, cores);
+    this->template multiply<false, 0, Broadcast>(io, load, b, c, m, k, n, index, cores);
   }
 };
 

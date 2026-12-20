@@ -18,11 +18,12 @@ struct Action {
   bool flash{}, divide{}, transpose_key{}, causal{};
   unsigned stage{}, readers{}, address{}, workers{1};
   bool split{}, distributed{};  // Compute on all ranks, keep the result in slices.
+  bool prepare_norm{}, defer_barrier{};
   unsigned value_workers{};  // Cooperating V workers per eight Flash queries.
   unsigned groups{};  // Nonzero for spatial GroupNorm, before the affine transform.
   int load_before{-1};
   unsigned blocking{};  // Index into the product kernel block shapes.
-  bool packed_rhs{}, row_input{};
+  bool packed_rhs{}, row_input{}, broadcast_lhs{};
   unsigned bias_columns{};
   bool layer_norm{}, channel_chain{}, residual_relu{}, sfpu{};
   unsigned band_bytes{};  // Rank-relative SRAM origin for distributed intermediates.
@@ -489,14 +490,23 @@ struct Graph {
         if (nodes[src].kind != Op::Input) continue;
         const bool matrix = nodes[i].kind == Op::matmul && nodes[src].rank() == 2;
         const bool filter = nodes[i].kind == Op::convolution && nodes[src].rank() == 4;
-        if (j == 1 && id == src && !a.flash && (matrix || filter) && width(i) % 16 == 0 &&
+        // A multi-worker vector projection can stream the last panel
+        // through both DRAM ports too. Pad only its physical RHS.
+        const bool vector = matrix && volumes[i] == width(i) && a.workers > 1;
+        if (j == 1 && id == src && !a.flash && (matrix || filter) && (width(i) % 16 == 0 || vector) &&
             slots[src].last_use != size)
           packed_input[src] = true;
         else original[src] = true;
       }
     }
-    for (int i = 0; i < size; ++i)
+    for (int i = 0; i < size; ++i) {
       if (original[i]) packed_input[i] = false;
+      if (packed_input[i] && nodes[i].rank() == 2) {
+        // All consumers agree on this representation. Use its size for
+        // DRAM, preloads and SRAM while the graph keeps the logical N.
+        volumes[i] = std::size_t(nodes[i].dim(0)) * ((width(i) + 15) / 16 * 16);
+      }
+    }
     for (auto& a : actions)
       if (a.args[1] >= 0) a.packed_rhs = packed_input[a.args[1]];
   }
@@ -777,14 +787,15 @@ struct Graph {
     // statically compiled sequence, connected to the next by Ethernet.
     for (auto& n : workers) n = 1;
     unsigned ordinal = 0;
-    std::size_t inputs = 0;
+    int previous_norm = -1;
     for (int i = 0; i < size; ++i) {
       auto& action = actions[i];
-      if (nodes[i].kind == Op::Input) {
-        action.address = inputs;
-        inputs = arena::detail::add(inputs, arena::detail::align(nodes[i].volume() * sizeof(float)));
-      }
       if (skip[i]) continue;
+      // Consecutive preparation kernels only read graph inputs. Their
+      // outputs are all live until at least the end of this run, so one
+      // final grid barrier suffices even with arena reuse.
+      if (action.prepare_norm && previous_norm >= 0) actions[previous_norm].defer_barrier = true;
+      previous_norm = action.prepare_norm ? i : -1;
       action.stage = ordinal++ * stages / length;
       action.workers = parallelism(i);
       workers[action.stage] = std::max(workers[action.stage], action.workers);
@@ -815,6 +826,12 @@ struct Graph {
     reduce_traffic();
     if (policy == Policy::streaming) for (bool& cache : shared) cache = false;
     if (policy != Policy::baseline) pack_weights();
+    std::size_t inputs = 0;
+    for (int i = 0; i < size; ++i) {
+      if (nodes[i].kind != Op::Input) continue;
+      actions[i].address = inputs;
+      inputs = arena::detail::add(inputs, arena::detail::align(volumes[i] * sizeof(float)));
+    }
     allocate(inputs, policy != Policy::baseline);
   }
 

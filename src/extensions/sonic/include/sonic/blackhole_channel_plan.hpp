@@ -28,6 +28,25 @@ constexpr bool residual_relu(auto& p, int i) {
   return true;
 }
 
+// Prepare a channel vector once for all row teams. Both intermediates
+// must be private because the sqrt slot will hold its reciprocal.
+constexpr void prepare_norm(auto& p, int denom) {
+  using graph::Op;
+  const auto& nodes = p.nodes;
+  const auto& op = nodes[denom];
+  if (op.kind != Op::sqrt || op.rank() != 1 || p.skip[denom] || !p.private_result(denom)) return;
+  const int sum = op.input();
+  if (nodes[sum].kind != Op::add || p.skip[sum] || !p.private_result(sum)) return;
+  const int var = nodes[sum].input(), eps = nodes[sum].input(1);
+  if (nodes[var].kind != Op::Input || !op.same_shape(nodes[var]) ||
+      nodes[eps].kind != Op::Input || nodes[eps].rank()) return;
+  auto& a = p.actions[denom];
+  a.prepare_norm = true;
+  a.args[0] = var;
+  a.args[1] = eps;
+  p.skip[sum] = true;
+}
+
 // Match from the last user backwards, before allocating the graph. Only
 // the trailing dimension may vary in a parameter. In particular a full
 // residual tensor must not be mistaken for a channel bias.
@@ -71,7 +90,32 @@ constexpr void channel_chain(auto& p, int i, bool sharded) {
     a.args[0] = nodes[sub].input();
     a.args[3] = nodes[sub].input(1);
     a.args[4] = nodes[div].input(1);
+    prepare_norm(p, a.args[4]);
   }
+}
+
+// Trade off the longest partition against duplicated scalar reads. Each
+// worker fetches one epsilon word and owns complete 16-float lines.
+constexpr void prepare_cost(auto& best, const auto& initial, auto& p, int i, const auto& t, Rates rates) {
+  auto& a = p.actions[i];
+  const Count n = p.volumes[i];
+  unsigned trials = 0;
+  for (unsigned strip : {128u, 64u, 32u, 16u}) {
+    const unsigned workers = std::min<Count>(initial.grid, round_up_div(n, strip));
+    if (trials && workers == a.workers) continue;
+    auto trial = initial;
+    trial.access(p, a.args[0], n * 4);
+    trial.access(p, a.args[1], workers * 4);
+    trial.scalar_ops = 3 * round_up_div(n / 16, workers) * 16 * workers;
+    trial.finish(t, workers, 1, rates);
+    if (!trials || trial.estimated_cycles < best.estimated_cycles) {
+      best = trial;
+      a.workers = workers;
+    }
+    ++trials;
+    if (workers == initial.grid) break;
+  }
+  best.alternatives = trials;
 }
 
 // Charge for the longest row band, the parameters each team loads once
@@ -85,6 +129,7 @@ constexpr bool channel_cost(auto& best, const auto& initial, auto& p, int i, con
   const Count rows = a.split ? p.row_cut(i, 1) : p.volumes[i] / width;
   const unsigned activation = op == Op::add ? 0 : op == Op::relu ? 1 : 8;
   const bool norm = a.args[3] >= 0, scale = a.args[2] >= 0;
+  const bool inverse = norm && p.actions[a.args[4]].prepare_norm;
   const unsigned arithmetic = 1 + scale + 2 * norm;
   unsigned trials = 0;
   for (unsigned tile : {512u, 384u, 256u, 192u, 128u, 64u, 48u, 32u, 16u}) {
@@ -95,19 +140,6 @@ constexpr bool channel_cost(auto& best, const auto& initial, auto& p, int i, con
         (a.split && rows * chips * width != p.volumes[i]))) continue;
     const unsigned teams = std::min<Count>(rows / pack, initial.grid / columns);
     if (!teams) continue;
-    const unsigned workers = columns * teams;
-    auto trial = initial;
-    trial.access(p, a.args[0], p.volumes[i] * 4);
-    // Shorter bands can have empty teams. Only active teams read the
-    // parameters, while the busiest rank still determines issue time.
-    Count readers = teams * chips;
-    if (a.split && rows * chips * width != p.volumes[i]) {
-      readers = 0;
-      for (unsigned r = 0; r < chips; ++r)
-        readers += std::min(teams, (p.row_cut(i, r + 1) - p.row_cut(i, r)) / pack);
-    }
-    for (int j = 1; j < 5; ++j)
-      if (a.args[j] >= 0) trial.access(p, a.args[j], Count(width) * readers * 4);
     const Count steps = round_up_div(rows / pack, teams);
     const Count scalar = steps * tile * (arithmetic + activation);
     const auto issue = norm ? normalized_cost(tile) : scale ? affine_cost(tile) : vector_cost(Op::add, tile);
@@ -122,16 +154,36 @@ constexpr bool channel_cost(auto& best, const auto& initial, auto& p, int i, con
     const Count vector = steps * group + (tile - span) * arithmetic;
     const bool sfpu = tile % 64 == 0 && vector < scalar;
     if (!sfpu && pack > 1) continue;
-    const Count work = (sfpu ? vector : scalar) + (norm ? span : 0);
-    trial.scalar_ops = times(work, workers * chips);
-    trial.finish(t, workers, chips, rates);
-    if (!trials || trial.estimated_cycles < best.estimated_cycles) {
-      best = trial;
-      a.workers = workers;
-      a.bias_columns = tile;
-      a.sfpu = sfpu;
-    }
-    ++trials;
+    const Count work = (sfpu ? vector : scalar) + (norm && !inverse ? span : 0);
+    auto consider = [&](unsigned active) {
+      const unsigned workers = columns * active;
+      auto trial = initial;
+      trial.access(p, a.args[0], p.volumes[i] * 4);
+      // Shorter bands can have empty teams. Only active teams read the
+      // parameters, while the busiest rank still determines issue time.
+      Count readers = active * chips;
+      if (a.split && rows * chips * width != p.volumes[i]) {
+        readers = 0;
+        for (unsigned r = 0; r < chips; ++r)
+          readers += std::min(active, (p.row_cut(i, r + 1) - p.row_cut(i, r)) / pack);
+      }
+      for (int j = 1; j < 5; ++j)
+        if (a.args[j] >= 0) trial.access(p, a.args[j], Count(width) * readers * 4);
+      trial.scalar_ops = times(work, workers * chips);
+      trial.finish(t, workers, chips, rates);
+      if (!trials || trial.estimated_cycles < best.estimated_cycles) {
+        best = trial;
+        a.workers = workers;
+        a.bias_columns = tile;
+        a.sfpu = sfpu;
+      }
+      ++trials;
+    };
+    // Prefer the fewest copies of the four normalization vectors that
+    // keep the same longest row band. Restore more teams if NoC wins.
+    const unsigned fewest = round_up_div(rows / pack, steps);
+    if (inverse && fewest < teams) consider(fewest);
+    consider(teams);
   }
   best.alternatives = trials;
   return trials != 0;

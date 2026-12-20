@@ -58,6 +58,14 @@ class Emitter {
         if (task.row_input) {
           type += ",true";
           field += "_rows";
+          if (channels && nodes[i].dim(2) % 8) {
+            type += ",true";
+            field += "_seams";
+          }
+          if (task.broadcast_lhs) {
+            type += ",true";
+            field += "_broadcast";
+          }
         }
       }
       type += ">";
@@ -161,13 +169,21 @@ class Emitter {
     const auto a = address(first), b = second >= 0 ? address(second) : "0u";
     const auto out = address(i);
     const Shape shape(node.shape.begin(), node.shape.end());
+    if (task.prepare_norm) {
+      scratch.insert("Elementwise element");
+      code << "work.element.prepare_norm(io," << a << "," << b << "," << out << "," << Plan.volumes[i]
+           << ",index," << task.workers << ");\n";
+      return;
+    }
     code << "io.invalidate();\n";
     if (task.channel_chain) {
       scratch.insert("Channels channels");
       auto param = [&](int j) { return task.args[j] < 0 ? std::string{"0u"} : address(task.args[j]); };
       const auto act = node.kind == Op::add ? Op::none : node.kind;
       code << "work.channels.run<Op(" << int(act) << ")," << task.bias_columns << ","
-           << (task.args[3] >= 0) << "," << (task.args[2] >= 0) << "," << task.sfpu << ">(io," << a << ","
+           << (task.args[3] >= 0) << "," << (task.args[2] >= 0) << "," << task.sfpu;
+      if (task.args[4] >= 0 && actions[task.args[4]].prepare_norm) code << ",true";
+      code << ">(io," << a << ","
            << param(3) << "," << param(4) << "," << param(2) << "," << b << "," << out << ","
            << shape.back() << "," << (task.split ? "last-first" : std::to_string(Plan.volumes[i] / shape.back()))
            << ",index," << task.workers << (task.split ? ",first" : "") << ");\n";
@@ -360,6 +376,15 @@ class Emitter {
     }
     if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.row_input; }))
       out << "asm(\".equ SONIC_ROW_INPUT, 1\");\n";
+    for (int i = 0; i < Plan.size; ++i) {
+      const auto& a = actions[i];
+      if (a.row_input && nodes[i].kind == Op::convolution && blocking::patch_channels(Plan, i, a.blocking, true)) {
+        out << "asm(\".equ SONIC_PATCH_ZERO, 1\");\n";
+        break;
+      }
+    }
+    if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.broadcast_lhs; }))
+      out << "asm(\".equ SONIC_BROADCAST_LHS, 1\");\n";
     out << "namespace sonic::blackhole {\n";
     if (Plan.stages > 1) {
       out << "[[gnu::used,gnu::section(\".routes\")]] constexpr pipeline::Edge routes[]={\n";
@@ -415,7 +440,7 @@ class Emitter {
         if (subset) code << "if(index<" << actions[i].workers << "){\n";
         command(i);
         if (subset) code << "}\n";
-        if (Plan.workers[stage] > 1) code << "state.grid.barrier();\n";
+        if (Plan.workers[stage] > 1 && !actions[i].defer_barrier) code << "state.grid.barrier();\n";
       }
       const bool send = stage + 1 < Plan.stages && crossing(stage, true);
       if (Plan.collective && send) code << "state.grid.barrier();\n";

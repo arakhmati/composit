@@ -19,6 +19,24 @@ bh_tile:
     ret
 .size bh_tile, .-bh_tile
 
+.ifdef SONIC_PATCH_ZERO
+# A zeroed accumulator is reusable across the entire padding run.
+# Keep L1 accumulation disabled. Wait before changing the pack address.
+.global bh_zero_tiles
+.type bh_zero_tiles, @function
+bh_zero_tiles:
+    li t0, 0xffef0000
+    li t1, 0xffe00000
+    bh_zero
+.Lzero_tiles:
+    bh_pack_reg a0
+    addi a0, a0, 512
+    addi a1, a1, -1
+    bnez a1, .Lzero_tiles
+    ret
+.size bh_zero_tiles, .-bh_zero_tiles
+.endif
+
 .ifdef SONIC_ROW_INPUT
 # Describe a row-major LHS as [8, pitch/16, 16]. Z steps through
 # the eight rows and Y steps along K. Both input bases stay fixed.
@@ -71,4 +89,35 @@ bh_tile_rows:
     bh_cfg 113, 1
     ret
 .size bh_tile_rows, .-bh_tile_rows
+
+.ifdef SONIC_BROADCAST_LHS
+# [1,K] × [K,16]. MVMUL broadcasts one LHS row. No dummy rows
+# need initialization, unpacking, or storage between depth slices.
+.global bh_tile_row
+.type bh_tile_row, @function
+bh_tile_row:
+    li t0, 0xffef0000
+    li t1, 0xffe00000
+    bh_lhs1
+    bh_cfg 112, 0x00100010
+    slli t3, a4, 19          # Pack_L1_Acc for later K slices
+    sw t3, 284(t0)
+    bh_zero
+    bh_operands a0, a1
+    bh_record_row
+    bh_unpack_panel
+    bh_mma1
+    addi a3, a3, -1
+    beqz a3, .Lbroadcast_pack
+.Lbroadcast_depth:
+    bh_replay_row
+    addi a3, a3, -1
+    bnez a3, .Lbroadcast_depth
+.Lbroadcast_pack:
+    bh_pack_address a2
+    bh_pack1
+    bh_wait 8
+    j .Lrestore
+.size bh_tile_row, .-bh_tile_row
+.endif
 .endif

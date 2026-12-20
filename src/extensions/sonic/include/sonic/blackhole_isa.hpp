@@ -98,6 +98,14 @@ consteval auto generate() {
   begin("bh_replay_rows");
   issue("REPLAY next K tile", encode(0x04, row_step << 4));
   end();
+  // A broadcast row only needs two unpacks and four MVMUL phases.
+  constexpr word broadcast_step = 2 + 4;
+  begin("bh_record_row");
+  issue("REPLAY record and execute", encode(0x04, (broadcast_step << 4) | 3));
+  end();
+  begin("bh_replay_row");
+  issue("REPLAY next K tile", encode(0x04, broadcast_step << 4));
+  end();
   begin("bh_unpack_rows");
   issue("UNPACR RHS advance Z", unpacr(false, 1));
   // The two Z counters step one L1 row and one SrcB row. Publish

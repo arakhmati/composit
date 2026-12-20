@@ -1,5 +1,7 @@
 #pragma once
 
+#include "blackhole_cost.hpp"
+#include "graph_op.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <vector>
@@ -23,31 +25,116 @@ constexpr Block block(unsigned index, bool convolution) {
   return convolution ? image[index] : product[index];
 }
 
-// A sharded image and every worker interval begin on an eight-pixel
-// boundary. Whole strips must also fit inside a single image row.
+// Each strip starts at a multiple of eight flattened pixels. The row
+// unpacker can repair a seam between two image rows in the same window.
 constexpr unsigned patch_pixels(unsigned index, bool row_input) {
   return block(index, true).rows / 8 * (row_input ? 10 : 8);
 }
 
-constexpr unsigned patch_channels(const auto& plan, int i, unsigned index, bool row_input) {
+constexpr unsigned patch_width(const auto& plan, int i, bool row_input) {
   const auto& op = plan.nodes[i];
   const auto& a = plan.actions[i];
   if (!a.packed_rhs || op.kh != 3 || op.kw != 3 || op.sh != 1 || op.sw != 1 ||
-      op.ph != 1 || op.pw != 1 || op.dim(2) % 8)
+      op.ph != 1 || op.pw != 1 || op.dim(2) < 8 || (!row_input && op.dim(2) % 8))
     return 0;
   const auto channels = plan.width(a.args[0]);
   if (channels != 128 && channels != 256 && !(row_input && channels == 512)) return 0;
-  return patch_pixels(index, row_input) * channels * 4 <= 96 * 1024 ? channels : 0;
+  return channels;
+}
+
+constexpr bool patch_fits(unsigned index, bool row_input, unsigned channels) {
+  return patch_pixels(index, row_input) * channels * 4 <= 96 * 1024;
+}
+
+constexpr unsigned patch_channels(const auto& plan, int i, unsigned index, bool row_input) {
+  const unsigned channels = patch_width(plan, i, row_input);
+  return patch_fits(index, row_input, channels) ? channels : 0;
+}
+
+// Count the reads and packer fills for sliding 10-pixel L1 windows.
+// Flat strips can cut a row at any of eight phases. Group equivalent
+// rows and batches, so the evaluation cost is independent of image size.
+struct WindowTraffic {
+  Count pixels{}, padding{};
+
+  constexpr void repeat(WindowTraffic span, Count copies) {
+    pixels += span.pixels * copies;
+    padding += span.padding * copies;
+  }
+};
+
+constexpr WindowTraffic window_traffic(Count batch, Count height, Count width) {
+  if (width % 8 == 0) {
+    const Count reads = batch * (3 * height - 2) * (width + 2 * (width / 8 - 1));
+    return {reads, batch * height * (width / 8) * 30 - reads};
+  }
+  const Count rows = batch * height, strips = round_up_div(rows * width, 8);
+  Count reads = 0, writes = strips * 30;  // Three vertical taps.
+  for (Count b = 0; b < std::min(8ull, batch); ++b) {
+    const Count copies = round_up_div(batch - b, 8);
+    for (Count y = 0; y < std::min(8ull, height); ++y) {
+      const Count offset = (b * height + y) * width % 8;
+      const Count taps = copies * (3 * round_up_div(height - y, 8) - (y == 0) - (y == (height - 1) % 8));
+      // Internal strip boundaries repeat two halo pixels. A seam
+      // inside a strip instead requires one slot update on either side.
+      reads += taps * (width + 2 * ((offset + width - 1) / 8));
+      writes += taps * ((offset != 0) + ((offset + width) % 8 != 0));
+    }
+  }
+  // The tail of the final image has no following row to mask.
+  if (rows * width % 8) writes -= height == 1 ? 1 : 2;
+  return {reads, writes - reads};
+}
+
+// All ranks cut equal, row-aligned bands identically. Only the first
+// and last rank lose a vertical tap. In a single-chip graph, account
+// for the two image rows (or batches) on either side of a strip seam.
+struct WindowLayout {
+  unsigned batch{}, height{}, width{}, channels{}, chips{};
+  constexpr bool operator==(const WindowLayout&) const = default;
+
+  constexpr WindowTraffic band(Count first, Count strips) const {
+    WindowTraffic result;
+    const Count rows = height / chips;
+    auto taps = [&](Count row) { return 3 * chips - (row % rows == 0) - (row % rows == rows - 1); };
+    for (Count i = first; i < first + strips; ++i) {
+      const Count y = i * 8 / width, x = i * 8 % width, n = width - x;
+      const auto left = taps(y);
+      Count reads, writes = 30 * chips;
+      if (n < 8 && y + 1 < batch * rows) {
+        const auto right = taps(y + 1);
+        reads = (n + 1) * left + (9 - n) * right;
+        writes += left + right;
+      } else {
+        reads = (std::min(n, 8ull) + (x != 0) + (n > 8)) * left;
+      }
+      result.pixels += reads;
+      result.padding += writes - reads;
+    }
+    return result;
+  }
+};
+
+constexpr WindowLayout window_layout(const auto& p, int i) {
+  const auto& op = p.nodes[i];
+  if (op.kind != graph::Op::convolution) return {};
+  const auto channels = patch_width(p, i, true);
+  if (!channels) return {};
+  const unsigned chips = p.shard_count(i);
+  if (chips > 1 && (op.dim(0) != 1 || op.dim(1) % chips || op.dim(2) % 8)) return {};
+  return {unsigned(op.dim(0)), unsigned(op.dim(1)), unsigned(op.dim(2)), channels, chips};
 }
 
 struct Reads {
   std::uint64_t lhs, rhs, joined_tiles, lhs_strips, rhs_panels;
+  WindowTraffic windows{};
 };
 
 // Operand bytes for one local product, before mapping each operand to
 // SRAM or DRAM. For convolution, m counts pixels and k includes the taps
 // of the implicit patch (including any zero padding).
-constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool convolution, unsigned index) {
+constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool convolution, unsigned index,
+                      WindowLayout layout = {}) {
   using U = std::uint64_t;
   if (!m || !n || !workers) return {};
   const auto b = block(index, convolution);
@@ -56,7 +143,12 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
   const U active = std::min<U>(workers, mt * nt);
   const U share = mt * nt / active, extra = mt * nt % active;
   const U pitch = U(k) * sizeof(float);
-  if (active == mt * nt) return {nt * m * pitch, mt * n * pitch, 0, mt * nt, mt * nt};
+  WindowTraffic windows;
+  const bool cached = layout.channels && patch_fits(index, true, layout.channels);
+  if (cached)
+    windows.repeat(window_traffic(layout.batch, layout.height, layout.width),
+                   active == mt * nt ? nt : (nt + width - 1) / width);
+  if (active == mt * nt) return {nt * m * pitch, mt * n * pitch, 0, mt * nt, mt * nt, windows};
 
   // Start with the single-worker traversal. Insert the worker cuts from
   // left to right in the same column-major tile order as BlockedProduct.
@@ -69,6 +161,8 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
   auto joined = [&](U cols) { return width == 1 ? 0 : cols - (cols % width == 1); };
   U joined_tiles = joined(nt) * mt, strips = panels(nt) * mt, rhs_panels = bands * nt;
   U rows = panels(nt) * m, columns = bands * n, cut = 0;
+  U last_band = ~0ull;
+  WindowTraffic current;
   for (U i = 0; i + 1 < active; ++i) {
     const U previous = cut;
     cut += share + (i < extra);
@@ -88,12 +182,22 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
     const U first = previous > start ? (previous - start + h - 1) / h : 0;
     if (first > col || width == 1) continue;  // No complete columns lost.
     const U split = panels(col - first) + partial + panels(nt - col - partial);
-    rows += (split - panels(nt - first)) * pixels;
-    strips += (split - panels(nt - first)) * h;
+    const U extra_panels = split - panels(nt - first);
+    rows += extra_panels * pixels;
+    strips += extra_panels * h;
+    if (cached && extra_panels) {
+      // Repeated panels cover this entire band. A split column's two
+      // fragments visit disjoint strips, so count their union once.
+      if (start != last_band) {
+        current = layout.band(start / nt, h);
+        last_band = start;
+      }
+      windows.repeat(current, extra_panels);
+    }
     joined_tiles -= joined(nt - first) * h;
     joined_tiles += (joined(col - first) + joined(nt - col - partial)) * h;
   }
-  return {rows * pitch, columns * pitch, joined_tiles, strips, rhs_panels};
+  return {rows * pitch, columns * pitch, joined_tiles, strips, rhs_panels, windows};
 }
 
 // Repeated projections and residual blocks share worker cuts, even when
@@ -103,23 +207,26 @@ class Footprints {
   struct Entry {
     unsigned rows, columns, workers;
     bool image;
+    WindowLayout layout;
     Reads by_block[count]{};
   };
   std::vector<Entry> entries;
 
  public:
-  constexpr const Reads* lookup(unsigned m, unsigned n, unsigned workers, bool image, unsigned blocks) {
+  constexpr const Reads* lookup(unsigned m, unsigned n, unsigned workers, bool image, unsigned blocks,
+                                WindowLayout layout) {
     for (auto& entry : entries)
-      if (entry.rows == m && entry.columns == n && entry.workers == workers && entry.image == image)
+      if (entry.rows == m && entry.columns == n && entry.workers == workers && entry.image == image &&
+          entry.layout == layout)
         return fill(entry, blocks);
-    return fill(entries.emplace_back(Entry{m, n, workers, image}), blocks);
+    return fill(entries.emplace_back(Entry{m, n, workers, image, layout}), blocks);
   }
 
  private:
   static constexpr const Reads* fill(Entry& entry, unsigned blocks) {
     for (unsigned b = 0; b < blocks; ++b)
       if (!entry.by_block[b].lhs)
-        entry.by_block[b] = reads(entry.rows, 1, entry.columns, entry.workers, entry.image, b);
+        entry.by_block[b] = reads(entry.rows, 1, entry.columns, entry.workers, entry.image, b, entry.layout);
     return entry.by_block;
   }
 };
