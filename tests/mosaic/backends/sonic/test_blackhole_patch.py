@@ -53,7 +53,9 @@ def test_horizontal_patch_reads(tmp_path, width, channels, batch):
     reads = pixels * channels * 4 + op["workers"] * filters.nbytes
     if width >= 8:
         assert op["row_input"] and op["packer_zero_tiles"] > 0
-        assert op["patch_cache_bytes"] == (op["block"][0] // 8) * 10 * channels * 4
+        strips = (batch * 3 * width + 7) // 8
+        busiest = (strips + op["workers"] - 1) // op["workers"]
+        assert op["patch_cache_bytes"] == min(busiest, op["block"][0] // 8) * 10 * channels * 4
         assert "bh_zero_tiles:" in next(tmp_path.glob("blackhole_*.S")).read_text()
     else:
         assert not op["patch_cache_bytes"] and "packer_zero_tiles" not in op
@@ -88,8 +90,8 @@ def test_patch_worker_cuts(tmp_path):
 def test_patch_scratch_exceeds_l1_limit(tmp_path):
     image = np.ones((1, 3, 8, 128), dtype=np.float32)
     filters = np.ones((16, 3, 3, 128), dtype=np.float32)
-    run = _compile(tmp_path, image, filters, 128 * 1024)
+    run = _compile(tmp_path, image, filters, 100 * 1024)
     perf = run.plan["performance"]
-    assert run.required_bytes <= 128 * 1024
+    assert run.required_bytes <= 100 * 1024
     assert any(c.get("rejected") == "l1_bytes" for c in perf["candidates"])
     assert perf["operations"][0]["patch_cache_bytes"] == 0

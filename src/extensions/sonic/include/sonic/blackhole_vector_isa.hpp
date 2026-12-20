@@ -9,7 +9,8 @@ namespace sonic::blackhole::isa {
 
 // Blackhole SFPLOAD/SFPSTORE use four Dst rows, with address bit 1
 // selecting the even or odd columns. Interleave the two halves to cover
-// the two-cycle MAD latency. Each operand occupies at most 32 rows.
+// the two-cycle MAD latency. Allocate 32 rows per strip operand or
+// 64 rows per operand for an eight-row convolution panel.
 // https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/TensixCoprocessor/SFPMAD.md
 consteval void vector_instructions(auto begin, auto end, auto issue, auto encode) {
   using graph::Op;
@@ -31,7 +32,8 @@ consteval void vector_instructions(auto begin, auto end, auto issue, auto encode
             encode(store ? 0x72 : 0x70, ((reg + h) << 20) | (3 << 16) | (mode << 13) | (base + 2 * h)));
     }
   };
-  auto kernel = [&](const char* name, const char* repeat, std::initializer_list<Op> ops, bool relu = false) consteval {
+  auto kernel = [&](const char* name, const char* repeat, std::initializer_list<Op> ops,
+                    bool relu = false, word stride = 32) consteval {
     // Record and execute the first 64 floats. One REPLAY then handles
     // each remaining group using the same separately rounded operations.
     const word words = 4 + 4 * ops.size() + (relu ? 10 : 0);
@@ -41,7 +43,7 @@ consteval void vector_instructions(auto begin, auto end, auto issue, auto encode
     transfer(false, 0, 0);
     word base = 0;
     for (Op op : ops) {
-      transfer(false, 2, base += 32);
+      transfer(false, 2, base += stride);
       for (word h = 0; h < 2; ++h) {
         if (op == Op::multiply)
           issue("SFPMAD x*y + (-0)", encode(0x84, (h << 16) | ((2 + h) << 12) | (4 << 8) | (h << 4)));
@@ -78,6 +80,9 @@ consteval void vector_instructions(auto begin, auto end, auto issue, auto encode
   kernel("bh_vector_affine_relu", "bh_repeat_affine_relu", {Op::multiply, Op::add}, true);
   kernel("bh_vector_normalize_affine_relu", "bh_repeat_normalize_affine_relu",
          {Op::subtract, Op::multiply, Op::multiply, Op::add}, true);
+  kernel("bh_vector_epilogue", "bh_repeat_epilogue", {Op::subtract, Op::multiply, Op::multiply, Op::add}, false, 64);
+  kernel("bh_vector_epilogue_relu", "bh_repeat_epilogue_relu",
+         {Op::subtract, Op::multiply, Op::multiply, Op::add}, true, 64);
   begin("bh_vector_activation_setup");
   issue("SFPENCC all lanes", encode(0x8a, (3 << 12) | 10));
   word reg = 11;

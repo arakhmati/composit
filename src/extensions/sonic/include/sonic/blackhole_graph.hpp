@@ -14,11 +14,14 @@ using graph::Node;
 // hardware decisions here so shared results and requested intermediates are
 // visible when deciding whether the score and probability buffers can vanish.
 struct Action {
-  int args[5]{-1, -1, -1, -1, -1};  // Flash uses Q, K, V, scale and optional mask.
+  // Flash uses Q, K, V, scale and optional mask. A normalized convolution
+  // uses image, filter, mean, prepared inverse, gain and bias.
+  int args[6]{-1, -1, -1, -1, -1, -1};
   bool flash{}, divide{}, transpose_key{}, causal{};
   unsigned stage{}, readers{}, address{}, workers{1};
   bool split{}, distributed{};  // Compute on all ranks, keep the result in slices.
   bool prepare_norm{}, defer_barrier{};
+  int convolution{-1};  // Execute at the channel consumer, after all its parameters exist.
   unsigned value_workers{};  // Cooperating V workers per eight Flash queries.
   unsigned groups{};  // Nonzero for spatial GroupNorm, before the affine transform.
   int load_before{-1};
@@ -32,7 +35,7 @@ struct Action {
 
 // Each policy rebuilds ownership, lifetimes and addresses before scoring.
 // Single-stage and pipeline policies execute all operations locally per stage.
-enum class Policy { baseline, blocked, streaming, single_stage, pipeline, separate_norm, wider_shards, shard_flash, fused_stage, fused_shards };
+enum class Policy { baseline, blocked, streaming, single_stage, pipeline, separate_norm, wider_shards, shard_flash, fused_stage, fused_shards, conv_norm };
 
 template <const auto& Model, unsigned Chips, bool Reuse, std::size_t Limit>
 struct Graph {
@@ -59,8 +62,15 @@ struct Graph {
   unsigned norm_capacity{};  // Values per worker for a fully resident GroupNorm.
   std::size_t dram_bytes{}, sram_bytes{}, cached_input_bytes{};
 
+  // Preserve the result node's address, views and users. Only the kernel
+  // geometry comes from the convolution that the epilogue absorbed.
+  constexpr const Node& kernel(int i) const {
+    const int conv = actions[i].convolution;
+    return nodes[conv < 0 ? i : conv];
+  }
+
   constexpr unsigned parallelism(int i) const {
-    const auto& op = nodes[i];
+    const auto& op = kernel(i);
     const auto& first = nodes[actions[i].args[0]];
     const auto n = op.rank() ? op.dim(op.rank()-1) : 1;
     const auto volume = volumes[i];
@@ -489,7 +499,7 @@ struct Graph {
         const int src = root(id);
         if (nodes[src].kind != Op::Input) continue;
         const bool matrix = nodes[i].kind == Op::matmul && nodes[src].rank() == 2;
-        const bool filter = nodes[i].kind == Op::convolution && nodes[src].rank() == 4;
+        const bool filter = kernel(i).kind == Op::convolution && nodes[src].rank() == 4;
         // A multi-worker vector projection can stream the last panel
         // through both DRAM ports too. Pad only its physical RHS.
         const bool vector = matrix && volumes[i] == width(i) && a.workers > 1;
@@ -509,6 +519,41 @@ struct Graph {
     }
     for (auto& a : actions)
       if (a.args[1] >= 0) a.packed_rhs = packed_input[a.args[1]];
+  }
+
+  // In a single-stage program a one-use preload lives for one operation,
+  // including its output write. Try packing it together with the tensors
+  // whose lifetimes actually intersect that operation. Multi-stage data
+  // and persistent inputs retain their conservative stage-wide ranges.
+  consteval void pack_preloads() {
+    if (stages != 1 || !cached_input_bytes) return;
+    std::array<arena::node, size * 2> ranges{};
+    for (int i = 0; i < size; ++i) {
+      const auto& a = actions[i];
+      if (a.preload) {
+        if (a.load_before < 0) return;
+        auto& input = ranges[2 * a.load_before];
+        // GCC 14 can zero the default reuse_from sentinel across
+        // repeated constexpr evaluations. Always set it explicitly.
+        input = {input.bytes + arena::detail::align(volumes[i] * 4),
+                 2 * std::size_t(a.load_before) + 1, -1};
+      } else if (slots[i].bytes && a.address >= local) {
+        ranges[2 * i + 1] = {slots[i].bytes, 2 * slots[i].last_use + 1, -1};
+      }
+    }
+    auto layout = arena::plan<~0uz>(ranges, 0, true);
+    const unsigned page = workers[0] * stripe;
+    const auto required = ((layout.required_bytes + page - 1) / page) * stripe;
+    if (required >= sram_bytes) return;
+    sram_bytes = required;
+    for (int i = 0; i < size; ++i) {
+      auto& a = actions[i];
+      if (a.preload) {
+        auto& offset = layout.offsets[2 * a.load_before];
+        a.address = local + offset;
+        offset += arena::detail::align(volumes[i] * 4);
+      } else if (ranges[2 * i + 1].bytes) a.address = local + layout.offsets[2 * i + 1];
+    }
   }
 
   consteval void allocate(std::size_t inputs, bool compact) {
@@ -611,6 +656,9 @@ struct Graph {
     fits = dram.fits;
     if (!fits) return;
     dram_bytes = dram.required_bytes;
+    if constexpr (Reuse) {
+      if (compact) pack_preloads();
+    }
     for (int i = 0; i < size; ++i) {
       if (spilled[i].bytes) actions[i].address = inputs + dram.offsets[i];
       if (root(i) != i) {
@@ -721,7 +769,7 @@ struct Graph {
       k = key.input();
     }
     for (int j : {probs, original, masked, scaled, score}) skip[j] = true;
-    actions[i] = {{q, k, v, scale, mask}, true, divide, transpose, causal};
+    actions[i] = {{q, k, v, scale, mask, -1}, true, divide, transpose, causal};
   }
 
   consteval Graph() : Graph(Policy::baseline) {
@@ -729,7 +777,7 @@ struct Graph {
   }
 
   consteval explicit Graph(Policy policy) {
-    const bool single = policy == Policy::single_stage || policy == Policy::fused_stage;
+    const bool single = policy == Policy::single_stage || policy == Policy::fused_stage || policy == Policy::conv_norm;
     const bool shard = !single && policy != Policy::pipeline;
     const bool flash_shards = policy == Policy::shard_flash || policy == Policy::fused_shards;
     for (int i = 0; i < size; ++i) {
@@ -774,11 +822,13 @@ struct Graph {
       // keeping all centered values would need over 64 KiB per worker.
       if (norm_capacity > 16384) norm_capacity = 0;
     }
-    if (Model.fused && (policy == Policy::fused_stage || policy == Policy::fused_shards)) {
+    const bool channels = policy == Policy::fused_stage || policy == Policy::conv_norm;
+    if (Model.fused && (channels || policy == Policy::fused_shards)) {
       if (single) for (int i = 0; i < size; ++i) layer_norm(*this, i);
       for (int i = size; i-- > 0;) {
         if (single && residual_relu(*this, i)) continue;
         channel_chain(*this, i, !single);
+        if (policy == Policy::conv_norm) conv_norm(*this, i);
       }
     }
     for (bool erased : skip) length += !erased;
@@ -805,12 +855,12 @@ struct Graph {
         const int source = root(j);
         if (!actions[source].readers) first_reader[source] = i;
         actions[source].readers |= 1u << action.stage;
-        if ((nodes[i].kind == Op::matmul || nodes[i].kind == Op::convolution) && action.workers > 1)
+        if ((nodes[i].kind == Op::matmul || kernel(i).kind == Op::convolution) && action.workers > 1)
           shared[source] = true;
         // The shared channel vectors are read by multiple row teams.
         // Cache one copy, including the standalone biases between fused
         // regions. Leave full-size activations and scalar arguments alone.
-        if (policy == Policy::fused_stage && step_is_channel(i, j)) shared[source] = true;
+        if (channels && step_is_channel(i, j)) shared[source] = true;
         slots[source].last_use = i;
       }
     }
@@ -836,6 +886,7 @@ struct Graph {
   }
 
   constexpr const char* method(int i) const {
+    if (actions[i].convolution >= 0) return "convolution";
     if (actions[i].flash) return "flash_attention";
     if (actions[i].groups) return "group_norm";
     if (actions[i].layer_norm) return "layer_norm";

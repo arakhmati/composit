@@ -8,6 +8,7 @@ namespace sonic::blackhole {
 // Both GEMM and implicit convolution accumulate entirely in L1.
 template <unsigned Rows, unsigned Columns, unsigned Depth, bool PackedRHS = false, bool RowInput = false>
 struct alignas(64) BlockedProduct {
+  static constexpr unsigned columns = Columns;
   static_assert(Rows % 8 == 0 && Columns % 16 == 0 && Depth % 16 == 0 && Depth >= Columns);
   float rhs[Columns / 16][Depth * 16], lhs[Depth * 8];
   float sums[Rows * Columns], tile[8 * 16];
@@ -55,13 +56,19 @@ struct alignas(64) BlockedProduct {
     return {first, first + share + (index < extra)};
   }
 
-  template <bool Transposed, unsigned WindowPitch = 0, bool Broadcast = false, class IO, class LoadRow>
+  template <bool Transposed, unsigned WindowPitch = 0, bool Broadcast = false, class IO, class LoadRow,
+            class Finish = decltype(nullptr)>
   void multiply(IO& io, const LoadRow& load_row, unsigned b, unsigned c, unsigned m, unsigned k, unsigned n,
-                unsigned index, unsigned cores) {
+                unsigned index, unsigned cores, const Finish& finish = nullptr) {
+    constexpr bool epilogue = !__is_same(Finish, decltype(nullptr));
+    static_assert(!epilogue || (Transposed && RowInput));
     static_assert(!RowInput || (WindowPitch ? WindowPitch : Depth) <= 4080);
     static_assert(!Broadcast || (RowInput && !Transposed && !WindowPitch));
     auto block = [&](unsigned row, unsigned col, unsigned nr, unsigned nc) {
       const unsigned out_pitch = (nc + 15) / 16 * 16;
+      // With an epilogue, keep the entire block contiguous even when
+      // a worker cut leaves a narrower panel than the nominal width.
+      const unsigned stride = epilogue ? out_pitch : Columns;
       for (unsigned start = 0; start < k; start += Depth) {
         const unsigned count = smaller(Depth, k - start), tiles = (count + 15) / 16;
         load_rhs<Transposed>(io, b, k, n, col, nc, start, count, tiles * 16);
@@ -92,7 +99,7 @@ struct alignas(64) BlockedProduct {
             } else if constexpr (RowInput) {
               // Pack the first FP32 slice directly into L1. Each later
               // PACR adds one completed slice at the same address.
-              bh_tile_rows(panel, rhs[j / 16], sums + r * Columns + j, tiles,
+              bh_tile_rows(panel, rhs[j / 16], sums + r * stride + j, tiles,
                            WindowPitch ? WindowPitch : Depth, start != 0, out_pitch);
             } else {
               bh_tile(lhs, rhs[j / 16], tile, tiles);
@@ -104,7 +111,7 @@ struct alignas(64) BlockedProduct {
             }
             io.mma(tiles);
           }
-          if constexpr (RowInput) {
+          if constexpr (RowInput && !epilogue) {
             if (start + count == k) {
               // PACR has already assembled adjacent tiles into rows.
               for (unsigned lane = 0; lane < lanes; ++lane) {
@@ -115,9 +122,10 @@ struct alignas(64) BlockedProduct {
           }
         }
       }
-      if constexpr (!RowInput) {
+      if constexpr (epilogue) finish(sums, col, nc, (nr + 7) / 8);
+      if constexpr (!RowInput || epilogue) {
         for (unsigned r = 0; r < nr; ++r)
-          io.write(c + ((row + r) * n + col) * 4, sums + r * Columns, nc * 4);
+          io.write(c + ((row + r) * n + col) * 4, sums + r * stride, nc * 4);
       }
     };
     if (cores == 1 && index == 0) {

@@ -32,7 +32,7 @@ constexpr unsigned patch_pixels(unsigned index, bool row_input) {
 }
 
 constexpr unsigned patch_width(const auto& plan, int i, bool row_input) {
-  const auto& op = plan.nodes[i];
+  const auto& op = plan.kernel(i);
   const auto& a = plan.actions[i];
   if (!a.packed_rhs || op.kh != 3 || op.kw != 3 || op.sh != 1 || op.sw != 1 ||
       op.ph != 1 || op.pw != 1 || op.dim(2) < 8 || (!row_input && op.dim(2) % 8))
@@ -49,6 +49,17 @@ constexpr bool patch_fits(unsigned index, bool row_input, unsigned channels) {
 constexpr unsigned patch_channels(const auto& plan, int i, unsigned index, bool row_input) {
   const unsigned channels = patch_width(plan, i, row_input);
   return patch_fits(index, row_input, channels) ? channels : 0;
+}
+
+// A worker can retain at most one 8-row strip per output tile
+// assigned to it. A short interval still traverses the original band.
+// The same bound sizes the actual window storage and the report.
+constexpr unsigned patch_strips(const auto& plan, int i) {
+  const auto& a = plan.actions[i];
+  const auto height = block(a.blocking, true).rows / 8;
+  const auto rows = a.split ? plan.row_cut(i, 1) : plan.volumes[i] / plan.width(i);
+  const auto tiles = round_up_div(rows, 8) * round_up_div(plan.width(i), 16);
+  return std::min<Count>(height, round_up_div(tiles, a.workers));
 }
 
 // Count the reads and packer fills for sliding 10-pixel L1 windows.
@@ -116,7 +127,7 @@ struct WindowLayout {
 };
 
 constexpr WindowLayout window_layout(const auto& p, int i) {
-  const auto& op = p.nodes[i];
+  const auto& op = p.kernel(i);
   if (op.kind != graph::Op::convolution) return {};
   const auto channels = patch_width(p, i, true);
   if (!channels) return {};
@@ -128,6 +139,7 @@ constexpr WindowLayout window_layout(const auto& p, int i) {
 struct Reads {
   std::uint64_t lhs, rhs, joined_tiles, lhs_strips, rhs_panels;
   WindowTraffic windows{};
+  std::uint64_t blocks{};
 };
 
 // Operand bytes for one local product, before mapping each operand to
@@ -148,7 +160,7 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
   if (cached)
     windows.repeat(window_traffic(layout.batch, layout.height, layout.width),
                    active == mt * nt ? nt : (nt + width - 1) / width);
-  if (active == mt * nt) return {nt * m * pitch, mt * n * pitch, 0, mt * nt, mt * nt, windows};
+  if (active == mt * nt) return {nt * m * pitch, mt * n * pitch, 0, mt * nt, mt * nt, windows, mt * nt};
 
   // Start with the single-worker traversal. Insert the worker cuts from
   // left to right in the same column-major tile order as BlockedProduct.
@@ -161,6 +173,7 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
   auto joined = [&](U cols) { return width == 1 ? 0 : cols - (cols % width == 1); };
   U joined_tiles = joined(nt) * mt, strips = panels(nt) * mt, rhs_panels = bands * nt;
   U rows = panels(nt) * m, columns = bands * n, cut = 0;
+  U blocks = bands * panels(nt);
   U last_band = ~0ull;
   WindowTraffic current;
   for (U i = 0; i + 1 < active; ++i) {
@@ -174,6 +187,8 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
     if (partial) {
       columns += std::min<U>(16, n - col * 16);
       ++rhs_panels;
+      // A split column has two blocks sharing the same strips.
+      ++blocks;
     }
 
     // A column cut through its middle needs two RHS reads. Its two LHS
@@ -183,6 +198,7 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
     if (first > col || width == 1) continue;  // No complete columns lost.
     const U split = panels(col - first) + partial + panels(nt - col - partial);
     const U extra_panels = split - panels(nt - first);
+    blocks += extra_panels;
     rows += extra_panels * pixels;
     strips += extra_panels * h;
     if (cached && extra_panels) {
@@ -197,7 +213,7 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
     joined_tiles -= joined(nt - first) * h;
     joined_tiles += (joined(col - first) + joined(nt - col - partial)) * h;
   }
-  return {rows * pitch, columns * pitch, joined_tiles, strips, rhs_panels, windows};
+  return {rows * pitch, columns * pitch, joined_tiles, strips, rhs_panels, windows, blocks};
 }
 
 // Repeated projections and residual blocks share worker cuts, even when

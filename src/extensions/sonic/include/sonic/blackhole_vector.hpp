@@ -27,6 +27,14 @@ constexpr unsigned vector_cost(graph::Op, unsigned count) { return 72 + (8 + 2) 
 constexpr unsigned affine_cost(unsigned count) { return 88 + (12 + 2) * (count / 64); }
 constexpr unsigned normalized_cost(unsigned count) { return 112 + (20 + 2) * (count / 64); }
 
+// Broadcast all four parameter vectors into Dst once for the whole
+// block. Each eight-row strip adds one unpack and completion poll, then
+// the same normalized sequence, REPLAY and PACR per 64 padded values.
+constexpr unsigned long long epilogue_cost(unsigned long long blocks, unsigned long long strips,
+                                           unsigned long long tiles, bool relu) {
+  return 112 * blocks + 24 * strips + (22 + (relu ? 10 : 0)) * (2 * tiles);
+}
+
 constexpr bool vector_nonlinear(graph::Op op, bool scale, bool normalize) {
   return (op == graph::Op::gelu && !scale) || (op == graph::Op::silu && scale && !normalize);
 }

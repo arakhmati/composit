@@ -94,6 +94,23 @@ constexpr void channel_chain(auto& p, int i, bool sharded) {
   }
 }
 
+// The inverse preparation may follow the convolution in topological
+// order. Schedule the combined work at the final add/ReLU, rebuilding
+// every input lifetime before allocation. Only private results disappear.
+constexpr void conv_norm(auto& p, int i) {
+  using graph::Op;
+  auto& a = p.actions[i];
+  if (!a.channel_chain || a.args[4] < 0 || !p.actions[a.args[4]].prepare_norm ||
+      (p.nodes[i].kind != Op::add && p.nodes[i].kind != Op::relu)) return;
+  const auto [conv, bias, gain, mean, inverse, unused] = a.args;
+  if (p.nodes[conv].kind != Op::convolution || p.skip[conv] || !p.private_result(conv)) return;
+  const auto& c = p.actions[conv];
+  a = {{c.args[0], c.args[1], mean, inverse, gain, bias}};
+  a.convolution = conv;
+  a.sfpu = true;
+  p.skip[conv] = true;
+}
+
 // Trade off the longest partition against duplicated scalar reads. Each
 // worker fetches one epsilon word and owns complete 16-float lines.
 constexpr void prepare_cost(auto& best, const auto& initial, auto& p, int i, const auto& t, Rates rates) {

@@ -15,8 +15,10 @@ struct PatchCache<0> {};
 // Keep pixels in NHWC and gather one depth slice of the implicit patch
 // matrix into L1. Filters may be OHWI or uploaded as packed RHS panels.
 template <unsigned Rows, unsigned Columns, bool PackedRHS = false, unsigned CachedChannels = 0,
-          bool RowInput = false, bool RowSeams = false>
-struct ImageBlock : BlockedProduct<Rows, Columns, 128, PackedRHS, RowInput>, PatchCache<Rows / 8 * (RowInput ? 10 : 8) * CachedChannels> {
+          bool RowInput = false, bool RowSeams = false, unsigned Strips = Rows / 8>
+struct ImageBlock : BlockedProduct<Rows, Columns, 128, PackedRHS, RowInput>,
+                    PatchCache<Strips * (RowInput ? 10 : 8) * CachedChannels> {
+  static_assert(Strips && Strips <= Rows / 8);
   static constexpr unsigned depth = 128;
   static_assert(CachedChannels % depth == 0);
   using Base = BlockedProduct<Rows, Columns, depth, PackedRHS, RowInput>;
@@ -89,12 +91,12 @@ struct ImageBlock : BlockedProduct<Rows, Columns, 128, PackedRHS, RowInput>, Pat
     }
   }
 
-  template <class IO>
+  template <class IO, class Finish = decltype(nullptr)>
   void convolution(IO& io, unsigned input, unsigned weight, unsigned output, unsigned batch,
                    unsigned height, unsigned width, unsigned channels, unsigned oh, unsigned ow,
                    unsigned oc, unsigned kh, unsigned kw, unsigned sh, unsigned sw, unsigned ph, unsigned pw,
                    unsigned index = 0, unsigned cores = 1,
-                   unsigned first = 0, unsigned pixels = ~0u) {
+                   unsigned first = 0, unsigned pixels = ~0u, const Finish& finish = nullptr) {
     auto load = [&](unsigned pixel, unsigned start, unsigned count, unsigned r, float* dest) {
       pixel += first;
       const unsigned base = input + (pixel / (oh * ow)) * height * width * channels * 4;
@@ -125,7 +127,7 @@ struct ImageBlock : BlockedProduct<Rows, Columns, 128, PackedRHS, RowInput>, Pat
     };
     this->template multiply<true, RowInput ? CachedChannels : 0>(
         io, load, weight, output + first * oc * 4, smaller(pixels, batch * oh * ow - first),
-        kh * kw * channels, oc, index, cores);
+        kh * kw * channels, oc, index, cores, finish);
   }
 
   template <class IO>

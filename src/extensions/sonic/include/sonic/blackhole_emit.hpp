@@ -40,7 +40,7 @@ class Emitter {
   // Instantiate just the selected block shapes. Different shapes share
   // the same union storage and need no schedule lookup on the device.
   std::string product(int i) {
-    const bool image = nodes[i].kind == Op::convolution;
+    const bool image = Plan.kernel(i).kind == Op::convolution;
     std::string type = image ? "Image" : "Product", field = image ? "image" : "product";
     const auto& task = actions[i];
     if (task.blocking || task.packed_rhs || task.row_input) {
@@ -58,17 +58,26 @@ class Emitter {
         if (task.row_input) {
           type += ",true";
           field += "_rows";
-          if (channels && nodes[i].dim(2) % 8) {
-            type += ",true";
-            field += "_seams";
-          }
           if (task.broadcast_lhs) {
             type += ",true";
             field += "_broadcast";
           }
         }
+        if (channels) {
+          const bool seam = nodes[i].dim(2) % 8;
+          const unsigned strips = blocking::patch_strips(Plan, i);
+          if (!task.row_input) type += ",false";
+          type += seam ? ",true," : ",false,";
+          type += std::to_string(strips);
+          if (seam) field += "_seams";
+          field += "_strips" + std::to_string(strips);
+        }
       }
       type += ">";
+    }
+    if (task.convolution >= 0) {
+      type = "NormalizedImage<" + type + ">";
+      field += "_norm";
     }
     scratch.insert(type + " " + field);
     return "work." + field;
@@ -100,7 +109,7 @@ class Emitter {
 
   void project(int i, const Shape& shape) {
     const auto& task = actions[i];
-    auto [q, k, v, scale, mask] = task.args;
+    auto [q, k, v, scale, mask, unused] = task.args;
     const unsigned rank = shape.size(), rows = shape[rank - 2], width = shape.back();
     const unsigned heads = Plan.volumes[i] / rows / width;
     const unsigned depth = nodes[q].dim(nodes[q].rank() - 1);
@@ -163,7 +172,7 @@ class Emitter {
 
   void command(int i) {
     const auto& task = actions[i];
-    const auto& node = nodes[i];
+    const auto& node = Plan.kernel(i);
     const int first = task.args[0], second = task.args[1], rank = node.rank();
     const auto& source = nodes[first];
     const auto a = address(first), b = second >= 0 ? address(second) : "0u";
@@ -201,8 +210,14 @@ class Emitter {
     if (node.kind == Op::embedding) {
       code << "io.embedding(" << a << "," << b << "," << out << "," << Plan.volumes[first] << "," << shape.back();
     } else if (node.kind == Op::convolution || node.kind == Op::pool || node.kind == Op::interpolate) {
-      if (node.kind == Op::convolution) code << product(i) << ".convolution(io," << a << "," << b;
-      else {
+      if (node.kind == Op::convolution) {
+        code << product(i) << ".convolution(io,";
+        if (task.convolution >= 0) {
+          for (int j = 2; j < 6; ++j) code << address(task.args[j]) << ",";
+          code << (nodes[i].kind == Op::relu) << ",";
+        }
+        code << a << "," << b;
+      } else {
         scratch.insert("Image image");
         code << (node.kind == Op::pool ? "work.image.pool(io," : "work.image.interpolate(io,") << a;
       }
@@ -355,6 +370,8 @@ class Emitter {
   std::string generate(unsigned chips) {
     std::ostringstream out;
     out << "#include \"blackhole_device.hpp\"\n";
+    if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.convolution >= 0; }))
+      out << "#include \"blackhole_normalized_image.hpp\"\nasm(\".equ SONIC_EPILOGUE, 1\");\n";
     if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.channel_chain; }))
       out << "#include \"blackhole_channels.hpp\"\n";
     if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.layer_norm; }))
@@ -378,7 +395,7 @@ class Emitter {
       out << "asm(\".equ SONIC_ROW_INPUT, 1\");\n";
     for (int i = 0; i < Plan.size; ++i) {
       const auto& a = actions[i];
-      if (a.row_input && nodes[i].kind == Op::convolution && blocking::patch_channels(Plan, i, a.blocking, true)) {
+      if (a.row_input && Plan.kernel(i).kind == Op::convolution && blocking::patch_channels(Plan, i, a.blocking, true)) {
         out << "asm(\".equ SONIC_PATCH_ZERO, 1\");\n";
         break;
       }
@@ -451,14 +468,20 @@ class Emitter {
     for (const auto& field : scratch) out << field << ";\n";
     out << "};\nusing Memory = DeviceMemory<Scratch," << std::max<std::size_t>(16, Plan.sram_bytes / 4) << ">;\n";
     out << R"(
-constexpr unsigned reserve = sizeof(Memory) + 16384 + 64;
+constexpr unsigned stack_bytes = 16384, completion_bytes = 64;
+constexpr unsigned reserve = sizeof(Memory) + stack_bytes + completion_bytes;
 static_assert(reserve < 1536 * 1024, "SONIC_MEMORY_BUDGET_EXCEEDED");
 constexpr unsigned done = 1536 * 1024 - reserve;
 [[gnu::section(".layout"),gnu::used]] constexpr Entry layout[] = {
-  {"grid_address",done+64}, {"stage_address",done+64+__builtin_offsetof(Memory,stage)}, {"done",done}, {"reserved",reserve}
+  {"grid_address",done+completion_bytes},
+  {"stage_address",done+completion_bytes+__builtin_offsetof(Memory,stage)},
+  {"done",done}, {"reserved",reserve},
+  {"l1_stack_bytes",stack_bytes}, {"l1_completion_bytes",completion_bytes},
+  {"l1_scratch_bytes",sizeof(Scratch)}, {"l1_arena_bytes",sizeof(Memory::sram)},
+  {"l1_state_bytes",sizeof(Memory) - sizeof(Scratch) - sizeof(Memory::sram)}
 };
 extern "C" void block(){
-  auto& state = *reinterpret_cast<Memory*>(done+64);
+  auto& state = *reinterpret_cast<Memory*>(done+completion_bytes);
   auto& io = state.io;
   auto& work = state.work;
   const unsigned index = state.grid.index;

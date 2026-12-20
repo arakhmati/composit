@@ -421,6 +421,7 @@ result = <em>run</em>(profile_path=<b>"shards.json"</b>)
 </details>
 <details><summary>What happens to convolutions, softmax and other operations?</summary>
 <p><strong>Convolution.</strong> For a 512 × 512 image with 128 channels and a padded 3 × 3 filter with 128 outputs, each output pixel is a row of an implicit matrix. Its shape is [262,144, 1,152], multiplied by [1,152, 128]. The kernel keeps activations in NHWC order and can pack OHWI filters into 16-column panels. It builds the current patch slice in L1, then calls the tile kernel. That gives 18,874,368 MMA updates. For a 14-pixel row, a strip of eight pixels can cross a row boundary. Sonic updates two slots in the same ten-pixel window so all three horizontal taps get the correct neighbors.</p>
+<p><strong>Convolution → BatchNorm → ReLU.</strong> In the single-chip <code>conv_norm</code> schedule, Sonic prepares the inverse standard deviation once per channel per forward pass. After the last K slice, each worker reuses its filter buffer for the mean, inverse, gain and bias. It normalizes the block, optionally applies ReLU and writes the final values once. This saves a separate write and read of the convolution result. Requesting that result or sharing it with another branch keeps the operations separate.</p>
 <p><strong>ResNet-50 classifier.</strong> The final 1 × 2,048 by 2,048 × 1,000 product divides the output into 63 panels. The host pads the last panel with eight zero columns. Each worker broadcasts one input row with MVMUL and packs one result row. The last worker writes only its eight valid values.</p>
 <p><strong>Attention.</strong> For a supported private score → softmax → value product, Sonic emits FlashAttention. It tracks a running maximum and denominator while updating the partial weighted sum. This avoids storing the whole probability matrix. A requested intermediate can prevent this fusion.</p>
 <p><strong>Pointwise operations.</strong> With autotuning, the compiler can keep a channel transform in one worker’s local memory. The Tensix special function unit (SFPU) adds, subtracts or multiplies groups of 64 FP32 values. It can replay the same instructions for the next group. A residual add can apply ReLU in the same pass. A private BatchNorm denominator can be prepared once per channel and reused by all row teams. For bias plus GELU and scale plus bias plus SiLU, a longer SFPU loop interleaves two groups of 32 values and keeps temporaries in destination registers.</p>
@@ -463,7 +464,18 @@ result = <em>run</em>(profile_path=<b>"shards.json"</b>)
 <small class="fine">These are instrumented firmware counts on stock TTSim v1.19.0. DRAM counters cover device kernel traffic. They exclude host uploads and downloads. The counters measure work and bytes. They cannot establish hardware latency or percentage utilization.</small>
 
 <details><summary>How does Sonic decide what fits in SRAM?</summary>
-<p>The planner reserves room for code, stack, I/O and kernel scratch. It tracks each intermediate until its last reader, reuses expired slots and places larger values in DRAM when necessary. Shared L1 uses 4 KiB stripes across workers. DRAM uses 64 KiB stripes across eight banks. The linker checks that the image and reserved space fit the 1.5 MiB L1 budget on each core.</p>
+<p>During compilation, Sonic tracks each tensor until its last reader and reuses expired slots. Shared L1 uses 4 KiB stripes across workers. Larger tensors can spill to DRAM, which uses 64 KiB stripes across eight banks. For a single stage with one-use preloads, the tuner also tries placing each weight in space vacated by earlier activations.</p>
+<p>Read the per-worker reservation immediately after compiling a graph. The compiler sizes the tensor arena, kernel scratch and worker state. Sonic adds the linked firmware rounded up to 64 bytes and checks the total against the 1.5 MiB L1 capacity and any smaller requested limit.</p>
+<div class="snippet"><div class="label">Python <span>Memory before execution</span></div>
+<pre><code>plan = run.plan
+parts = (<b>"arena"</b>, <b>"scratch"</b>, <b>"state"</b>,
+         <b>"stack"</b>, <b>"completion"</b>, <b>"firmware"</b>)
+l1 = {k: plan[f"l1_{k}_bytes"] for k in parts}
+assert sum(l1.values()) == plan[<b>"l1_bytes"</b>]
+print(l1)
+print(plan[<b>"dram_bytes"</b>])</code></pre></div>
+<p>Scratch covers the largest selected kernel. The stack reserves 16 KiB. The <code>dram_bytes</code> field gives the logical address space. The read and write counters above measure bytes transferred during a forward pass, including repeated access to the same addresses.</p>
+<p><strong>ResNet-50 on one Galaxy chip.</strong> The tuned graph combines all 53 convolutions with BatchNorm, including 33 with ReLU. Reusing expired activation storage reduces the shared arena from 148 to 80 KiB per worker. Including scratch and firmware, the L1 reservation falls from 339,264 to 303,616 bytes per worker.</p>
 <p>In the matrix example, the weights occupy 1,057,280 bytes per chip. All 32 chips read those weights and 8,260 bytes of bias each. The input rows add 131,072 bytes across the system. The total is 34,228,352 DRAM read bytes. Reusing the weights’ SRAM slot for bias reduces peak storage.</p>
 </details>
 </section>

@@ -28,7 +28,7 @@ consteval auto product_choices(const Plan& plan, Policy policy) {
   unsigned next = 0;
   for (int i = 0; i < Plan::size; ++i) {
     const auto& a = plan.actions[i];
-    const auto kind = plan.nodes[i].kind;
+    const auto kind = plan.kernel(i).kind;
     if (plan.skip[i] || a.flash || (kind != Op::matmul && kind != Op::convolution)) continue;
     const auto layout = blocking::window_layout(plan, i);
     auto& choices = result[next++];
@@ -57,7 +57,7 @@ struct Candidate {
 
   static constexpr const char* name(Policy policy) {
     constexpr const char* names[]{"baseline", "blocked", "streaming", "single_stage", "pipeline", "separate_norm", "wider_shards", "shard_flash",
-                                    "fused_stage", "fused_shards"};
+                                    "fused_stage", "fused_shards", "conv_norm"};
     return names[static_cast<unsigned>(policy)];
   }
 
@@ -112,7 +112,7 @@ struct Candidate {
       const unsigned levels = (std::bit_width(3 * (grid - 1) + 1) - 1) / 2;
       initial.sync_events = 2 * levels * (1 - a.defer_barrier + cached + (t.commands != 0) + (a.groups ? 4 : 0));
       auto& winner = operations[i];
-      const auto kind = plan.nodes[i].kind;
+      const auto kind = plan.kernel(i).kind;
       const auto chips = plan.shard_count(i);
       if (a.prepare_norm) {
         prepare_cost(winner, initial, plan, i, t, rates);
@@ -146,7 +146,7 @@ struct Candidate {
             auto reads = footprints[b];
             reads.lhs *= work.k;
             reads.rhs *= work.k;
-            for (unsigned mode = 0; mode <= unsigned(policy != Policy::baseline); ++mode) {
+            for (unsigned mode = a.convolution >= 0; mode <= unsigned(policy != Policy::baseline); ++mode) {
               auto trial = initial;
               product_cost(trial, plan, i, work, reads, b, mode != 0);
               trial.finish(t, w, chips, rates);
@@ -189,7 +189,7 @@ struct Search {
 
   static constexpr auto options = [] consteval {
     constexpr auto& base = trial<Policy::baseline>;
-    std::array<const Candidate<Plan>*, 10> list{&base};
+    std::array<const Candidate<Plan>*, 11> list{&base};
     if constexpr (Tune) {
       list[1] = &trial<Policy::blocked>;
       if constexpr (base.plan.cached_input_bytes) list[2] = &trial<Policy::streaming>;
@@ -209,6 +209,9 @@ struct Search {
                Plan::nodes[op.input()].kind == Op::add;
       })) {
         list[8] = &trial<Policy::fused_stage>;
+        if constexpr (std::ranges::any_of(placement<Policy::fused_stage>.actions, [](const auto& a) {
+          return a.channel_chain && a.args[4] >= 0 && Plan::nodes[a.args[0]].kind == Op::convolution;
+        })) list[10] = &trial<Policy::conv_norm>;
         if constexpr (base.plan.collective || base.plan.has_wider_shards() || base.plan.has_sharded_flash())
           list[9] = &trial<Policy::fused_shards>;
       }
@@ -303,8 +306,11 @@ struct Search {
       if (const auto bytes = op.secondary_reads()) out << ",\"dram_read_bytes_port1\":" << bytes;
       if (op.replay_words) out << ",\"replay_words_per_mma\":" << op.replay_words;
       if (op.padding_tiles) out << ",\"packer_zero_tiles\":" << op.padding_tiles;
+      if (a.convolution >= 0)
+        out << ",\"conv_norm\":true,\"prepared_inverse\":true,\"convolution_index\":" << a.convolution
+            << ",\"fused_ops\":" << 5 + (plan.nodes[i].kind == Op::relu);
       if (a.channel_chain) {
-        const auto kind = plan.nodes[i].kind;
+        const auto kind = plan.kernel(i).kind;
         if (a.args[4] >= 0 && plan.actions[a.args[4]].prepare_norm) out << ",\"prepared_inverse\":true";
         out << ",\"channel_chain\":true,\"fused_ops\":"
             << 1 + (a.args[2] >= 0) + 2 * (a.args[3] >= 0) + (kind != Op::add);
@@ -312,7 +318,7 @@ struct Search {
           out << ",\"sfpu_activation\":\"" << (kind == Op::gelu ? "gelu" : "silu") << "\"";
       }
       if (a.groups) out << ",\"centered_cache_bytes\":" << plan.norm_capacity * 4;
-      const auto kind = plan.nodes[i].kind;
+      const auto kind = plan.kernel(i).kind;
       if (a.flash) out << ",\"value_workers\":" << a.value_workers;
       if (!a.flash && (kind == Op::matmul || kind == Op::convolution)) {
         out << ",\"packed_rhs\":" << (a.packed_rhs ? "true" : "false");
@@ -325,7 +331,7 @@ struct Search {
         const auto b = blocking::block(a.blocking, kind == Op::convolution);
         out << ",\"block\":[" << b.rows << "," << b.columns << "," << b.depth << "]";
         if (kind == Op::convolution)
-          out << ",\"patch_cache_bytes\":" << blocking::patch_pixels(a.blocking, a.row_input)
+          out << ",\"patch_cache_bytes\":" << blocking::patch_strips(plan, i) * (a.row_input ? 10 : 8)
               * blocking::patch_channels(plan, i, a.blocking, a.row_input) * 4;
       }
       out << ",";

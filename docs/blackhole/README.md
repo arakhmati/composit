@@ -253,8 +253,45 @@ Inspect the general graph schedule in `run.plan`.
   outputs and intermediates that do not fit in shared SRAM. The runtime
   stripes this address space across eight banks in 64 KiB blocks, leaving
   the first 64 KiB of each bank reserved.
-* `l1_bytes` includes firmware, scratch and stack. Set `memory_limit_bytes`
-  to cap this per-core allocation. Compilation fails if it cannot fit.
+* `l1_bytes` gives the complete per-worker reservation for the selected
+  graph. Set `memory_limit_bytes` to cap this allocation. Compilation
+  fails if no candidate fits.
+
+#### Inspecting memory before execution
+
+C++26 determines tensor lifetimes and addresses during compilation.
+The cross-compiler sizes the device structures, including alignment.
+After linking, Sonic adds the firmware image rounded up to 64 bytes.
+Read the resulting byte counts directly after `mosaic.compile`.
+
+```python
+plan = run.plan
+parts = ("arena", "scratch", "state", "stack", "completion", "firmware")
+l1 = {name: plan[f"l1_{name}_bytes"] for name in parts}
+assert sum(l1.values()) == plan["l1_bytes"]
+print("L1 bytes per worker", plan["l1_bytes"], l1)
+print("Logical DRAM layout in bytes", plan["dram_bytes"])
+perf = plan["performance"]
+print("Estimated DRAM bytes per forward", perf["dram_read_bytes"] + perf["dram_write_bytes"])
+```
+
+The arena includes the shared tensor stripes. If the planner uses no
+stripes, the device structure still holds a 64-byte placeholder. Scratch
+is a union sized for the largest selected kernel. State includes the
+worker grid, stage ID, I/O buffers and alignment. Each worker reserves
+16 KiB for its stack and 64 bytes for completion. The stack size is a
+budget. These figures describe the ordinary firmware build.
+
+In a tuned single-stage graph with `reuse_buffers=True` and only
+single-use preloads, Sonic also tries [packing weights alongside live
+activations](../../src/extensions/sonic/include/sonic/blackhole_graph.hpp).
+A weight and the result of its operation must coexist through the final
+write. An earlier activation that has already had its last reader can
+give up its slot for that weight. In the [three-projection test](../../tests/mosaic/backends/sonic/test_blackhole_preload_lifetime.py),
+the 64×1,792 weight reuses space from a 16×960 activation, reducing
+the shared arena from 8 KiB to 4 KiB per worker.
+
+#### Grid and sharding checks
 
 The [grid tests](../../tests/mosaic/backends/sonic/test_blackhole_pipeline.py)
 use a 96×64 by 64×160 product on one Blackhole and a 104×64 by 64×160
@@ -323,6 +360,7 @@ alternatives. It breaks ties in favor of the first candidate.
 | `shard_flash` | Extend `wider_shards` to long single-head FlashAttention. Divide whole query strips across the chips. Keep the softmax denominator for each query on one worker and optionally divide the value columns among peers on its chip. |
 | `fused_stage` | On one chip, fuse private channel expressions, residual adds with ReLU, and row-local LayerNorm. Cache reusable channel vectors in SRAM when they fit. |
 | `fused_shards` | Extend `shard_flash` with channel fusion on distributed activations. Keep whole rows on the same rank. |
+| `conv_norm` | Extend `fused_stage` by applying inference BatchNorm and optional ReLU directly to convolution results in each worker's private L1. |
 
 Each alternative rebuilds lifetimes, placements, transfers and SRAM/DRAM
 allocations. Each product tries four output block shapes, plus three more
@@ -384,6 +422,9 @@ The planner can reduce data movement and divide work across cores in several way
   row. The right tap masks the first pixel of the second row. This
   preserves the flattened tile count and works across batch boundaries.
   `ZEROACC` and the packer fill padding in 128-float units.
+  The compiler caps the window allocation at the number of eight-row
+  strips the busiest worker can own. `patch_cache_bytes` reports this
+  storage within kernel scratch.
 * [Dense FP32 loops](../../src/extensions/sonic/include/sonic/blackhole_pointwise.hpp)
   can use the Tensix special function unit (SFPU) for add, subtract and
   multiply. The [instruction generator](../../src/extensions/sonic/include/sonic/blackhole_vector_isa.hpp)
@@ -405,6 +446,18 @@ The planner can reduce data movement and divide work across cores in several way
   a final barrier when consecutive, and their `prepared_inverse`
   consumers reuse the values across row teams. Visible or shared
   intermediate results keep the original computation.
+* A private NHWC convolution followed by this inference BatchNorm
+  can run as one [output kernel](../../src/extensions/sonic/include/sonic/blackhole_normalized_image.hpp).
+  The output channel count must be a multiple of 16 and there must be
+  more than one output pixel. After the final K slice, the worker reuses
+  its first filter panel for mean, prepared inverse, gain and bias.
+  It broadcasts the four vectors across eight rows and replays the SFPU
+  sequence across the block, keeping separate FP32 rounding steps.
+  Only the final valid rows go to shared SRAM or DRAM. In
+  `p["operations"]`, `conv_norm` marks the combined operation.
+  `convolution_index` identifies its original producer and `index`
+  identifies the final add or ReLU. `fused_ops` counts five operations
+  without ReLU and six with it. Preparing the inverse remains separate.
 * A single-stage plan can also combine a dense addition with ReLU
   (`residual_relu`). The inputs must have identical shapes and contain
   a whole number of 64-element groups. The sum must be private. A
@@ -508,6 +561,13 @@ per group. Fixed costs estimate setup and restoration.
 The model prices scalar activations and parameter preparation separately.
 Variable device stalls and exceptional scalar fallback costs are excluded.
 
+For `conv_norm`, the model charges 112 setup units per output block
+and 24 per eight-row strip, averaged over participating workers. It
+charges the busiest tile count for arithmetic, with two 64-value groups
+per tile at 22 units each, or 32 with ReLU. A partial final strip still
+executes all eight rows. Each block fetches the four parameter vectors
+once, including repeated reads when a worker boundary splits a panel.
+
 The graph sums **operation scores**. It also sums each component across
 operations, so different layers can have different limiting resources.
 `max_mma_per_core` for a graph sums the operation peaks. The busiest
@@ -569,7 +629,7 @@ program. Exact scores can vary with tensor placement in the DRAM banks.
 | --- | --- | ---: | ---: | ---: | ---: |
 | BERT | `fused_stage` | 1 | 11,674,838 | 1,519,720 | 5,455,872 |
 | BERT QA | `fused_stage` | 1 | 11,696,248 | 1,532,099 | 5,456,640 |
-| ResNet-50 | `fused_stage` | 1 | 8,727,742 | 665,151 | 2,072,704 |
+| ResNet-50 | `conv_norm` | 1 | 8,727,214 | 606,503 | 2,072,704 |
 | VAE decoder | `fused_shards` | 32 | 40,809,426 | 7,439,280 | 615,825,408 |
 
 The first three programs avoided inter-chip transfers. The VAE kept
@@ -633,29 +693,30 @@ ResNet-50 and compute-limited for the VAE.
 
 At an **illustrative 1 GHz**, one model cycle is 1 ns. The raw system
 floor uses all 32 chips. The placed floor uses the chosen placement.
-The previous estimates use [2ba37f2](https://github.com/arakhmati/composit/commit/2ba37f2d142bc6ebe62b51716cf289c6cd1083be)
-with the same logical inputs, tile counts and rates. The new plans
-include updated accounting for padding, broadcast reads and worker cuts.
+The previous estimates use [e5e517e](https://github.com/arakhmati/composit/commit/e5e517e8902a70b15d97d2f6c3b0a5c931bd8093)
+with the same logical inputs, tile counts and rates.
 A hardware benchmark is needed to determine the actual latency.
 
 | Model | FLOP/byte | Raw floor (µs) | Placed floor (ms) | Previous (ms) | New estimate (ms) | Estimate / placed floor |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | BERT | 65.45 | 27.79 | 0.907 | 1.520 | 1.520 | 1.68× |
 | BERT QA | 65.54 | 27.75 | 0.907 | 1.532 | 1.532 | 1.69× |
-| ResNet-50 | 82.33 | 8.39 | 0.380 | 0.763 | 0.665 | 1.75× |
-| VAE decoder | 397.99 | 2,368.56 | 2.445 | 7.446 | 7.439 | 3.04× |
+| ResNet-50 | 82.33 | 8.39 | 0.380 | 0.665 | 0.607 | 1.60× |
+| VAE decoder | 397.99 | 2,368.56 | 2.445 | 7.439 | 7.439 | 3.04× |
 
-ResNet-50 prepares 53 channel vectors before their consumers. Its
-pointwise work falls from 182.304 to 139.766 µs. The five stride-one
-3×3 convolutions at 14×14 fall from 83.620 to 59.870 µs together.
-Padding the 2,048 × 1,000 classifier weights to 1,008 columns adds
-65,536 bytes. The classifier projection drops from 49.848 to 22.358 µs.
-Preparing normalization vectors saves 62,992 DRAM bytes elsewhere,
-so the net increase is 2,544 bytes per forward.
+ResNet-50 fuses BatchNorm into 53 convolutions, including 33 with
+ReLU. Each worker writes its final block once. Removing the separate
+normalization passes reduces modeled synchronization time from
+60.416 to 33.280 µs. DRAM reads stay at 103,112,592 bytes per forward
+and writes at 4,000 bytes. The host functional check reproduced the
+previous output byte for byte.
 
-Seven 128×128 VAE convolutions switch to 24×80 output blocks, reducing
-modeled NoC traffic by 14.30 GB in total. Their combined estimate
-drops by only 6.657 µs because computation overlaps with transfers.
+The compiler reduced the shared arena from 151,552 to 81,920 bytes
+per worker. The new plan uses 144,384 bytes of scratch, 8,896 of state,
+16,384 of stack, 64 for completion and 51,968 for the linked image.
+The total L1 reservation fell from 339,264 to 303,616 bytes per worker.
+The logical DRAM layout still spans 103,112,384 bytes.
+
 The NoC columns below sum modeled traffic, in decimal megabytes.
 Gap closed compares each estimate minus its own placed floor.
 
@@ -663,8 +724,8 @@ Gap closed compares each estimate minus its own placed floor.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | BERT | 4,127.40 | 4,127.40 | 0.000 | 0.612 | 0.0% |
 | BERT QA | 4,127.89 | 4,127.89 | 0.000 | 0.625 | 0.0% |
-| ResNet-50 | 1,917.17 | 1,800.44 | 97.723 | 0.285 | 25.5% |
-| VAE decoder | 358,961.43 | 344,664.33 | 6.657 | 4.994 | 0.1% |
+| ResNet-50 | 1,800.44 | 1,605.12 | 58.648 | 0.227 | 20.4% |
+| VAE decoder | 344,664.33 | 344,664.33 | 0.000 | 4.994 | 0.0% |
 
 The following breakdown attributes that remaining gap in **microseconds**
 using the order above. The scalar column includes vector work and
@@ -675,7 +736,7 @@ assumptions of the cost model.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | BERT | 54.4 | 424.1 | 18.4 | 0.0 | 115.5 |
 | BERT QA | 54.1 | 437.0 | 17.7 | 0.0 | 116.2 |
-| ResNet-50 | 35.1 | 185.4 | 4.2 | 0.0 | 60.4 |
+| ResNet-50 | 33.9 | 157.8 | 2.0 | 0.0 | 33.3 |
 | VAE decoder | 203.9 | 1,546.3 | 630.4 | 1,377.8 | 1,235.8 |
 
 ### Model zoo checks
@@ -696,7 +757,7 @@ to DRAM.
 ```bash
 python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{attention,ops,pipeline,sharding,spatial,zoo}.py
 python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{isa,tuning,packing,patch,classifier,bias_tiles,flash_sharding,flash_teams}.py
-python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{channels,layer_norm,vector,vector_relu,residual,prepare_norm}.py
+python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_{channels,layer_norm,vector,vector_relu,residual,prepare_norm,conv_norm,preload_lifetime}.py
 ```
 
 ## Profile Sonic on stock TTSim

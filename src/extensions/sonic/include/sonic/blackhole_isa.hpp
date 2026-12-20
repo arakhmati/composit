@@ -161,6 +161,24 @@ consteval auto generate() {
   begin("bh_vector_pack");
   for (word i = 0; i < 8; ++i) issue("PACR four FP32 rows", pacr(false, i == 7));
   end();
+  begin("bh_epilogue_broadcast");
+  // A parameter occupies one L1 row. Advance only Dst Z (row)
+  // until the eighth copy, then advance L1 Z and Dst Y (vector).
+  constexpr word copy = 8 + 1;
+  issue("REPLAY record and execute", encode(0x04, (copy << 4) | 3));
+  for (word i = 0; i < 7; ++i) issue("UNPACR duplicate row", unpacr(false, 1 << 4, false));
+  issue("UNPACR advance to next parameter", unpacr(false, (1 << 6) | 1, false));
+  issue("SETADCZW reset Dst Z", encode(0x54, (1 << 21) | (1 << 2)));
+  for (word i = 0; i < 3; ++i) issue("REPLAY parameter", encode(0x04, copy << 4));
+  issue("SETADCZW reset L1 Z", encode(0x54, (1 << 21) | 1));
+  issue("SETADCXY reset Dst Y", encode(0x51, (1 << 21) | (1 << 3)));
+  end();
+  begin("bh_epilogue_next");
+  issue("SETRWC reset Dst", encode(0x37, 4));
+  end();
+  begin("bh_epilogue_pack");
+  for (word i = 0; i < 16; ++i) issue("PACR four FP32 rows", pacr(false, i == 15));
+  end();
   vector_instructions(begin, end, issue, encode);
   return text;
 }

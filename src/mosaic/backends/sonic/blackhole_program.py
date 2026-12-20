@@ -195,7 +195,8 @@ class BlackholeProgram:
             )
             try:
                 self.firmware, self._layout = self._build(False)
-                self.arena_bytes = self.required_bytes = self._layout["reserved"] + ((len(self.firmware) + 63) & ~63)
+                plan["l1_firmware_bytes"] = (len(self.firmware) + 63) & ~63
+                self.arena_bytes = self.required_bytes = self._layout["reserved"] + plan["l1_firmware_bytes"]
                 if self.required_bytes > limit:
                     raise MemoryError(f"Blackhole firmware and scratch require {self.required_bytes} L1 bytes")
                 break

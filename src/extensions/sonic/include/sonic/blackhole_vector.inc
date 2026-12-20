@@ -156,4 +156,100 @@ bh_normalize_affine\suffix:
     bh_cfg 73, 3
     bh_vector_restore
     ret
+
+.ifdef SONIC_EPILOGUE
+# a0 = sums, a1 = four packed parameter vectors, a2 = nc (16..128),
+# a3 = ReLU, a4 = count of contiguous eight-row strips. Reserve 64 Dst
+# rows each for sums, means, prepared inverses, gains and biases.
+.global bh_conv_epilogue
+.type bh_conv_epilogue, @function
+bh_conv_epilogue:
+    li t0, 0xffef0000
+    li t1, 0xffe00000
+    bh_cfg 73, 0x13
+    bh_vector_setup
+    bh_vector_negative_zero
+    bh_cfg 56, 0x10000000   # Dst Y stride = 64 rows of FP32
+    slli t3, a2, 2
+    sw t3, 228(t0)          # Dst Z stride = nc floats
+    srli t3, a2, 4
+    sw t3, 260(t0)          # L1 Z stride = (nc / 16) * 16 floats
+    bh_cfg 84, (68 * 16)
+    srli t3, a1, 4
+    addi t3, t3, -1
+    sw t3, 304(t0)
+    srli t6, a2, 1          # Two instructions per width or nc/8 groups
+    la t3, .Lparams
+    sub t3, t3, t6
+    jr t3
+    .irp width, 128, 112, 96, 80, 64, 48, 32, 16
+        .ttinsn (0x5e200000 | ((\width - 1) << 10))
+        j .Lparams
+    .endr
+.Lparams:
+    bh_epilogue_broadcast
+    bh_wait 2
+    bh_cfg 56, 0x00100000
+    sw zero, 228(t0)
+    bh_cfg 65, 0x00010010
+    bh_cfg 84, 0x00400040
+    la t3, .Lsums
+    sub t3, t3, t6
+    jr t3
+    .irp width, 128, 112, 96, 80, 64, 48, 32, 16
+        .ttinsn (0x5e200000 | ((8 * \width - 1) << 10))
+        j .Lsums
+    .endr
+.Lsums:
+    srli a0, a0, 4
+    addi a0, a0, -1
+    slli a2, a2, 1          # strip stride in 16-byte units
+    la t5, .Lpacked
+    sub t5, t5, t6
+    beqz a3, .Lplain
+    la a5, .Lfirst_relu
+    la t4, .Ldone_relu
+    j .Lrecord
+.Lplain:
+    la a5, .Lfirst
+    la t4, .Ldone
+.Lrecord:
+    sub t4, t4, t6
+.Lstrip:
+    sw a0, 304(t0)
+    sw a0, 276(t0)
+    bh_vector_unpack
+    bh_vector_wait_unpack
+    jr a5
+
+# Record just once per block. The recording also computes group zero,
+# so skip one REPLAY on the first strip only.
+.macro bh_epilogue_body suffix
+.Lfirst\suffix:
+    bh_vector_epilogue\suffix
+    mv a5, t4
+    addi t3, t4, 4
+    jr t3
+    .rept 16
+        bh_repeat_epilogue\suffix
+    .endr
+.Ldone\suffix:
+    bh_vector_wait_math
+    jr t5
+.endm
+    bh_epilogue_body _relu
+    bh_epilogue_body
+    bh_epilogue_pack
+.Lpacked:
+    bh_wait 8
+    bh_epilogue_next
+    add a0, a0, a2
+    addi a4, a4, -1
+    bnez a4, .Lstrip
+    bh_vector_end_relu
+    bh_cfg 73, 3
+    bh_vector_restore
+    ret
+.size bh_conv_epilogue, .-bh_conv_epilogue
+.endif
 .endif

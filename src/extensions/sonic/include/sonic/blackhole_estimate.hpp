@@ -183,7 +183,7 @@ struct ProductWork {
 };
 
 constexpr ProductWork product_work(const auto& p, int i, unsigned workers) {
-  const auto& op = p.nodes[i];
+  const auto& op = p.kernel(i);
   const auto& a = p.actions[i];
   const bool image = op.kind == Op::convolution;
   const unsigned n = p.width(i), k = p.width(a.args[0]) * op.kh * op.kw;
@@ -211,7 +211,7 @@ constexpr ProductWork product_work(const auto& p, int i, unsigned workers) {
 constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork& work,
                             const blocking::Reads& reads, unsigned block, bool row_input) {
   const auto& [image, n, k, heads, chips, rows, workers, strips, nt, kt, peak] = work;
-  const auto& op = p.nodes[i];
+  const auto& op = p.kernel(i);
   const auto& a = p.actions[i];
   e.mma = times(strips * nt, kt);
   e.max_mma_per_core = times(peak, kt);
@@ -275,6 +275,14 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     const Count setup = plus(times(calls, 23), times(scatter, 10));
     const Count tails = cached ? 0 : broadcast ? times(reads.lhs_strips, padded - k) : lhs_words - reads.lhs / 4;
     e.scalar_ops = plus(plus(setup, zeroes), times(plus(tails, rhs_words), pieces));
+    if (a.convolution >= 0) {
+      // A channel vector follows the same panel cuts as a filter with
+      // K=1. Only the final K slice invokes the epilogue. Count padded
+      // rows for SFPU work, but never for output traffic.
+      for (int j = 2; j < 6; ++j) e.access(p, a.args[j], reads.rhs_panels * 64);
+      const auto issue = epilogue_cost(reads.blocks, reads.lhs_strips, peak * workers, p.nodes[i].kind == Op::relu);
+      e.scalar_ops = plus(e.scalar_ops, issue);
+    }
   } else {
     const Count sums = times(times(strips * nt, 8 * 16), slices);
     e.scalar_ops = plus(times(plus(lhs_words, rhs_words), pieces), sums);
@@ -294,7 +302,7 @@ constexpr Count causal_pairs(Count qt, Count kt, Count team) {
 
 constexpr void flash_cost(Estimate& e, const auto& p, int i) {
   const auto& a = p.actions[i];
-  const auto [q, k, v, scale, mask] = a.args;
+  const auto [q, k, v, scale, mask, unused] = a.args;
   const Count rows = p.nodes[i].dim(p.nodes[i].rank() - 2), width = p.width(i);
   const Count keys = p.nodes[v].dim(p.nodes[v].rank() - 2), depth = p.width(q);
   const Count heads = p.volumes[i] / (rows * width);
@@ -334,7 +342,7 @@ constexpr void flash_cost(Estimate& e, const auto& p, int i) {
 // participates in each barrier, including those with no active panels.
 constexpr void try_flash_teams(Estimate& winner, auto& p, int i, const Traffic& t, Rates rates, unsigned levels) {
   auto& a = p.actions[i];
-  const auto [q, k, v, scale, mask] = a.args;
+  const auto [q, k, v, scale, mask, unused] = a.args;
   const Count chips = p.shard_count(i), width = p.width(i), rows = p.nodes[i].dim(p.nodes[i].rank() - 2);
   if (!a.split || a.causal || mask >= 0 || width % 16 || rows % (8 * chips) ||
       rows * width != p.volumes[i] || (scale >= 0 && p.actions[scale].address < p.local)) return;
