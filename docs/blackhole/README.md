@@ -403,7 +403,18 @@ The planner can reduce data movement and divide work across cores in several way
   16-wide depth tile records ten unpack and address instructions and
   four MVMUL precision phases. Each subsequent tile replays that
   sequence. Alternating source banks lets unpacking proceed while
-  the previous matrix operation finishes.
+  the previous matrix operation finishes. Adjacent output columns
+  reuse the recorded sequence, LHS base and packer configuration
+  across the entire panel. Changing panels preserves K order.
+* A single-stage convolution can
+  [multicast](../../src/extensions/sonic/include/sonic/blackhole_multicast.hpp)
+  an aligned, preloaded filter to every worker in a complete ten-core
+  column. One worker reads the shared copy and sends it to nine peers.
+  The unpacker reads each private copy in place. The planner requires
+  at least two filter reads per worker on average and limits the
+  filter to 256 KiB to keep the unpacker's Z offset in range.
+  `filter_replica_bytes` gives the per-worker allocation. The shared
+  arena reserves the largest such allocation once across the graph.
 * For a single LHS row, `broadcast_lhs` selects the hardware MVMUL
   broadcast mode. The worker unpacks a single row, packs one row and
   restores the 8-row configuration before the next kernel.
@@ -412,6 +423,16 @@ The planner can reduce data movement and divide work across cores in several way
   Later slices add FP32 results in order with [`Pack_L1_Acc`](https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/TensixCoprocessor/Packers/Accumulation.md).
   The worker writes one contiguous range per output row and restores
   the pack and unpack settings for the next kernel.
+* For NCHW to NHWC and reverse transposes with 2 to 64 source planes,
+  a tiled loop reads consecutive values from each plane and writes the
+  interleaved output. The compiler requires at least 16 values per
+  plane and uses the general path for sharded transposes.
+  A unit-stride 1×1 convolution can read an eight-pixel strip in one
+  transfer when the input channels match the local pitch. For a resident
+  RGB input with a 7×7 kernel, stride two, padding three and an output
+  width divisible by eight, neighboring windows share horizontal reads.
+  An interior strip reads 483 floats for eight 147-element patches.
+  Splitting the last kernel row preserves the 128 + 19 reduction order.
 * For 3×3 stride-one convolutions with one pixel of padding, the
   [row kernel](../../src/extensions/sonic/include/sonic/blackhole_image.hpp)
   can cache eight pixels and two neighbors. All three horizontal taps
@@ -449,8 +470,9 @@ The planner can reduce data movement and divide work across cores in several way
 * A private NHWC convolution followed by this inference BatchNorm
   can run as one [output kernel](../../src/extensions/sonic/include/sonic/blackhole_normalized_image.hpp).
   The output channel count must be a multiple of 16 and there must be
-  more than one output pixel. After the final K slice, the worker reuses
-  its first filter panel for mean, prepared inverse, gain and bias.
+  more than one output pixel. In the single-processor schedule the
+  worker reuses its first filter panel after the final K slice for
+  mean, prepared inverse, gain and bias.
   It broadcasts the four vectors across eight rows and replays the SFPU
   sequence across the block, keeping separate FP32 rounding steps.
   Only the final valid rows go to shared SRAM or DRAM. In
@@ -458,6 +480,20 @@ The planner can reduce data movement and divide work across cores in several way
   `convolution_index` identifies its original producer and `index`
   identifies the final add or ReLU. `fused_ops` counts five operations
   without ReLU and six with it. Preparing the inverse remains separate.
+* For sufficiently large packed `conv_norm` blocks with aligned resident
+  operands, the compiler can select a
+  [five-processor schedule](../../src/extensions/sonic/include/sonic/blackhole_stream.hpp).
+  `riscv_cores_per_worker=5` refers to processors **inside each Tensix
+  worker**. BRISC stages filters and stores results. NCRISC gathers
+  activations. TRISC0 unpacks operands, TRISC1 issues matrix instructions
+  and TRISC2 packs results. TRISC0 applies the SFPU epilogue after the
+  matrix and pack queues drain. The compiler emits the geometry and
+  indexing reciprocals into the same firmware image as the other layers.
+  `buffer_slots=2` selects two operand slots and two result slots in
+  the kernel scratch union. Sequence numbers protect slot reuse and
+  hardware semaphores protect the destination registers. The compiler
+  limits outstanding page requests and retains the regular kernel for
+  sharded, spilled or unsupported blocks.
 * A single-stage plan can also combine a dense addition with ReLU
   (`residual_relu`). The inputs must have identical shapes and contain
   a whole number of 64-element groups. The sum must be private. A
@@ -548,6 +584,10 @@ or runtime profiling step is required.
   filters, the model estimates a local SRAM copy on the busiest worker.
   With direct row unpacking, the worker handling a short final strip
   must also zero all its missing rows before the next barrier.
+  For the five-processor schedule the model takes the longest of
+  input, compute and output work, then adds startup and drain costs.
+  This assumes steady overlap between panels. Count multicast traffic
+  once per destination when comparing delivered NoC bytes.
 * When each chip receives a single eight-row strip of a matrix, its
   column workers read the same rows. The estimate charges the queue at
   the shared SRAM page owner. Streaming packed panels directly from DRAM
@@ -568,15 +608,18 @@ or runtime profiling step is required.
   `wire_bytes` totals still include every active link.
 
 The row kernel counts 15 issued words per tile including replay.
-The single-row broadcast variant counts seven. For image windows,
+The single-row broadcast variant counts seven. The five-processor
+schedule uses the longer of two concurrent issue sequences, 11 words
+for unpack and five for math. For image windows,
 `packer_zero_tiles` counts the estimated padding tiles, charged at
 20 work units each. The planner accounts for the specific bands
 repeated by worker cuts on one chip and on equal, row-aligned shards.
 Other shard layouts use the mean window cost. A scalar read through
 `io.get` costs one 64-byte cache line per worker.
 The model assumes the instruction stream can overlap matrix execution.
-It charges 23 additional setup and restore work units per row-kernel
-call and ten more for a strided pack. The scalar traversal charges
+It conservatively charges 23 setup and restore work units per output
+tile per depth slice and ten more for a strided pack. Adjacent columns
+can share some of this work. The scalar traversal charges
 for all lanes of each tile it packs and accumulates, including the
 ones that hold padding. Other paths have zero replay
 words per MMA. Device stalls, routing contention and imperfect overlap
@@ -839,7 +882,9 @@ for phase in report["phases"]:
 ```
 
 The [Sonic profiler](../../src/mosaic/backends/sonic/blackhole_profile.py)
-reads a fresh counter record from each participating BRISC after completion.
+reads a fresh L1 counter record from each participating Tensix worker
+after completion. A split convolution updates the same MMA counter
+from TRISC1, with exclusive ownership until the worker rejoins BRISC.
 The JSON has totals for the run and for each phase. General graphs
 produce a single `graph` phase. V4 emits three phases per batch.
 

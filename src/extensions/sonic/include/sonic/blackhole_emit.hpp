@@ -206,6 +206,19 @@ class Emitter {
            << "," << task.groups << "," << shape.back() << ");\n";
       return;
     }
+    if (task.stream) {
+      scratch.insert("ConvStream stream");
+      const auto block = blocking::block(task.blocking, true);
+      code << "static constexpr ConvStream::Geometry convolution_" << i << "{";
+      for (int j = 2; j < 6; ++j) code << address(task.args[j]) << ",";
+      code << (nodes[i].kind == Op::relu) << "," << a << "," << b << "," << out;
+      for (auto d : source.shape) code << "," << d;
+      for (int j = 1; j < 4; ++j) code << "," << shape[j];
+      for (auto d : {node.kh, node.kw, node.sh, node.sw, node.ph, node.pw}) code << "," << d;
+      code << "," << block.rows << "," << block.columns << "};\n"
+           << "work.stream.run(io,convolution_" << i << ",index," << task.workers << ");\n";
+      return;
+    }
     if (node.kind == Op::matmul) return project(i, shape);
     if (node.kind == Op::embedding) {
       code << "io.embedding(" << a << "," << b << "," << out << "," << Plan.volumes[first] << "," << shape.back();
@@ -259,6 +272,10 @@ class Emitter {
         else code << Plan.volumes[i];
         code << "," << shape.back() << "," << task.bias_columns << ",index," << task.workers
              << (task.split ? ",first" : "") << ");\n";
+        return;
+      } else if (const unsigned planes = Plan.interleave(i)) {
+        code << "work.element.interleave<" << planes << "," << Plan.volumes[i] / source.dim(0) / planes
+             << ">(io," << a << "," << out << "," << source.dim(0) << ",index," << task.workers << ");\n";
         return;
       } else if (task.bias_columns) {
         code << "work.element.bias_tiles<Op(" << int(node.kind) << ")," << shape.back() << ","
@@ -370,6 +387,10 @@ class Emitter {
   std::string generate(unsigned chips) {
     std::ostringstream out;
     out << "#include \"blackhole_device.hpp\"\n";
+    constexpr bool streaming = std::ranges::any_of(actions, [](const auto& a) { return a.stream; });
+    if constexpr (streaming) out << "#include \"blackhole_stream.hpp\"\n";
+    if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.replica_bytes; }))
+      out << "#include \"blackhole_multicast.hpp\"\n";
     if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.convolution >= 0; }))
       out << "#include \"blackhole_normalized_image.hpp\"\nasm(\".equ SONIC_EPILOGUE, 1\");\n";
     if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.channel_chain; }))
@@ -455,7 +476,11 @@ class Emitter {
         pending = false;
         const bool subset = actions[i].workers < Plan.workers[stage];
         if (subset) code << "if(index<" << actions[i].workers << "){\n";
+        if (const auto bytes = actions[i].replica_bytes)
+          code << "io.local_rhs=replicate_filter(io,state.grid," << address(actions[i].args[1])
+               << ",state.sram+" << (Plan.sram_bytes - bytes) / 4 << "," << bytes << ");\n";
         command(i);
+        if (actions[i].replica_bytes) code << "io.local_rhs=nullptr;\n";
         if (subset) code << "}\n";
         if (Plan.workers[stage] > 1 && !actions[i].defer_barrier) code << "state.grid.barrier();\n";
       }
@@ -480,7 +505,13 @@ constexpr unsigned done = 1536 * 1024 - reserve;
   {"l1_scratch_bytes",sizeof(Scratch)}, {"l1_arena_bytes",sizeof(Memory::sram)},
   {"l1_state_bytes",sizeof(Memory) - sizeof(Scratch) - sizeof(Memory::sram)}
 };
-extern "C" void block(){
+)";
+    if constexpr (streaming) out << R"(
+extern "C" [[noreturn]] void bh_worker(unsigned role) {
+  reinterpret_cast<Memory*>(done+completion_bytes)->work.stream.worker(role);
+}
+)";
+    out << R"(extern "C" void block(){
   auto& state = *reinterpret_cast<Memory*>(done+completion_bytes);
   auto& io = state.io;
   auto& work = state.work;
@@ -488,6 +519,7 @@ extern "C" void block(){
   io.core_index = index;
   io.core_count = state.grid.count;
   io.arena = state.sram;
+  io.local_rhs = nullptr;
   unsigned tx = 0, rx = 0;
 )" << code.str() << R"(  *reinterpret_cast<volatile unsigned*>(done) = 1;
 }

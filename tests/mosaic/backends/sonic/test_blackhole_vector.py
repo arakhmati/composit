@@ -92,3 +92,21 @@ def test_vector_input_traffic(tmp_path):
     plan = run.plan["performance"]
     assert counts["dram_read_bytes"] == plan["dram_read_bytes"] == image.nbytes + table.nbytes + indices.size * 4
     assert counts["dram_write_bytes"] == plan["dram_write_bytes"] == image.nbytes + rows.nbytes
+
+
+def test_image_transpose_tail_and_batch(tmp_path):
+    # Neither width divides the SRAM tile. The reverse permutation
+    # interleaves 49 spatial planes and crosses the 32-plane cutoff.
+    nchw = np.arange(2 * 3 * 17 * 19, dtype=np.float32).reshape(2, 3, 17, 19)
+    nhwc = np.arange(2 * 7 * 7 * 257, dtype=np.float32).reshape(2, 7, 7, 257)
+    axes = (0, 2, 3, 1), (0, 3, 1, 2)
+    images = nchw, nhwc
+    outputs = [cnp.transpose(cnp.asarray(x), order) for x, order in zip(images, axes, strict=True)]
+    run = _compile(tmp_path, *outputs, tune=True)
+    path = tmp_path / "counts.json"
+    for result, image, order in zip(run(profile_path=path), images, axes, strict=True):
+        np.testing.assert_array_equal(result, image.transpose(order))
+    counts = json.loads(path.read_text())["totals"]
+    plan = run.plan["performance"]
+    for field in ("dram_read_bytes", "dram_write_bytes"):
+        assert counts[field] == plan[field] == nchw.nbytes + nhwc.nbytes

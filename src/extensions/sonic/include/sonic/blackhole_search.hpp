@@ -96,7 +96,7 @@ struct Candidate {
       : plan(placement), policy(policy) {
     if (!plan.fits) return;
     unsigned loaded[Plan::size]{};
-    unsigned next_product = 0;
+    unsigned next_product = 0, replica_bytes = 0;
     for (int i = 0; i < Plan::size; ++i) {
       if (plan.skip[i]) continue;
       auto& a = plan.actions[i];
@@ -167,9 +167,16 @@ struct Candidate {
         }
         winner.alternatives = trials;
       }
+      a.stream = winner.stream;
+      if (winner.replica_bytes) {
+        a.replica_bytes = winner.replica_bytes;
+        replica_bytes = std::max(replica_bytes, winner.replica_bytes);
+      }
       total.accumulate(winner);
       roofline.add(winner, chips, a.workers, rates);
     }
+    // All replicas share one tail reservation. A barrier separates uses.
+    plan.sram_bytes += replica_bytes;
     total.busiest_link_bytes = network.busiest_link_bytes;
     roofline.aggregate(total, std::size(plan.workers), plan.stages, Plan::cores, rates, total.secondary_reads());
   }
@@ -302,6 +309,8 @@ struct Search {
       out << ",\"band_bytes\":" << a.band_bytes
           << ",\"bias_tiles\":" << (a.bias_columns ? "true" : "false");
       if (a.bias_columns) out << ",\"bias_columns\":" << a.bias_columns;
+      if (a.stream) out << ",\"riscv_cores_per_worker\":5,\"buffer_slots\":2";
+      if (a.replica_bytes) out << ",\"filter_replica_bytes\":" << a.replica_bytes;
       if (a.sfpu) out << ",\"sfpu\":true";
       if (a.residual_relu) out << ",\"residual_relu\":true,\"fused_ops\":2";
       if (a.prepare_norm) out << ",\"prepare_norm\":true,\"fused_ops\":2";

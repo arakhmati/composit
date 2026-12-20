@@ -26,10 +26,11 @@ struct Action {
   unsigned groups{};  // Nonzero for spatial GroupNorm, before the affine transform.
   int load_before{-1};
   unsigned blocking{};  // Index into the product kernel block shapes.
-  bool packed_rhs{}, row_input{}, broadcast_lhs{};
+  bool packed_rhs{}, row_input{}, broadcast_lhs{}, stream{};
   unsigned bias_columns{};
   bool layer_norm{}, channel_chain{}, residual_relu{}, sfpu{};
   unsigned band_bytes{};  // Rank-relative SRAM origin for distributed intermediates.
+  unsigned replica_bytes{};  // Packed filter replicated in the private arena tail.
   unsigned preload{};  // DRAM source for a shared SRAM input, plus one.
 };
 
@@ -67,6 +68,20 @@ struct Graph {
   constexpr const Node& kernel(int i) const {
     const int conv = actions[i].convolution;
     return nodes[conv < 0 ? i : conv];
+  }
+
+  // NCHW -> NHWC interleaves C planes, the reverse interleaves H*W
+  // planes. Bound the number of source strips to fit a small L1 tile.
+  constexpr unsigned interleave(int i) const {
+    const auto& node = nodes[i];
+    if (node.kind != Op::transpose || node.rank() != 4 || actions[i].split) return 0;
+    const auto axes = node.axes.begin();
+    if (axes[0] != 0) return 0;
+    const auto& src = nodes[actions[i].args[0]];
+    unsigned planes = 0;
+    if (axes[1] == 2 && axes[2] == 3 && axes[3] == 1) planes = src.dim(1);
+    if (axes[1] == 3 && axes[2] == 1 && axes[3] == 2) planes = src.dim(1) * src.dim(2);
+    return planes >= 2 && planes <= 64 && volumes[i] / src.dim(0) / planes >= 16 ? planes : 0;
   }
 
   constexpr unsigned parallelism(int i) const {

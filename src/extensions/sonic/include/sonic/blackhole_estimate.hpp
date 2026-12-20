@@ -18,10 +18,11 @@ struct Estimate : Cost {
   Count loop_cycles{}, first_page_bytes{};
   Count shared_read_bytes{}, streaming_wait{};
   Count replay_words{};
+  bool stream{};
   Count padding_tiles{};  // Zero-filled 8x16 blocks, no matrix multiply.
   Count local_bytes{};  // Worker-to-worker SRAM reads and writes.
   Count idle_mma_slots{};
-  unsigned alternatives{1}, grid{1};
+  unsigned alternatives{1}, grid{1}, replica_bytes{};
 
   // The device walks 64 KiB stripes round-robin. Model repeated accesses
   // as full passes and a prefix. This is exact for contiguous transfers.
@@ -237,7 +238,21 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
   auto lhs = times(reads.lhs, pieces);
   Count zeroes = 0;
   const auto cached = image ? blocking::patch_channels(p, i, block, row_input) : 0;
-  if (cached && row_input) {
+  const bool rgb = image && row_input && k == 147 && op.kh == 7 && op.kw == 7 && op.sh == 2 && op.sw == 2 &&
+                   op.ph == 3 && op.pw == 3 && op.dim(2) % 8 == 0 && p.actions[a.args[0]].address >= p.local;
+  if (rgb) {
+    // RgbStrip reads the union of eight windows per kernel row. The
+    // last row is split at K=128, with two words in the first slice.
+    const auto& input = p.nodes[a.args[0]];
+    const Count groups = op.dim(2) / 8, height = op.dim(1);
+    const Count right = (op.dim(2) * 2 + 2 - input.dim(2)) * 3;
+    const Count first = valid_taps(input.dim(1), height, 6, 2, 3);
+    const Count last = valid_taps(input.dim(1), height, 7, 2, 3) - first;
+    const Count words = first * (63 * groups - 9 - right) + last * (105 * groups - 16 - right);
+    const Count visits = times(reads.lhs_strips, pieces);
+    lhs = times(4, times(visits, words) / (groups * height));
+    zeroes = times(visits, 483) - lhs / 4;
+  } else if (cached && row_input) {
     if (reads.windows.pixels) {
       lhs = times(reads.windows.pixels, cached * 4);
       e.padding_tiles = times(reads.windows.padding, cached / 128);
@@ -251,7 +266,7 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     // ZEROACC, pack address, PACR pair, completion wait and loop control.
     zeroes = times(e.padding_tiles, 20);
   } else if (image && (op.ph || op.pw)) {
-    // ImageBlock::patch synthesizes padding locally. Apply the mean
+    // ImageBlock::gather synthesizes padding locally. Apply the mean
     // valid tap fraction to reads, preserving all packing work and MMAs.
     const auto& input = p.nodes[a.args[0]];
     const Count h = valid_taps(input.dim(1), op.dim(1), op.kh, op.sh, op.ph);
@@ -270,7 +285,23 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
   e.access(p, a.args[0], lhs);
   // The upload includes a whole final 16-column panel for a packed RHS.
   const Count rhs = a.packed_rhs ? times(reads.rhs_panels, 64ull * k) : reads.rhs;
-  e.access(p, a.args[1], times(rhs, pieces));
+  // A complete column can multicast one packed filter to ten workers.
+  // Reserve a local copy only for a repeatedly read, unpadded filter.
+  // Its sender fetches the shared SRAM pages once. Count a delivered
+  // copy at each of the other nine tiles and one extra grid barrier.
+  // The unpacker takes only the low eight Z bits when addressing the
+  // 16x16 FP32 panels in place. A larger filter uses staged panels.
+  const Count span = p.volumes[a.args[1]] * 4;
+  if (image && row_input && a.packed_rhs && k % 16 == 0 && n % 16 == 0 && p.stages == 1 &&
+      workers == e.grid && workers % 10 == 0 && p.actions[a.args[1]].preload &&
+      span <= 256 * 1024 && p.sram_bytes + span <= p.capacity && rhs >= span * workers * 2) {
+    e.replica_bytes = span;
+    e.access(p, a.args[1], span * (workers / 10));
+    e.local_bytes = plus(e.local_bytes, span * (workers / 10) * 9);
+    e.sync_events += 2 * ((std::bit_width(3 * (workers - 1) + 1) - 1) / 2);
+  } else {
+    e.access(p, a.args[1], times(rhs, pieces));
+  }
   const Count slices = round_up_div(k, blocking::block(block, image).depth);
   // The scalar loops visit complete physical tiles even on short rows,
   // columns and K slices. A prepacked panel only needs its K tail filled.
@@ -281,7 +312,8 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     // The two source banks overlap unpack with the previous MMA. Charge
     // the slower of matrix throughput and expanded issue (ten address
     // and unpack words, four MVMULs and REPLAY). Setup and restoration
-    // still serialize once per K slice on the busiest worker.
+    // still serialize once per K slice on the busiest worker. Keep a
+    // conservative per-column bound for panels cut by worker boundaries.
     // A single LHS row uses MVMUL broadcast, one unpack per
     // operand, and one PACR even for adjacent column tiles.
     const bool broadcast = work.broadcast_lhs();
@@ -333,12 +365,51 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
       e.streaming_wait = plus(transfer, rows_io);
   }
   if (image) {
-    // ImageBlock::patch divides the flattened pixel address and
+    // ImageBlock::gather divides the flattened pixel address and
     // gathers at least one segment per kernel row and K slice. Cached
     // windows pay for a full strip only once, not for each pixel.
     const auto segments = std::max<Count>(slices, op.kh);
     const auto pixels = times(peak, std::min(rows, 8u));
-    const auto gather = cached ? 0 : times(times(pixels, segments), 350);
+    const auto geometry = blocking::block(block, true);
+    // The per-ID outstanding counter has eight bits. Each pixel in
+    // a K slice can cross kernel rows, and each contiguous segment
+    // can cross one 4 KiB page. Bound the whole burst before drain.
+    const auto pitch = op.kw * p.width(a.args[0]);
+    // Every segment starts at a multiple of 16 words, so at most
+    // 112 words remain after the first one in a 128-word slice.
+    const Count max_segments = pitch % 128 ? std::min<Count>(op.kh, 1 + round_up_div(128 - 16, pitch)) : 1;
+    // Only aligned resident operands can use independent NoC ports without
+    // the staging buffer. Hold the two slots in the existing scratch union.
+    if (a.convolution >= 0 && row_input && a.packed_rhs && !cached && !a.split &&
+        workers == e.grid && workers > 1 && e.max_mma_per_core >= 48 &&
+        geometry.rows <= 64 && geometry.columns <= 128 && geometry.rows * max_segments * 2 < 256 &&
+        p.width(a.args[0]) % 16 == 0 &&
+        n % 16 == 0 && a.address >= p.local && p.stages == 1) {
+      e.stream = true;
+      for (int input : a.args)
+        if (input < 0 || p.actions[input].address < p.local) e.stream = false;
+    }
+    const bool dense = op.kh == 1 && op.kw == 1 && !op.ph && !op.pw && op.sh == 1 && op.sw == 1;
+    const auto address_cost = !row_input ? 350 : dense ? 64 : 180;
+    // The stem issues eight shared reads and copies 8 x 147 words
+    // for each strip. Account for those local loads and stores.
+    const auto gather = cached ? 0 : rgb ? times(peak, 8 * address_cost + 2 * 8 * 147)
+                                          : times(times(pixels, segments), address_cost);
+    if (e.stream) {
+      // Independent REPLAY queues expand ten unpack words and four
+      // matrix words in parallel, with one REPLAY instruction each.
+      e.replay_words = 11;
+      // Separate controllers handle inputs, Tensix issue and results.
+      // Include a startup/drain charge and overlap successive panels.
+      const auto input = plus(transfer, gather);
+      const auto math = plus(issue, packing);
+      const auto output = plus(rows_io, times(round_up_div(reads.blocks, workers), 512));
+      const auto longest = std::max({input, math, output});
+      const auto extra = plus(plus(input, math), output) - longest;
+      const auto panels = times(slices, round_up_div(reads.blocks, workers));
+      e.loop_cycles = plus(plus(4000, longest), round_up_div(extra, panels));
+      return;
+    }
     e.loop_cycles = plus(e.loop_cycles, gather);
     if (workers > 1 && a.packed_rhs) {
       // A worker reading its own SRAM page runs DeviceIO::move instead
@@ -354,7 +425,7 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
         const Count missing = 8 - rows % 8;
         const Count fill = times(missing * k, 8);
         const Count mean = times(round_up_div(times(missing * k, peak), strips), 5);
-        const Count charged = plus(mean, times(missing * segments, 350));
+        const Count charged = plus(mean, times(missing * segments, address_cost));
         if (fill > charged) e.loop_cycles = plus(e.loop_cycles, fill - charged);
       }
     }
@@ -477,7 +548,7 @@ constexpr void other_cost(Estimate& e, const auto& p, int i, unsigned workers) {
     e.scalar_ops = 6 * n;
   } else if (method == Method::reduction) {
     e.scalar_ops = input;
-  } else if (op.kind == Op::transpose && op.rank() && p.width(i) > 64) {
+  } else if (op.kind == Op::transpose && op.rank() && p.width(i) > 64 && !p.interleave(i)) {
     // DeviceIO::get has 64 lines of 16 words. With a full-line stride
     // and more lines per row than cache slots, assume a miss per value.
     const auto& src = p.nodes[a.args[0]];
@@ -492,8 +563,13 @@ constexpr void other_cost(Estimate& e, const auto& p, int i, unsigned workers) {
   if (a.groups || method == Method::softmax)
     e.loop_cycles = times(values, a.groups ? 36 : 86);
   else if (method == Method::reduction) e.loop_cycles = firmware::reduction(p, i, values);
-  else if (op.kind == Op::transpose) e.loop_cycles = firmware::transpose(p, i, values);
-  else if (op.kind == Op::pool) {
+  else if (op.kind == Op::transpose) {
+    if (const auto planes = p.interleave(i)) {
+      const unsigned tile = planes <= 32 ? 512 / planes / 16 * 16 : 512 / planes;
+      const Count strips = round_up_div(n / planes / op.dim(0), tile) * op.dim(0);
+      e.loop_cycles = plus(times(values, 8), times(round_up_div(strips, lanes), 220 * (planes + 1)));
+    } else e.loop_cycles = firmware::transpose(p, i, values);
+  } else if (op.kind == Op::pool) {
     const Count taps = times(op.kh, op.kw);
     const Count pixels = round_up_div(values, p.width(i));
     e.loop_cycles = plus(times(values, times(12, taps)), times(pixels, times(220, taps + 1)));

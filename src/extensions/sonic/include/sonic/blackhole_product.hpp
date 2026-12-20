@@ -56,6 +56,34 @@ struct alignas(64) BlockedProduct {
     return {first, first + share + (index < extra)};
   }
 
+  template <class Visit>
+  static void visit_blocks(unsigned m, unsigned n, unsigned rows, unsigned columns,
+                           unsigned index, unsigned cores, const Visit& block) {
+    if (cores == 1 && index == 0) {
+      for (unsigned row = 0; row < m; row += rows)
+        for (unsigned col = 0; col < n; col += columns)
+          block(row, col, smaller(rows, m - row), smaller(columns, n - col));
+      return;
+    }
+
+    // Partition complete output tiles, never K. Walk each rows-high band
+    // column first so whole columns reuse their RHS panels. Only the ends
+    // of a worker's interval can cut a column short.
+    const unsigned mt = (m + 7) / 8, nt = (n + 15) / 16, band = rows / 8 * nt;
+    auto [next, end] = split(mt * nt, index, cores);
+    while (next < end) {
+      const unsigned top = next / band * (rows / 8);
+      const unsigned height = smaller(rows / 8, mt - top);
+      const unsigned within = next % band;
+      const unsigned r = within % height, j = within / height;
+      const unsigned row = (top + r) * 8, col = j * 16;
+      const unsigned h = smaller(height - r, end - next);
+      const unsigned w = h == height ? smaller(columns / 16, smaller(nt - j, (end - next) / h)) : 1;
+      block(row, col, smaller(h * 8, m - row), smaller(w * 16, n - col));
+      next += h * w;
+    }
+  }
+
   template <bool Transposed, unsigned WindowPitch = 0, bool Broadcast = false, class IO, class LoadRow,
             class Finish = decltype(nullptr)>
   void multiply(IO& io, const LoadRow& load_row, unsigned b, unsigned c, unsigned m, unsigned k, unsigned n,
@@ -71,7 +99,10 @@ struct alignas(64) BlockedProduct {
       const unsigned stride = epilogue ? out_pitch : Columns;
       for (unsigned start = 0; start < k; start += Depth) {
         const unsigned count = smaller(Depth, k - start), tiles = (count + 15) / 16;
-        load_rhs<Transposed>(io, b, k, n, col, nc, start, count, tiles * 16);
+        const float* local = nullptr;
+        if constexpr (Transposed && PackedRHS && RowInput && requires { io.local_rhs; })
+          local = io.local_rhs;
+        if (!local) load_rhs<Transposed>(io, b, k, n, col, nc, start, count, tiles * 16);
         for (unsigned r = 0; r < nr; r += 8) {
           const float* panel = lhs;
           const unsigned lanes = smaller(8, nr - r);
@@ -80,7 +111,7 @@ struct alignas(64) BlockedProduct {
             for (unsigned d = count; d < 16 * tiles; ++d) lhs[d] = 0;
           } else if constexpr (WindowPitch) {
             // Eight pixels share a ten-pixel, one-row window in L1.
-            panel = load_row(row + r, start, count, r, line);
+            panel = load_row(row + r, start, count, r, lhs);
           } else {
             for (unsigned lane = 0; lane < 8; ++lane) {
               auto* dest = RowInput ? lhs + lane * Depth : line;
@@ -93,13 +124,22 @@ struct alignas(64) BlockedProduct {
               }
             }
           }
+#ifdef __riscv
+          if constexpr (RowInput && !Broadcast) {
+            // One setup and drain for the whole 8-row strip. A replicated
+            // filter can be unpacked in place using its original K stride.
+            bh_tile_panel(panel, local ? local + col * k + start * 16 : rhs[0], sums + r * stride,
+                          tiles, WindowPitch ? WindowPitch : Depth, start != 0, out_pitch, local ? k : Depth);
+            io.mma(tiles * (out_pitch / 16));
+          } else
+#endif
           for (unsigned j = 0; j < nc; j += 16) {
             if constexpr (Broadcast) {
               bh_tile_row(panel, rhs[j / 16], sums + j, tiles, start != 0);
             } else if constexpr (RowInput) {
               // Pack the first FP32 slice directly into L1. Each later
               // PACR adds one completed slice at the same address.
-              bh_tile_rows(panel, rhs[j / 16], sums + r * stride + j, tiles,
+              bh_tile_rows(panel, local ? local + (col + j) * k + start * 16 : rhs[j / 16], sums + r * stride + j, tiles,
                            WindowPitch ? WindowPitch : Depth, start != 0, out_pitch);
             } else {
               bh_tile(lhs, rhs[j / 16], tile, tiles);
@@ -128,29 +168,7 @@ struct alignas(64) BlockedProduct {
           io.write(c + ((row + r) * n + col) * 4, sums + r * stride, nc * 4);
       }
     };
-    if (cores == 1 && index == 0) {
-      for (unsigned row = 0; row < m; row += Rows)
-        for (unsigned col = 0; col < n; col += Columns)
-          block(row, col, smaller(Rows, m - row), smaller(Columns, n - col));
-      return;
-    }
-
-    // Partition complete output tiles, never K. Walk each Rows-high band
-    // column first so whole columns reuse their RHS panels. Only the ends
-    // of a worker's interval can cut a column short.
-    const unsigned mt = (m + 7) / 8, nt = (n + 15) / 16, band = Rows / 8 * nt;
-    auto [next, end] = split(mt * nt, index, cores);
-    while (next < end) {
-      const unsigned top = next / band * (Rows / 8);
-      const unsigned height = smaller(Rows / 8, mt - top);
-      const unsigned within = next % band;
-      const unsigned r = within % height, j = within / height;
-      const unsigned row = (top + r) * 8, col = j * 16;
-      const unsigned h = smaller(height - r, end - next);
-      const unsigned w = h == height ? smaller(Columns / 16, smaller(nt - j, (end - next) / h)) : 1;
-      block(row, col, smaller(h * 8, m - row), smaller(w * 16, n - col));
-      next += h * w;
-    }
+    visit_blocks(m, n, Rows, Columns, index, cores, block);
   }
 };
 

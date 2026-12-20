@@ -1,0 +1,54 @@
+// Change all three strides and the accumulating pack mode in a single launch.
+#include "blackhole_harts.hpp"
+#include "blackhole_noc.hpp"
+#include "blackhole_split.hpp"
+
+asm(".equ SONIC_SPLIT, 1");
+using namespace sonic::blackhole;
+
+constexpr unsigned dram = 17 | (12 << 6);
+auto* const finished = reinterpret_cast<volatile unsigned*>(0xf000);
+
+static void wait(unsigned role) {
+  while (!finished[role]) harts::pause();
+  harts::fence();
+}
+
+extern "C" [[noreturn]] void bh_worker(unsigned role) {
+  if (role == 3) {
+    noc::transfer<false>(dram, 0x10000, 0x10000, 8 * 96 * sizeof(float));
+    noc::transfer<false>(dram, 0x20000, 0x20000, 48 * 80 * sizeof(float));
+  } else {
+    auto* lhs = reinterpret_cast<const float*>(0x10000);
+    auto* rhs = reinterpret_cast<const float*>(0x20000);
+    auto* out = reinterpret_cast<float*>(0x30000);
+    auto panel = [&](unsigned k, unsigned tiles, unsigned pitch, unsigned columns, unsigned depth, unsigned offset) {
+      if (role == 0) bh_split_unpack(lhs + k, rhs + k * 16, tiles, pitch, columns, depth);
+      if (role == 1) bh_split_math(tiles, columns);
+      if (role == 2) bh_split_pack(out + offset, k != 0, columns);
+    };
+    if (role == 0) wait(3);
+    panel(0, 3, 96, 48, 80, 0);
+    panel(48, 1, 96, 48, 80, 0);
+    panel(0, 2, 32, 32, 32, 8 * 48);
+  }
+  harts::fence();
+  finished[role] = 1;
+  for (;;) harts::pause();
+}
+
+struct Entry {
+  char name[24];
+  unsigned value;
+};
+extern "C" [[gnu::section(".layout"), gnu::used]] const Entry layout[] = {{"done", 0xfffc}};
+
+extern "C" void block() {
+  for (unsigned i = 0; i < 4; ++i) finished[i] = 0;
+  bh_split_init();
+  harts::start();
+  for (unsigned i = 0; i < 4; ++i) wait(i);
+  harts::stop();
+  noc::transfer<true>(dram, 0x30000, 0x30000, 8 * 80 * sizeof(float));
+  *reinterpret_cast<volatile unsigned*>(0xfffc) = 1;
+}

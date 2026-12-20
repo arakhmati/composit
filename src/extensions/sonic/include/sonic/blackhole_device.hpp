@@ -13,6 +13,7 @@ inline constexpr unsigned dims[] = {Dims..., 0};
 
 struct GraphIO : DeviceIO {
   unsigned bias, row_stride, col_stride;
+  const float* local_rhs;
 
   float mask(unsigned row, unsigned col) {
     return bias == ~0u ? 0.0f : get(bias + 4 * (row * row_stride + col * col_stride));

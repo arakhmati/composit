@@ -215,7 +215,13 @@ class BlackholeProgram:
             path = path.with_suffix(".profile.S")
         src = path.with_suffix(".cpp")
         src.write_text(self._source)
-        return build(path, src, profile=profile, kernels=("blackhole_tile.inc", "blackhole_vector.inc"), optimize="-Os")
+        return build(
+            path,
+            src,
+            profile=profile,
+            kernels=("blackhole_tile.inc", "blackhole_vector.inc", "blackhole_split.inc"),
+            optimize="-Os",
+        )
 
     @cached_property
     def profile_firmware(self):

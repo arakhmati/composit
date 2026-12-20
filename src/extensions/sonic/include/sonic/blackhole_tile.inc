@@ -43,6 +43,12 @@ bh_zero_tiles:
 .global bh_tile_rows
 .type bh_tile_rows, @function
 bh_tile_rows:
+    li a7, 0                 # Just one output tile, even for a wider stride
+.size bh_tile_rows, .-bh_tile_rows
+
+.global bh_tile_panel
+.type bh_tile_panel, @function
+bh_tile_panel:
     li t0, 0xffef0000
     li t1, 0xffe00000
     bh_lhs1
@@ -56,15 +62,15 @@ bh_tile_rows:
     bh_operands a0, a1
     # The last MVMUL phase releases both input banks. Alternate banks
     # let the unpackers start the next tile without a BRISC round trip.
+    addi a4, a3, -1          # Keep the original depth across output columns
     bh_record_rows
     bh_unpack_rows
     bh_mma8
-    addi a3, a3, -1
-    beqz a3, .Lrow_pack
+    beqz a4, .Lrow_pack
 .Lrow_depth:
     bh_replay_rows
-    addi a3, a3, -1
-    bnez a3, .Lrow_depth
+    addi a4, a4, -1
+    bnez a4, .Lrow_depth
 .Lrow_pack:
     bh_pack_address a2
     li t3, 16
@@ -73,8 +79,32 @@ bh_tile_rows:
     # column. Ystride is in bytes in the high half of config 14.
     slli t3, a6, 18
     sw t3, 56(t0)
+    bh_cfg 15, 64            # Zstride selects the next 16-column tile
+    bh_panel_stride
+    bh_record_pack
     bh_pack_rows
+    beqz a7, .Lpanel_done
+    srli a7, a7, 4           # RHS panel stride in units of 16x16
+    li a1, 0x50280000        # SETADC RHS Z, immediate updated per column
+    li a2, 0xffe40000        # Tensix instruction aperture
+.Lcolumn:
+    bh_panel_next
+    add a1, a1, a7
+    sw a1, 0(a2)
+    bh_zero
+    mv a4, a3
+.Lcolumn_depth:
+    bh_replay_rows
+    addi a4, a4, -1
+    bnez a4, .Lcolumn_depth
+    bh_replay_pack
+    addi a6, a6, -16
+    li t3, 16
+    bne a6, t3, .Lcolumn
+.Lpanel_done:
     bh_wait 8
+    bh_panel_end
+    sw zero, 60(t0)
     sw zero, 56(t0)
     j .Lrestore
 .Lcontiguous:
@@ -88,7 +118,7 @@ bh_tile_rows:
     bh_cfg 112, 0x00800010
     bh_cfg 113, 1
     ret
-.size bh_tile_rows, .-bh_tile_rows
+.size bh_tile_panel, .-bh_tile_panel
 
 .ifdef SONIC_BROADCAST_LHS
 # [1,K] × [K,16]. MVMUL broadcasts one LHS row. No dummy rows

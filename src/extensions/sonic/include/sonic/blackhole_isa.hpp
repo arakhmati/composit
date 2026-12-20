@@ -53,18 +53,24 @@ consteval auto generate() {
     text += name;
     text += '\n';
   };
+  auto setc16 = [&](word reg, word value) consteval { issue("SETC16", encode(0xb2, (reg << 16) | value)); };
+  auto math_modes = [&] consteval {
+    setc16(5, 4);  // Unpack RHS to SrcA.
+    for (word mode = 0; mode < 3; ++mode) {
+      setc16(12 + mode, 0);  // Hold both source rows and the destination row.
+      setc16(28 + mode, mode == 1 ? 1 << 13 : mode == 2 ? 1 << 15 : 0);
+    }
+  };
+  auto pack_modes = [&] consteval {
+    setc16(37, 1 | (1 << 6));   // Step Dst and L1 by one row.
+    setc16(40, (1 << 5) | (1 << 11));  // Reset both row counters.
+    setc16(38, 4);       // Advance packer by four rows.
+    setc16(39, 1 << 5);  // Reset packer row.
+  };
   begin("bh_tensix_init");
   issue("ZEROSRC both banks", encode(0x11, 7));
-  auto setc16 = [&](word reg, word value) consteval { issue("SETC16", encode(0xb2, (reg << 16) | value)); };
-  setc16(5, 4);  // Unpack RHS to SrcA.
-  for (word mode = 0; mode < 3; ++mode) {
-    setc16(12 + mode, 0);  // Hold both source rows and the destination row.
-    setc16(28 + mode, mode == 1 ? 1 << 13 : mode == 2 ? 1 << 15 : 0);
-  }
-  setc16(37, 1 | (1 << 6));   // Step Dst and L1 by one row.
-  setc16(40, (1 << 5) | (1 << 11));  // Reset both row counters.
-  setc16(38, 4);       // Advance packer by four rows.
-  setc16(39, 1 << 5);  // Reset packer row.
+  math_modes();
+  pack_modes();
   issue("SETADCXX RHS", setadcxx(1, 16 * 16));
   issue("SETADCXX LHS", setadcxx(2, 8 * 16));
   issue("SETADCXX packer", setadcxx(4, 16));
@@ -136,6 +142,75 @@ consteval auto generate() {
   issue("STALLWAIT packer for matrix unit", encode(0xa2, (4 << 15) | 16));
   for (word row = 0; row < 8; ++row)
     issue("PACR one row", encode(0x41, ((row == 7 ? 3u : 0u) << 15) | (1 << 8) | 1));
+  end();
+
+  // REPLAY slots [0, 14) hold one K step. Keep the strided pack
+  // in the following slots so a column only needs one pack command.
+  constexpr word pack_step = 1 + 8;
+  begin("bh_record_pack");
+  issue("REPLAY record strided pack", encode(0x04, (row_step << 14) | (pack_step << 4) | 3));
+  end();
+  begin("bh_replay_pack");
+  issue("REPLAY strided pack", encode(0x04, (row_step << 14) | (pack_step << 4)));
+  end();
+  begin("bh_panel_stride");
+  setc16(40, (1 << 5) | (1 << 11) | (1 << 14));  // Reset pack Y and increment L1 Z.
+  end();
+  begin("bh_panel_next");
+  issue("STALLWAIT matrix for pack", encode(0xa2, (64 << 15) | 8));
+  issue("SETADC reset LHS Y", encode(0x50, (2 << 21) | (1 << 18)));
+  end();
+  begin("bh_panel_end");
+  issue("SETADC reset pack L1 Z", encode(0x50, (4 << 21) | (1 << 20) | (2 << 18)));
+  setc16(40, (1 << 5) | (1 << 11));
+  end();
+
+  // The three-pipe convolution stream issues from each TRISC directly.
+  // Math address modes and packer counters are local to the issuing pipe.
+  begin("bh_math_setup");
+  math_modes();
+  issue("SETRWC reset all row counters and fidelity", encode(0x37, 15));
+  end();
+  begin("bh_pack_setup");
+  pack_modes();
+  issue("SETADCXX packer", setadcxx(4, 16));
+  end();
+  begin("bh_reset_lhs_y");
+  issue("SETADC reset LHS Y", encode(0x50, (2 << 21) | (1 << 18)));
+  end();
+  constexpr word unpack_step = row_step - 4;
+  begin("bh_record_unpack");
+  issue("REPLAY record unpack", encode(0x04, (unpack_step << 4) | 3));
+  end();
+  begin("bh_replay_unpack");
+  issue("REPLAY next unpack", encode(0x04, unpack_step << 4));
+  end();
+  begin("bh_record_mma");
+  issue("REPLAY record four fidelity phases", encode(0x04, (4 << 4) | 3));
+  end();
+  begin("bh_replay_mma");
+  issue("REPLAY four fidelity phases", encode(0x04, 4 << 4));
+  end();
+
+  constexpr word dst = 1 << 2;  // Semaphore 0, one credit for a ready Dst tile.
+  constexpr word block_all = 0x1ff << 15;
+  constexpr word block_semaphore = 2 << 15;
+  begin("bh_dst_init");
+  issue("SEMINIT maximum 1, initially empty", encode(0xa3, (1 << 20) | dst));
+  end();
+  begin("bh_dst_wait_free");
+  issue("SEMWAIT while full", encode(0xa6, block_all | dst | 2));
+  end();
+  begin("bh_dst_publish");
+  issue("STALLWAIT semaphore for matrix unit", encode(0xa2, block_semaphore | 16));
+  issue("SEMPOST", encode(0xa4, dst));
+  end();
+  begin("bh_dst_wait_ready");
+  issue("SEMWAIT while empty", encode(0xa6, block_all | dst | 1));
+  end();
+  begin("bh_dst_release");
+  issue("STALLWAIT semaphore for pack", encode(0xa2, block_semaphore | 8));
+  issue("SEMGET", encode(0xa5, dst));
   end();
 
   begin("bh_vector_setup");

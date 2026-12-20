@@ -17,6 +17,13 @@ extern "C" void bh_zero_tiles(float* out, unsigned tiles);
 extern "C" void bh_tile_rows(const float* lhs, const float* rhs, float* out,
                              unsigned tiles, unsigned pitch, unsigned accumulate, unsigned out_pitch);
 
+// Fill a complete eight-row strip with out_pitch / 16 adjacent results.
+// Each 16-column RHS panel starts at rhs + column * depth. Its padded
+// depth is a multiple of 16 and out_pitch * depth must fit 64 K floats.
+extern "C" void bh_tile_panel(const float* lhs, const float* rhs, float* out,
+                              unsigned tiles, unsigned pitch, unsigned accumulate, unsigned out_pitch,
+                              unsigned depth);
+
 // A single input row is broadcast by MVMUL. Only 16 FP32 results are packed.
 extern "C" void bh_tile_row(const float* lhs, const float* rhs, float* out,
                             unsigned tiles, unsigned accumulate);

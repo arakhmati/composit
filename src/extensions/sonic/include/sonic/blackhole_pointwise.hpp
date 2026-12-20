@@ -184,6 +184,26 @@ struct Elementwise {
     }
   }
 
+  // Transpose batches of short, wide matrices. Keep the output contiguous
+  // and read each plane once per tile, avoiding cache probes per element.
+  template <unsigned Planes, unsigned Width, class IO>
+  void interleave(IO& io, unsigned a, unsigned out, unsigned batches, unsigned index, unsigned workers) {
+    constexpr unsigned tile = Planes <= 32 ? block / Planes / 16 * 16 : block / Planes;
+    static_assert(tile && tile * Planes <= block);
+    constexpr unsigned tiles = (Width + tile - 1) / tile;
+    auto [begin, end] = partition(batches * tiles, index, workers, 1);
+    for (unsigned i = begin; i < end; ++i) {
+      const unsigned batch = i / tiles * Width * Planes;
+      const unsigned first = i % tiles * tile;
+      const unsigned size = Width - first < tile ? Width - first : tile;
+      for (unsigned c = 0; c < Planes; ++c) {
+        io.read(a + (batch + c * Width + first) * 4, scratch, size * 4);
+        for (unsigned j = 0; j < size; ++j) scratch[block + j * Planes + c] = scratch[j];
+      }
+      io.write(out + (batch + first * Planes) * 4, scratch + block, size * Planes * 4);
+    }
+  }
+
   template <class IO>
   void pointwise(IO& io, Op op, unsigned a, unsigned b, unsigned out, unsigned size, unsigned rank,
                  const unsigned* shape, const unsigned* strides_a, const unsigned* strides_b,

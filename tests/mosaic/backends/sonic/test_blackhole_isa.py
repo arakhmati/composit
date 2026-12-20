@@ -1,4 +1,4 @@
-"""Check Tensix words before BRISC's two-bit instruction rotation."""
+"""Check Tensix words before the RISC-V two-bit instruction rotation."""
 
 import os
 import re
@@ -34,6 +34,19 @@ def test_blackhole_generated_tile_instructions(tmp_path):
     assert words("bh_pack8") == [0xA2020010, 0x41008000, 0x41010001]
     assert words("bh_pack1") == [0xA2020010, 0x41010101]
     assert words("bh_pack_rows") == [0xA2020010] + [0x41000101] * 7 + [0x41018101]
+    # The nine pack commands start at slot 14, preserving the K loop.
+    # Each new column waits for pack and reuses the same eight LHS rows.
+    assert words("bh_record_pack") == [0x04038093]
+    assert words("bh_replay_pack") == [0x04038090]
+    assert words("bh_panel_stride") == [0xB2284820]
+    assert words("bh_panel_next") == [0xA2200008, 0x50440000]
+    assert words("bh_panel_end") == [0x50980000, 0xB2280820]
+    # A split kernel records the unpack and matrix instructions separately
+    # at slot zero in each TRISC's own REPLAY buffer.
+    assert words("bh_record_unpack") == [0x040000A3]
+    assert words("bh_replay_unpack") == [0x040000A0]
+    assert words("bh_record_mma") == [0x04000043]
+    assert words("bh_replay_mma") == [0x04000040]
 
 
 device = pytest.mark.skipif(
