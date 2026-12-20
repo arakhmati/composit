@@ -301,7 +301,11 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
   // and local copies at the busiest worker, beyond the bandwidth floor.
   const Count lanes = workers * chips;
   const Count bytes = round_up_div(plus(e.local_bytes, plus(e.dram_read_bytes, e.dram_write_bytes)), lanes);
-  const Count words = round_up_div(e.scalar_ops, lanes);
+  Count words = round_up_div(e.scalar_ops, lanes);
+  // Without strip reuse, the busiest worker packs eight rows and
+  // merges one 8x16 accumulator per depth slice for every tile.
+  if (image && a.packed_rhs && !row_input && !cached && reads.lhs_strips * chips == strips * nt)
+    words = std::max(words, times(peak, 8 * padded + 128 * slices));
   const Count issue = times(e.max_mma_per_core, row_input ? 64 : 120);
   // Copying a prepacked panel only needs tail fills. Ordinary
   // panels walk the scalar packing loops, with contiguous OHWI filters.
@@ -318,6 +322,24 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     const auto pixels = times(peak, std::min(rows, 8u));
     const auto gather = cached ? 0 : times(times(pixels, segments), 350);
     e.loop_cycles = plus(e.loop_cycles, gather);
+    if (workers > 1 && a.packed_rhs) {
+      // A worker reading its own SRAM page runs DeviceIO::move instead
+      // of issuing a NoC transfer. Estimate one such copy on the critical
+      // path, bounded by the per-owner traffic and the panel size.
+      if (p.actions[a.args[1]].address >= p.local) {
+        const Count page = std::min<Count>({p.stripe, 64ull * k, rhs / e.grid});
+        e.loop_cycles = plus(e.loop_cycles, times(page, 2));
+      }
+      if (row_input && !cached && rows > 8 && rows % 8) {
+        // One worker must zero every missing row in the last strip.
+        // Replace the mean packing cost and skip those pixel gathers.
+        const Count missing = 8 - rows % 8;
+        const Count fill = times(missing * k, 8);
+        const Count mean = times(round_up_div(times(missing * k, peak), strips), 5);
+        const Count charged = plus(mean, times(missing * segments, 350));
+        if (fill > charged) e.loop_cycles = plus(e.loop_cycles, fill - charged);
+      }
+    }
   } else if (row_input) {
     // Set up row unpack and restore the packer for every depth slice.
     e.loop_cycles = plus(e.loop_cycles, times(peak * slices, 320));
@@ -445,7 +467,7 @@ constexpr void other_cost(Estimate& e, const auto& p, int i, unsigned workers) {
     for (int j = op.axes.begin()[op.rank() - 1] + 1; j < src.rank(); ++j) stride *= src.dim(j);
     if (stride >= 16) reads *= 16;
   } else if (op.kind == Op::pool) {
-    reads = e.scalar_ops = n * op.kh * op.kw;
+    reads = e.scalar_ops = times(n, times(op.kh, op.kw));
   } else if (op.kind == Op::exp || op.kind == Op::gelu || op.kind == Op::silu) {
     e.scalar_ops = 8 * n;
   }
@@ -454,9 +476,9 @@ constexpr void other_cost(Estimate& e, const auto& p, int i, unsigned workers) {
   else if (method == Method::reduction) e.loop_cycles = firmware::reduction(p, i, values);
   else if (op.kind == Op::transpose) e.loop_cycles = firmware::transpose(p, i, values);
   else if (op.kind == Op::pool) {
-    const Count taps = op.kh * op.kw;
+    const Count taps = times(op.kh, op.kw);
     const Count pixels = round_up_div(values, p.width(i));
-    e.loop_cycles = plus(times(values, 12 * taps), times(pixels, 220 * (taps + 1)));
+    e.loop_cycles = plus(times(values, times(12, taps)), times(pixels, times(220, taps + 1)));
   } else if (op.kind == Op::embedding) {
     // One row lookup and pairs of 256-word IO calls per selected row.
     e.loop_cycles = times(round_up_div(input, lanes), 260 + 480 * round_up_div(p.width(i), 256));
@@ -474,7 +496,7 @@ constexpr void other_cost(Estimate& e, const auto& p, int i, unsigned workers) {
   const Count scalar_words = 16ull * workers * p.shard_count(i);
   if (pointwise && input == 1) reads = scalar_words;
   else if (pointwise && op.rank() && input == p.width(i)) reads = n;
-  e.access(p, a.args[0], 4 * reads);
+  e.access(p, a.args[0], times(4, reads));
   const int second = a.args[1];
   if (second < 0 || (pointwise && p.root(second) == p.root(a.args[0]) &&
                      p.nodes[second].same_shape(p.nodes[a.args[0]]))) return;

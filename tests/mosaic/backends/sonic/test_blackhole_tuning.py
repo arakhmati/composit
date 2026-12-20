@@ -332,3 +332,22 @@ def test_weight_preload_ports_and_partial_k(tmp_path):
     assert counters["dram_read_bytes_per_bank"] == list(p["dram_read_bytes_per_bank"])
     assert counters["dram_write_bytes"] == 128 * 512 * 4
     assert counters["mma"] == p["mma"] == 16 * 17 * 32
+
+
+@compiler
+def test_convolution_charges_the_worker_with_the_short_strip(tmp_path):
+    # Both grids run seven strips by sixteen panels, one tile per worker.
+    # The extra row fills on the last worker outweigh the avoided gathers.
+    ops = []
+    for width in (7, 8):
+        x = cnp.asarray(np.ones((1, 7, width, 256), dtype=np.float32))
+        w = cnp.asarray(np.ones((256, 1, 1, 256), dtype=np.float32))
+        output = cnp.nn.convolution(x, w, channels_last=True)
+        run = _compile(tmp_path, output, autotune=True)
+        (op,) = _check_cost(run)["operations"]
+        assert op["row_input"] and op["packed_rhs"]
+        assert op["workers"] == 112
+        ops.append(op)
+    short, full = ops
+    assert short["mma"] == full["mma"]
+    assert short["firmware_cycles"] > full["firmware_cycles"]

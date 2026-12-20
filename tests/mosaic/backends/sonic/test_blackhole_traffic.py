@@ -55,6 +55,17 @@ def test_pipeline_packet_windows(tmp_path):
         assert links[edge + 1, edge] == (0, tensors * 32, tensors * 2, tensors * 2)
 
 
+def test_pipeline_controllers_copy_local_pages(tmp_path):
+    # Both endpoints own the first SRAM page. The controller copies the
+    # entire aligned packet locally, including the padding after word 9.
+    x = cnp.asarray(np.ones(9, dtype=np.float32))
+    run = mosaic.compile(cnp.nn.relu(cnp.nn.relu(x)), backend="sonic", target="quietbox", output_path=tmp_path)
+    cost = run.plan["performance"]
+    assert cost["payload_bytes"] == 64
+    assert cost["controller_copy_bytes"] == 2 * cost["payload_bytes"]
+    assert cost["serial_commands"] == 2
+
+
 def test_tuning_removes_slow_pipeline_links(tmp_path):
     x = cnp.asarray(np.ones(65537, dtype=np.float32))
     run = mosaic.compile(

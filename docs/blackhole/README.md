@@ -544,7 +544,10 @@ or runtime profiling step is required.
   serialized release signals at each level of the four-way barrier.
 * Products pay for panel packing, blocking transfers and depth slices.
   An implicit convolution also gathers image patches. Reusing a window
-  avoids repeated address calculations for individual pixels.
+  avoids repeated address calculations for individual pixels. For packed
+  filters, the model estimates a local SRAM copy on the busiest worker.
+  With direct row unpacking, the worker handling a short final strip
+  must also zero all its missing rows before the next barrier.
 * Elementwise kernels pay per strip and per value. A broadcast can
   shorten a strip. A transpose or reduction with a large stride can
   replace contiguous loads with individual cache lookups. The model
@@ -626,7 +629,8 @@ bandwidth and issue score. With tuning enabled this can change which
 schedule wins. To isolate the prediction change, keep `autotune=False`
 and use the same graph and target for both builds. The firmware term
 appears in `p["firmware_cycles"]` and in each graph operation and
-candidate. The compiler rounds and sums the individual operations.
+scored candidate. The compiler rounds and sums the individual operations.
+Cycle totals saturate at the maximum unsigned 64-bit value.
 For example, at an assumed 1 GHz, divide `p["estimated_cycles"]` by
 1,000 for microseconds or by 1,000,000 for milliseconds.
 
