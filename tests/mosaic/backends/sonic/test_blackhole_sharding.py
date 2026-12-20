@@ -257,3 +257,29 @@ def test_galaxy_keeps_compatible_shards_and_shared_weight(tmp_path, reuse):
     assert counters["mma"] == 2 * 4160 * 4
     assert counters["dram_write_bytes"] == actual.nbytes
     assert counters["ethernet_tx_bytes"] == counters["host_relay_bytes"] == 0
+
+
+def test_galaxy_column_workers_contend_for_one_strip(tmp_path):
+    # One 4 KiB strip per rank, consumed by all 130 column workers.
+    x = cnp.asarray(np.ones((256, 128), dtype=np.float32))
+    w = cnp.asarray(np.ones((128, 2080), dtype=np.float32))
+    y = cnp.nn.relu(x @ w)
+
+    def compile_plan(name, **kwargs):
+        run = mosaic.compile(y, backend="sonic", target="galaxy", output_path=tmp_path / name, **kwargs)
+        return run.plan["performance"]
+
+    regular = compile_plan("regular")
+    slow = compile_plan("slow", performance_model={"noc_bytes_per_cycle": 16})
+    op, slower = (plan["operations"][0] for plan in (regular, slow))
+    assert op["workers"] == 130 and op["chips"] == 32
+    # The resource floor already covers one endpoint. Only the excess
+    # traffic to the shared page contributes an additional wait.
+    excess = 129 * 4096 - op["busiest_noc_bytes"]
+    assert excess > 0
+    assert slower["firmware_cycles"] - op["firmware_cycles"] == (excess + 15) // 16 - (excess + 31) // 32
+
+    tuned = compile_plan("tuned", autotune=True)
+    assert tuned["selected"] == "streaming"
+    assert tuned["estimated_cycles"] < regular["estimated_cycles"]
+    assert tuned["mma"] == regular["mma"] and tuned["wire_bytes"] == 0

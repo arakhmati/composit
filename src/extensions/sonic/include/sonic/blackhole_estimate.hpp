@@ -16,6 +16,7 @@ namespace sonic::blackhole {
 struct Estimate : Cost {
   Count reads[8]{}, writes[8]{}, port1[8]{};
   Count loop_cycles{}, first_page_bytes{};
+  Count shared_read_bytes{}, streaming_wait{};
   Count replay_words{};
   Count padding_tiles{};  // Zero-filled 8x16 blocks, no matrix multiply.
   Count local_bytes{};  // Worker-to-worker SRAM reads and writes.
@@ -107,7 +108,14 @@ struct Estimate : Cost {
     idle_mma_slots = std::max(mma, times(grid * chips, max_mma_per_core)) - mma;
     const auto control = plus(firmware::exchange(t), firmware::dispatch(sync_events, rates));
     const auto copies = lanes == 1 ? times(first_page_bytes, 2) : 0;
-    score(rates, replay_words * rates.scalar_cycles, plus(plus(loop_cycles, copies), control));
+    // Simultaneous reads of one page serialize at its owner. Only
+    // charge pressure beyond the endpoint already in the NoC floor.
+    const auto queue = shared_read_bytes > busiest_noc_bytes
+        ? round_up_div(shared_read_bytes - busiest_noc_bytes, rates.noc_bytes_per_cycle) : 0;
+    // Blocking DRAM loads wait for those same transfers. The endpoint
+    // service and the worker's wait window run concurrently.
+    const auto overlap = std::min(streaming_wait, round_up_div(busiest_noc_bytes, rates.noc_bytes_per_cycle));
+    score(rates, replay_words * rates.scalar_cycles, plus(plus(loop_cycles - overlap, copies), plus(control, queue)));
   }
 
   constexpr void accumulate(const Estimate& op) {
@@ -314,6 +322,16 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
   const Count rows_io = times(peak, image ? 2400 : workers == 1 ? 2300 : 4200);
   // A sole worker bypasses the worker cut traversal entirely.
   e.loop_cycles = plus(plus(workers == 1 ? 300 : 2800, issue), plus(transfer, plus(packing, rows_io)));
+  // When a rank has just one strip, every column worker reads the
+  // same eight LHS rows after the sharding barrier. In SRAM, at most
+  // one worker owns the page. Streaming directly from DRAM avoids
+  // that owner and the bank pressure already enters the NoC floor.
+  if (a.split && !image && heads == 1 && strips == chips) {
+    if (p.actions[a.args[0]].address >= p.local)
+      e.shared_read_bytes = times(workers - 1, std::min<Count>(p.stripe, 8ull * k * 4));
+    else if (row_input && a.packed_rhs)
+      e.streaming_wait = plus(transfer, rows_io);
+  }
   if (image) {
     // ImageBlock::patch divides the flattened pixel address and
     // gathers at least one segment per kernel row and K slice. Cached

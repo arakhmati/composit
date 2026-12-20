@@ -548,6 +548,10 @@ or runtime profiling step is required.
   filters, the model estimates a local SRAM copy on the busiest worker.
   With direct row unpacking, the worker handling a short final strip
   must also zero all its missing rows before the next barrier.
+* When each chip receives a single eight-row strip of a matrix, its
+  column workers read the same rows. The estimate charges the queue at
+  the shared SRAM page owner. Streaming packed panels directly from DRAM
+  can win because blocking reads overlap endpoint service.
 * Elementwise kernels pay per strip and per value. A broadcast can
   shorten a strip. A transpose or reduction with a large stride can
   replace contiguous loads with individual cache lookups. The model
