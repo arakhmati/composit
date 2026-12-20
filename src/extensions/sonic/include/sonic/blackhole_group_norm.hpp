@@ -49,7 +49,7 @@ struct alignas(64) GroupNormBlock {
       pipeline::packet_exchange<true, true>(packet, route[rank].parent_port, bytes, right, 0, true);
   }
 
-  // Use the same four-way tree and epochs as Grid::barrier. All cores
+  // Keep the original four-way sum order using Grid epochs. All cores
   // have this scratch at the same address. Children publish partial sums
   // before signalling, and the parent writes the result before release.
   template <unsigned N>

@@ -169,6 +169,9 @@ consteval auto generate() {
   // Math address modes and packer counters are local to the issuing pipe.
   begin("bh_math_setup");
   math_modes();
+  setc16(30, (1 << 15) | (1 << 11));  // Final strip resets fidelity and Dst.
+  setc16(31, (1 << 15) | 8);          // Earlier strips step eight Dst rows.
+  setc16(15, 0);
   issue("SETRWC reset all row counters and fidelity", encode(0x37, 15));
   end();
   begin("bh_pack_setup");
@@ -178,21 +181,52 @@ consteval auto generate() {
   begin("bh_reset_lhs_y");
   issue("SETADC reset LHS Y", encode(0x50, (2 << 21) | (1 << 18)));
   end();
-  constexpr word unpack_step = row_step - 4;
+  // Keep one 16x16 RHS in SrcA for the whole column. The LHS
+  // unpacker advances the L1 Z row across strips, but each new SrcB
+  // bank starts at row zero. One SETADC/INCADC pair moves to the next K.
+  constexpr word unpack_step = 9;
   begin("bh_record_unpack");
-  issue("REPLAY record unpack", encode(0x04, (unpack_step << 4) | 3));
+  issue("REPLAY record LHS strip", encode(0x04, (unpack_step << 4) | 1));
+  for (word row = 0; row < 7; ++row)
+    issue("UNPACR LHS row", unpacr(true, 1 | (1 << 4), false));
+  issue("UNPACR publish SrcB and advance L1 Z", unpacr(true, 1));
+  issue("SETADCZW reset SrcB Z", encode(0x54, (2 << 21) | (1 << 2)));
+  end();
+  begin("bh_unpack_filter");
+  issue("UNPACR RHS advance Z", unpacr(false, 1));
   end();
   begin("bh_replay_unpack");
-  issue("REPLAY next unpack", encode(0x04, unpack_step << 4));
+  issue("REPLAY LHS strip", encode(0x04, unpack_step << 4));
   end();
-  begin("bh_record_mma");
-  issue("REPLAY record four fidelity phases", encode(0x04, (4 << 4) | 3));
-  end();
-  begin("bh_replay_mma");
-  issue("REPLAY four fidelity phases", encode(0x04, 4 << 4));
+  begin("bh_unpack_next_k");
+  issue("SETADCZW reset L1 Z", encode(0x54, (2 << 21) | 1));
+  issue("INCADCXY increment L1 Y", encode(0x52, (2 << 21) | (1 << 9)));
   end();
 
-  constexpr word dst = 1 << 2;  // Semaphore 0, one credit for a ready Dst tile.
+  // The last strip releases both source banks. All earlier strips
+  // advance Dst but keep the RHS for the next eight rows.
+  begin("bh_record_mma");
+  issue("REPLAY record intermediate strip", encode(0x04, (4 << 4) | 1));
+  for (word phase = 0; phase < 3; ++phase) issue("MVMUL", mvmul(false, false));
+  issue("MVMUL release SrcB only", encode(0x26, (2 << 22) | (3 << 14)));
+  issue("REPLAY record final strip", encode(0x04, (4 << 14) | (4 << 4) | 1));
+  end();
+  begin("bh_replay_mma");
+  issue("REPLAY intermediate strip", encode(0x04, 4 << 4));
+  end();
+  begin("bh_replay_mma_last");
+  issue("REPLAY final strip", encode(0x04, (4 << 14) | (4 << 4)));
+  end();
+  begin("bh_record_pack_strip");
+  issue("REPLAY record intermediate rows", encode(0x04, (8 << 4) | 1));
+  for (word row = 0; row < 8; ++row) issue("PACR advance row", encode(0x41, (1 << 8) | 1));
+  issue("REPLAY record final rows", encode(0x04, (row_step << 14) | (pack_step << 4) | 1));
+  end();
+  begin("bh_replay_pack_strip");
+  issue("REPLAY intermediate rows", encode(0x04, 8 << 4));
+  end();
+
+  constexpr word dst = 1 << 2;  // Semaphore 0, one credit for a ready Dst column.
   constexpr word block_all = 0x1ff << 15;
   constexpr word block_semaphore = 2 << 15;
   begin("bh_dst_init");

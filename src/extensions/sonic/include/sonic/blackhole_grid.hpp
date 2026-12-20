@@ -12,12 +12,48 @@ constexpr unsigned coord(unsigned index) {
   return x | ((2 + index % 10) << 6);
 }
 
+// The graph may launch any prefix of the translated coordinates.
+inline constexpr unsigned max_workers = 130;
+
+constexpr unsigned tile(unsigned peer) {
+  struct Tiles {
+    unsigned short coords[max_workers];
+    consteval Tiles() {
+      for (unsigned i = 0; i < max_workers; ++i) coords[i] = coord(i);
+    }
+  };
+  static constexpr Tiles peers;
+  return peers.coords[peer];
+}
+
 // Host initializes index, count and zeroed mailboxes at the same L1 address
-// on every tile before launch. A four-way tree takes at most four levels.
+// on every tile before launch. Twelve children keep the entire tree within two levels.
 struct alignas(64) Grid {
   unsigned index, count;
   unsigned generation;
-  volatile unsigned released, arrived[4];
+  static constexpr unsigned fanout = 12;
+  volatile unsigned released, arrived[fanout];
+
+  // All releases use the same source. Queue their nonposted writes
+  // on NoC0, waiting once for all acknowledgments before reusing it.
+  static void release(unsigned first, unsigned end, volatile unsigned& word) {
+    const auto addr = reinterpret_cast<__UINTPTR_TYPE__>(&word);
+    auto* const noc = reinterpret_cast<volatile unsigned*>(0xffb20000);
+    asm volatile("" ::: "memory");
+    noc[0] = addr;
+    noc[2] = noc[0x148 / 4] & 0xfff;
+    noc[3] = addr;
+    noc[7] = 0x12;
+    noc[8] = sizeof(unsigned);
+#pragma GCC unroll 12
+    for (unsigned i = 0; i < fanout; ++i) {
+      if (first + i == end) break;
+      noc[5] = tile(first + i);
+      noc[16] = 1;
+      while (noc[16]) {}
+    }
+    while (noc[0x240 / 4] & 255) {}
+  }
 
   static void wait(const volatile unsigned& slot, unsigned epoch) {
     // Blackhole PAUSE invalidates the BRISC data cache and yields while
@@ -27,31 +63,41 @@ struct alignas(64) Grid {
 
   static void signal(unsigned peer, volatile unsigned& slot) {
     const auto address = reinterpret_cast<__UINTPTR_TYPE__>(&slot);
-    noc::transfer<true>(coord(peer), address, address, sizeof(unsigned));
+    noc::transfer<true>(tile(peer), address, address, sizeof(unsigned));
   }
 
+  // ceil(2^11 / 12) = 171, exact quotient throughout the grid.
+  static constexpr unsigned parent_of(unsigned child) { return (child * 171) >> 11; }
+
   // All workers enter once per boundary, even those without assigned work.
-  // NoC writes are nonposted and complete before transfer() returns. Fences
-  // order local memory and discard cached data from before the rendezvous.
+  // Fences order local memory and discard cached data from before the
+  // rendezvous. Both arrival and release wait for their writes to drain.
   [[gnu::noinline]] void barrier() {
     if (count == 1) return;
     asm volatile("fence iorw, iorw" ::: "memory");
     const unsigned epoch = ++generation;
-    const unsigned first = 4 * index + 1;
-    for (unsigned i = 0; i < 4 && first + i < count; ++i) wait(arrived[i], epoch);
+    const unsigned first = fanout * index + 1;
+#pragma GCC unroll 12
+    for (unsigned i = 0; i < fanout && first + i < count; ++i) wait(arrived[i], epoch);
     if (index) {
       // All children have arrived. Reuse a local arrival word as the
       // outbound source. No child can overwrite it until released below.
-      auto& slot = arrived[(index - 1) % 4];
+      const unsigned child = index - 1, parent = parent_of(child);
+      auto& slot = arrived[child - fanout * parent];
       slot = epoch;
-      signal((index - 1) / 4, slot);
+      signal(parent, slot);
       wait(released, epoch);
     } else {
       released = epoch;
     }
-    for (unsigned i = 0; i < 4 && first + i < count; ++i) signal(first + i, released);
+    if (first < count) release(first, count, released);
     asm volatile("fence iorw, iorw" ::: "memory");
   }
 };
 static_assert(sizeof(Grid) == 64);
+static_assert([] {
+  for (unsigned i = 0; i < max_workers; ++i)
+    if (Grid::parent_of(i) != i / Grid::fanout) return false;
+  return true;
+}());
 }  // namespace sonic::blackhole::grid

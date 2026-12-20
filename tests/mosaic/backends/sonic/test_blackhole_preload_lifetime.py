@@ -1,5 +1,6 @@
 """A late projection can reuse the SRAM of an expired activation."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -86,3 +87,67 @@ static_assert(separate(second));
         text=True,
         check=True,
     )
+
+
+@pytest.mark.skipif(
+    not os.getenv("TT_METAL_SIMULATOR")
+    or not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),
+    reason="requires Blackhole TTSim and the RISC-V C++26 cross-compiler",
+)
+def test_batched_preload_and_grid_release(tmp_path):
+    from mosaic.backends.sonic import blackhole_compiler, blackhole_worker
+
+    # Exercise consecutive barriers on either side of the 12-child tree
+    # cutoff. A single worker must drain the 128-request preload window.
+    source = tmp_path / "preload.cpp"
+    source.write_text("""
+#include "blackhole_device.hpp"
+using namespace sonic::blackhole;
+extern "C" [[gnu::section(".layout"), gnu::used]] const Entry layout[] = {{"done", 0xfffc}};
+extern "C" void block() {
+  auto& grid = *reinterpret_cast<grid::Grid*>(0x10000);
+  auto& io = *reinterpret_cast<GraphIO*>(0x11000);
+  io.core_index = grid.index;
+  io.core_count = grid.count;
+  io.arena = reinterpret_cast<float*>(0x20000);
+  constexpr unsigned page = DeviceIO::sram_stripe, bytes = 129 * page + 64;
+  for (unsigned pass = 0; pass < 2; ++pass) {
+    constexpr unsigned input = DeviceIO::sram_base + 64;
+    io.preload(input, 128 + pass * 4, bytes, true);
+    grid.barrier();
+    // Read the shared stripes from a different worker on each pass.
+    if (grid.index == (pass ? grid.count - 1 : 0)) {
+      alignas(64) float row[page / 4];
+      for (unsigned offset = 0; offset < bytes; offset += page) {
+        const unsigned n = bytes - offset < page ? bytes - offset : page;
+        io.read(input + offset, row, n);
+        io.write((pass + 1) * 1048576 + offset, row, n);
+      }
+    }
+    grid.barrier();
+  }
+  *reinterpret_cast<volatile unsigned*>(0xfffc) = 1;
+}
+""")
+    firmware, layout = blackhole_compiler.build(tmp_path / "preload.S", source, profile=True, optimize="-Os")
+    data = np.arange(129 * 1024 + 17, dtype=np.float32)
+    outputs = [(i << 20, 0, data.nbytes - 4) for i in (1, 2)]
+    # Alternate aligned reads with the four-byte-shifted staging fallback.
+    for cores in (1, 13, 14):
+        plan = dict(
+            layout,
+            chips=1,
+            stages=1,
+            stage_address=0x10040,
+            grid_address=0x10000,
+            cores_per_stage=[cores],
+            max_cycles=5_000_000,
+        )
+        profile = tmp_path / f"profile-{cores}.json"
+        direct, staged = blackhole_worker.run(firmware, plan, [(128, 1, data)], outputs, profile_path=profile)
+        assert direct == data[:-1].tobytes()
+        assert staged == data[1:].tobytes()
+        totals = json.loads(profile.read_text())["totals"]
+        assert totals["dram_read_bytes"] == totals["dram_write_bytes"] == 2 * (data.nbytes - 4)
+        # A full pass over eight banks, then a partial stripe in bank zero.
+        assert totals["dram_read_bytes_per_bank"] == [2 * (65536 + 4096 + 64)] + [2 * 65536] * 7

@@ -16,21 +16,22 @@ static void wait(unsigned role) {
 
 extern "C" [[noreturn]] void bh_worker(unsigned role) {
   if (role == 3) {
-    noc::transfer<false>(dram, 0x10000, 0x10000, 8 * 96 * sizeof(float));
+    noc::transfer<false>(dram, 0x10000, 0x10000, 24 * 96 * sizeof(float));
     noc::transfer<false>(dram, 0x20000, 0x20000, 48 * 80 * sizeof(float));
   } else {
     auto* lhs = reinterpret_cast<const float*>(0x10000);
     auto* rhs = reinterpret_cast<const float*>(0x20000);
     auto* out = reinterpret_cast<float*>(0x30000);
-    auto panel = [&](unsigned k, unsigned tiles, unsigned pitch, unsigned columns, unsigned depth, unsigned offset) {
-      if (role == 0) bh_split_unpack(lhs + k, rhs + k * 16, tiles, pitch, columns, depth);
-      if (role == 1) bh_split_math(tiles, columns);
-      if (role == 2) bh_split_pack(out + offset, k != 0, columns);
+    auto panel = [&](unsigned k, unsigned tiles, unsigned pitch, unsigned columns, unsigned depth,
+                     unsigned strips, unsigned offset) {
+      if (role == 0) bh_split_unpack(lhs + k, rhs + k * 16, tiles, pitch, columns, depth, strips);
+      if (role == 1) bh_split_math(tiles, columns, strips);
+      if (role == 2) bh_split_pack(out + offset, k != 0, columns, strips);
     };
     if (role == 0) wait(3);
-    panel(0, 3, 96, 48, 80, 0);
-    panel(48, 1, 96, 48, 80, 0);
-    panel(0, 2, 32, 32, 32, 8 * 48);
+    panel(0, 3, 96, 48, 80, 3, 0);
+    panel(48, 1, 96, 48, 80, 3, 0);
+    panel(0, 2, 32, 32, 32, 1, 24 * 48);
   }
   harts::fence();
   finished[role] = 1;
@@ -49,6 +50,6 @@ extern "C" void block() {
   harts::start();
   for (unsigned i = 0; i < 4; ++i) wait(i);
   harts::stop();
-  noc::transfer<true>(dram, 0x30000, 0x30000, 8 * 80 * sizeof(float));
+  noc::transfer<true>(dram, 0x30000, 0x30000, (24 * 48 + 8 * 32) * sizeof(float));
   *reinterpret_cast<volatile unsigned*>(0xfffc) = 1;
 }

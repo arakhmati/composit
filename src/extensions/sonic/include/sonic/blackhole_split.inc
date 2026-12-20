@@ -1,8 +1,23 @@
 .ifdef SONIC_SPLIT
-# One output panel, dispatched in parallel on the three TRISCs. No shared
+# One K slice for an entire block, dispatched in parallel on the three TRISCs. No shared
 # instruction queue: each hart pushes into its own pipe and REPLAY buffer.
 .section .text
 .option norvc
+
+# Disable TRISC gathering while loading REPLAY without execution.
+# Restore the original CSR before entering the dispatch loop.
+.macro bh_record_begin
+    .option push
+    .option arch,+zicsr
+    li t3, 0x40000
+    csrrs t4, 0x7c0, t3
+.endm
+.macro bh_record_end
+    csrw 0x7c0, t4
+    .option pop
+    fence iorw, iorw
+.endm
+
 .global bh_split_init
 .type bh_split_init, @function
 bh_split_init:
@@ -13,7 +28,9 @@ bh_split_init:
 .size bh_split_init, .-bh_split_init
 
 # TRISC0 owns both unpackers. The unpackers wait for a free Src bank
-# automatically. Unpack may run ahead of math by up to two K tiles.
+# automatically. Each RHS serves all strips at the same K.
+# Jump into the last strips entries of each unrolled REPLAY sequence.
+# The C++ block geometry guarantees one to eight four-byte entries.
 .global bh_split_unpack
 .type bh_split_unpack, @function
 bh_split_unpack:
@@ -25,25 +42,33 @@ bh_split_unpack:
     srli t3, a3, 4
     sw t3, 452(t0)
     bh_operands a0, a1
-    srli a5, a5, 4         # Padded RHS depth in K tiles
-    li a1, 0x50280000       # SETADC RHS Z
+    srli a5, a5, 4
+    li a1, 0x50280000       # SETADC RHS Z, increment once per column
     li a0, 0xffe40000
-    addi a3, a2, -1
+    bh_record_begin
     bh_record_unpack
-    bh_unpack_rows
-    beqz a3, .Lunpacked_column
-.Lunpack_depth:
+    bh_record_end
+    la t5, .Lunpack_entry_end
+    slli t3, a6, 2
+    sub t5, t5, t3
+.Lunpack_column:
+    mv a3, a2
+.Lunpack_k:
+    bh_unpack_filter
+    jr t5
+    .rept 8
     bh_replay_unpack
+    .endr
+.Lunpack_entry_end:
+    bh_unpack_next_k
     addi a3, a3, -1
-    bnez a3, .Lunpack_depth
-.Lunpacked_column:
+    bnez a3, .Lunpack_k
     addi a4, a4, -16
     beqz a4, .Lunpacked
     bh_reset_lhs_y
     add a1, a1, a5
     sw a1, 0(a0)
-    mv a3, a2
-    j .Lunpack_depth
+    j .Lunpack_column
 .Lunpacked:
     bh_wait 6              # Both unpackers have finished reading L1
     bh_reset_panel
@@ -54,38 +79,43 @@ bh_split_unpack:
     ret
 .size bh_split_unpack, .-bh_split_unpack
 
-# TRISC1 owns the matrix unit. The last phase releases both Src banks.
+# TRISC1 owns the matrix unit. The last strip releases both Src banks.
 # Do not zero the accumulator until the packer has read the previous tile.
 .global bh_split_math
 .type bh_split_math, @function
 bh_split_math:
     li t1, 0xffe00000
     bh_math_setup
-    bh_dst_wait_free
-    bh_zero
+    bh_record_begin
     bh_record_mma
     bh_mma8
-    addi a2, a0, -1
-    beqz a2, .Lmath_column
-.Lmath_depth:
-    bh_replay_mma
-    addi a2, a2, -1
-    bnez a2, .Lmath_depth
+    bh_record_end
+    la t5, .Lmath_entry_end
+    slli t3, a2, 2
+    sub t5, t5, t3
+    addi t5, t5, 4
 .Lmath_column:
-    bh_dst_publish
-    addi a1, a1, -16
-    beqz a1, .Lmath_done
     bh_dst_wait_free
     bh_zero
-    mv a2, a0
-    j .Lmath_depth
-.Lmath_done:
+    mv a3, a0
+.Lmath_k:
+    jr t5
+    .rept 7
+    bh_replay_mma
+    .endr
+.Lmath_entry_end:
+    bh_replay_mma_last
+    addi a3, a3, -1
+    bnez a3, .Lmath_k
+    bh_dst_publish
+    addi a1, a1, -16
+    bnez a1, .Lmath_column
     bh_wait 16
     ret
 .size bh_split_math, .-bh_split_math
 
-# TRISC2 owns the packer. One semaphore credit represents one 8x16
-# accumulator. Return the credit only after the packer drains to L1.
+# TRISC2 owns the packer. One semaphore credit covers an entire
+# column of up to 64 rows. Return the credit only after the packer drains to L1.
 .global bh_split_pack
 .type bh_split_pack, @function
 bh_split_pack:
@@ -99,14 +129,22 @@ bh_split_pack:
     sw t3, 56(t0)
     bh_cfg 15, 64
     bh_panel_stride
-    bh_dst_wait_ready
-    bh_record_pack
+    bh_record_begin
+    bh_record_pack_strip
     bh_pack_rows
-    j .Lpacked_column
+    bh_record_end
+    la t5, .Lpack_entry_end
+    slli t3, a3, 2
+    sub t5, t5, t3
+    addi t5, t5, 4
 .Lpack_column:
     bh_dst_wait_ready
+    jr t5
+    .rept 7
+    bh_replay_pack_strip
+    .endr
+.Lpack_entry_end:
     bh_replay_pack
-.Lpacked_column:
     bh_dst_release
     addi a2, a2, -16
     bnez a2, .Lpack_column

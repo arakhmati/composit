@@ -159,7 +159,7 @@ bh_normalize_affine\suffix:
 
 .ifdef SONIC_EPILOGUE
 # a0 = sums, a1 = four packed parameter vectors, a2 = nc (16..128),
-# a3 = ReLU, a4 = count of contiguous eight-row strips. Reserve 64 Dst
+# a3 = ReLU, a4 = strips, a5 = parameter pitch in words. Reserve 64 Dst
 # rows each for sums, means, prepared inverses, gains and biases.
 .global bh_conv_epilogue
 .type bh_conv_epilogue, @function
@@ -172,8 +172,8 @@ bh_conv_epilogue:
     bh_cfg 56, 0x10000000   # Dst Y stride = 64 rows of FP32
     slli t3, a2, 2
     sw t3, 228(t0)          # Dst Z stride = nc floats
-    srli t3, a2, 4
-    sw t3, 260(t0)          # L1 Z stride = (nc / 16) * 16 floats
+    srli t3, a5, 4
+    sw t3, 260(t0)          # L1 Z stride in groups of 16 floats
     bh_cfg 84, (68 * 16)
     srli t3, a1, 4
     addi t3, t3, -1
@@ -252,4 +252,40 @@ bh_conv_epilogue:
     ret
 .size bh_conv_epilogue, .-bh_conv_epilogue
 .endif
+.endif
+
+.ifdef SONIC_POOL
+.section .text
+.option norvc
+.global bh_max_pool
+.type bh_max_pool, @function
+bh_max_pool:
+    li t0, 0xffef0000
+    li t1, 0xffe00000
+    bh_cfg 73, 0x13         # Unpack FP32 directly to Dst
+    bh_vector_setup
+    .ttinsn (0x5e200000 | ((576 - 1) << 10))  # Nine 64-channel pixels
+    srli t4, a0, 4
+    addi t4, t4, -1
+    sw t4, 304(t0)
+    sw t4, 276(t0)          # Pack results over the consumed input rows
+    bh_vector_unpack
+    .irp row, 36, 72
+        bh_wait 2
+        bh_cfg 84, ((\row + 4) * 16)
+        addi t4, t4, 144
+        sw t4, 304(t0)
+        bh_vector_unpack
+    .endr
+    bh_vector_wait_unpack
+    bh_pool_strip
+    bh_vector_end_relu
+    bh_vector_wait_math
+    bh_pool_pack
+    bh_wait 8
+    bh_cfg 84, 0x00400040
+    bh_cfg 73, 3
+    bh_vector_restore
+    ret
+.size bh_max_pool, .-bh_max_pool
 .endif

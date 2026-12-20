@@ -4,10 +4,12 @@ namespace sonic::blackhole {
 
 // h consecutive 8-by-nc strips, including any inactive rows of the
 // last tile. Only the product's final write clips those rows.
-extern "C" void bh_conv_epilogue(float* sums, const float* params, unsigned nc, bool relu, unsigned h);
+extern "C" void bh_conv_epilogue(float* sums, const float* params, unsigned nc, bool relu, unsigned h,
+                                  unsigned parameter_pitch);
 
 struct ConvEpilogue {
-  // Reuse the first RHS panel once the last depth slice is consumed.
+  // Store a panel in scratch, or all channels in a free RHS bank
+  // when the filter has its own local replica.
   float* params;
 
   // Store the actual panel width contiguously, even on a partial
@@ -21,7 +23,7 @@ struct ConvEpilogue {
   }
 
   void apply(float* sums, unsigned nc, bool relu, unsigned h) const {
-    bh_conv_epilogue(sums, params, nc, relu, h);
+    bh_conv_epilogue(sums, params, nc, relu, h, nc);
   }
 };
 

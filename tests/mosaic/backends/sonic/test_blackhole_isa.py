@@ -43,10 +43,16 @@ def test_blackhole_generated_tile_instructions(tmp_path):
     assert words("bh_panel_end") == [0x50980000, 0xB2280820]
     # A split kernel records the unpack and matrix instructions separately
     # at slot zero in each TRISC's own REPLAY buffer.
-    assert words("bh_record_unpack") == [0x040000A3]
-    assert words("bh_replay_unpack") == [0x040000A0]
-    assert words("bh_record_mma") == [0x04000043]
+    assert words("bh_record_unpack") == [0x04000091] + [0x42888081] * 7 + [0x428080C1, 0x54400004]
+    assert words("bh_unpack_filter") == [0x420080C1]
+    assert words("bh_replay_unpack") == [0x04000090]
+    assert words("bh_unpack_next_k") == [0x54400001, 0x52400200]
+    # Retain SrcA and advance Dst, then release both banks on the final strip.
+    assert words("bh_record_mma") == [0x04000041] + [0x26004000] * 3 + [0x2680C000, 0x04010041]
     assert words("bh_replay_mma") == [0x04000040]
+    assert words("bh_replay_mma_last") == [0x04010040]
+    assert words("bh_record_pack_strip") == [0x04000081] + [0x41000101] * 8 + [0x04038091]
+    assert words("bh_replay_pack_strip") == [0x04000080]
 
 
 device = pytest.mark.skipif(

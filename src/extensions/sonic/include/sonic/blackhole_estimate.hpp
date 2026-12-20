@@ -7,6 +7,7 @@
 #include "blackhole_flash_tile.hpp"
 #include "blackhole_pointwise.hpp"
 #include "blackhole_traffic.hpp"
+#include "blackhole_stream_layout.hpp"
 #include <bit>
 
 namespace sonic::blackhole {
@@ -290,15 +291,16 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
   // Its sender fetches the shared SRAM pages once. Count a delivered
   // copy at each of the other nine tiles and one extra grid barrier.
   // The unpacker takes only the low eight Z bits when addressing the
-  // 16x16 FP32 panels in place. A larger filter uses staged panels.
+  // 16x16 FP32 panels in place. The cached BatchNorm epilogue also
+  // needs its full parameter pitch (N/16) to fit an eight-bit field.
   const Count span = p.volumes[a.args[1]] * 4;
   if (image && row_input && a.packed_rhs && k % 16 == 0 && n % 16 == 0 && p.stages == 1 &&
       workers == e.grid && workers % 10 == 0 && p.actions[a.args[1]].preload &&
-      span <= 256 * 1024 && p.sram_bytes + span <= p.capacity && rhs >= span * workers * 2) {
+      (a.convolution < 0 || n < 4096) && span <= 256 * 1024 && p.sram_bytes + span <= p.capacity && rhs >= span * workers * 2) {
     e.replica_bytes = span;
     e.access(p, a.args[1], span * (workers / 10));
     e.local_bytes = plus(e.local_bytes, span * (workers / 10) * 9);
-    e.sync_events += 2 * ((std::bit_width(3 * (workers - 1) + 1) - 1) / 2);
+    e.sync_events += 2 * firmware::barrier_levels(workers);
   } else {
     e.access(p, a.args[1], times(rhs, pieces));
   }
@@ -308,6 +310,18 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
   const Count padded = kt * 16;
   const Count lhs_words = times(reads.lhs_strips, 8 * padded);
   const Count rhs_words = times(reads.rhs_panels, 16 * (a.packed_rhs ? padded - k : padded));
+  const auto geometry = blocking::block(block, image);
+  // The bare NoC ports need aligned endpoints and a bounded number
+  // of requests before each drain. Both banks live in kernel scratch.
+  if (a.convolution >= 0 && row_input && a.packed_rhs && !cached && !a.split &&
+      workers == e.grid && workers > 1 && e.max_mma_per_core >= 48 &&
+      geometry.rows <= StreamLayout::rows && geometry.columns <= StreamLayout::columns &&
+      p.width(a.args[0]) % 16 == 0 && n % 16 == 0 && a.address >= p.local && p.stages == 1 &&
+      StreamLayout::fits(geometry.rows, op.kw * p.width(a.args[0]), op.kh, StreamLayout::depth)) {
+    e.stream = true;
+    for (int input : a.args)
+      if (input < 0 || p.actions[input].address < p.local) e.stream = false;
+  }
   if (row_input) {
     // The two source banks overlap unpack with the previous MMA. Charge
     // the slower of matrix throughput and expanded issue (ten address
@@ -318,7 +332,7 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     // operand, and one PACR even for adjacent column tiles.
     const bool broadcast = work.broadcast_lhs();
     e.replay_words = broadcast ? 7 : 15;
-    const Count calls = times(times(peak, slices), workers * chips);
+    const Count calls = e.stream ? times(reads.blocks, slices) : times(times(peak, slices), workers * chips);
     // A multi-column panel uses eight strided PACRs per tile instead
     // of two contiguous packs. The final write is already row major.
     const Count scatter = broadcast ? 0 : times(times(reads.joined_tiles, pieces), slices);
@@ -329,7 +343,9 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
       // A channel vector follows the same panel cuts as a filter with
       // K=1. Only the final K slice invokes the epilogue. Count padded
       // rows for SFPU work, but never for output traffic.
-      for (int j = 2; j < 6; ++j) e.access(p, a.args[j], reads.rhs_panels * 64);
+      // A private filter frees the RHS bank for permanent parameters.
+      const Count norm = e.stream && e.replica_bytes ? times(workers, n * 4) : reads.rhs_panels * 64;
+      for (int j = 2; j < 6; ++j) e.access(p, a.args[j], norm);
       const auto issue = epilogue_cost(reads.blocks, reads.lhs_strips, peak * workers, p.nodes[i].kind == Op::relu);
       e.scalar_ops = plus(e.scalar_ops, issue);
     }
@@ -370,25 +386,6 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     // windows pay for a full strip only once, not for each pixel.
     const auto segments = std::max<Count>(slices, op.kh);
     const auto pixels = times(peak, std::min(rows, 8u));
-    const auto geometry = blocking::block(block, true);
-    // The per-ID outstanding counter has eight bits. Each pixel in
-    // a K slice can cross kernel rows, and each contiguous segment
-    // can cross one 4 KiB page. Bound the whole burst before drain.
-    const auto pitch = op.kw * p.width(a.args[0]);
-    // Every segment starts at a multiple of 16 words, so at most
-    // 112 words remain after the first one in a 128-word slice.
-    const Count max_segments = pitch % 128 ? std::min<Count>(op.kh, 1 + round_up_div(128 - 16, pitch)) : 1;
-    // Only aligned resident operands can use independent NoC ports without
-    // the staging buffer. Hold the two slots in the existing scratch union.
-    if (a.convolution >= 0 && row_input && a.packed_rhs && !cached && !a.split &&
-        workers == e.grid && workers > 1 && e.max_mma_per_core >= 48 &&
-        geometry.rows <= 64 && geometry.columns <= 128 && geometry.rows * max_segments * 2 < 256 &&
-        p.width(a.args[0]) % 16 == 0 &&
-        n % 16 == 0 && a.address >= p.local && p.stages == 1) {
-      e.stream = true;
-      for (int input : a.args)
-        if (input < 0 || p.actions[input].address < p.local) e.stream = false;
-    }
     const bool dense = op.kh == 1 && op.kw == 1 && !op.ph && !op.pw && op.sh == 1 && op.sw == 1;
     const auto address_cost = !row_input ? 350 : dense ? 64 : 180;
     // The stem issues eight shared reads and copies 8 x 147 words
@@ -396,14 +393,22 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     const auto gather = cached ? 0 : rgb ? times(peak, 8 * address_cost + 2 * 8 * 147)
                                           : times(times(pixels, segments), address_cost);
     if (e.stream) {
-      // Independent REPLAY queues expand ten unpack words and four
-      // matrix words in parallel, with one REPLAY instruction each.
+      // Unpack issues nine LHS words plus REPLAY per tile and shares
+      // three RHS/address words across 1..8 strips. Approximate with
+      // three strips per panel. Five math words issue in parallel.
       e.replay_words = 11;
       // Separate controllers handle inputs, Tensix issue and results.
       // Include a startup/drain charge and overlap successive panels.
-      const auto input = plus(transfer, gather);
+      const auto group = StreamLayout::input_pitch(geometry.rows, p.width(a.args[0]), op.kh, op.kw);
+      const auto groups = round_up_div(k, group);
+      const auto visits = round_up_div(reads.lhs_strips, workers);
+      // A grouped gather must still start a segment at every kernel
+      // row. As above, approximate coincident row and slice boundaries.
+      const auto loads = dense && group == k ? round_up_div(reads.blocks, workers)
+                                            : times(visits * 8, std::max<Count>(groups, op.kh));
+      const auto input = plus(transfer, times(loads, address_cost));
       const auto math = plus(issue, packing);
-      const auto output = plus(rows_io, times(round_up_div(reads.blocks, workers), 512));
+      const auto output = plus(times(visits, 8 * 180), times(round_up_div(reads.blocks, workers), 1024));
       const auto longest = std::max({input, math, output});
       const auto extra = plus(plus(input, math), output) - longest;
       const auto panels = times(slices, round_up_div(reads.blocks, workers));
@@ -555,6 +560,12 @@ constexpr void other_cost(Estimate& e, const auto& p, int i, unsigned workers) {
     Count stride = 1;
     for (int j = op.axes.begin()[op.rank() - 1] + 1; j < src.rank(); ++j) stride *= src.dim(j);
     if (stride >= 16) reads *= 16;
+  } else if (p.pool_strip(i)) {
+    const auto& src = p.nodes[a.args[0]];
+    const Count h = valid_taps(src.dim(1), op.dim(1), 3, 2, 1);
+    const Count w = 9 * (op.dim(2) / 4) - 1 - src.dim(2) % 2;
+    reads = times(op.dim(0) * h, w * 64);
+    e.scalar_ops = n / 64 * 9;
   } else if (op.kind == Op::pool) {
     reads = e.scalar_ops = times(n, times(op.kh, op.kw));
   } else if (op.kind == Op::exp || op.kind == Op::gelu || op.kind == Op::silu) {
@@ -569,6 +580,9 @@ constexpr void other_cost(Estimate& e, const auto& p, int i, unsigned workers) {
       const Count strips = round_up_div(n / planes / op.dim(0), tile) * op.dim(0);
       e.loop_cycles = plus(times(values, 8), times(round_up_div(strips, lanes), 220 * (planes + 1)));
     } else e.loop_cycles = firmware::transpose(p, i, values);
+  } else if (p.pool_strip(i)) {
+    // Four spatial outputs share an SFPU max and three input strips.
+    e.loop_cycles = plus(40000, times(round_up_div(values, 4 * 64), 7500));
   } else if (op.kind == Op::pool) {
     const Count taps = times(op.kh, op.kw);
     const Count pixels = round_up_div(values, p.width(i));

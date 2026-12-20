@@ -84,6 +84,16 @@ struct Graph {
     return planes >= 2 && planes <= 64 && volumes[i] / src.dim(0) / planes >= 16 ? planes : 0;
   }
 
+  // Four neighboring 3x3 windows share three rows of nine NHWC pixels.
+  // Only resident inputs can change the read pattern without changing
+  // the graph's external transfer schedule.
+  constexpr bool pool_strip(int i) const {
+    const auto& op = nodes[i];
+    return op.kind == Op::pool && !actions[i].split && op.kh == 3 && op.kw == 3 &&
+           op.sh == 2 && op.sw == 2 && op.ph == 1 && op.pw == 1 && op.dim(3) == 64 &&
+           op.dim(2) % 4 == 0 && actions[actions[i].args[0]].address >= local;
+  }
+
   constexpr unsigned parallelism(int i) const {
     const auto& op = kernel(i);
     const auto& first = nodes[actions[i].args[0]];

@@ -30,7 +30,7 @@ def test_streamed_conv_norm_tail(tmp_path):
         variance = cnp.asarray(rng.random(channels, dtype=np.float32))
         return batch_norm(y, mean, variance, gain, bias)
 
-    # Three K slices (128 + 128 + 64) force slot reuse. Restart the harts
+    # Three K slices (128 + 128 + 64) exercise a short final slice. Restart the harts
     # for padded 3x3 gathers and let a regular convolution read the panel
     # with only one valid pixel in the last strip.
     x = cnp.nn.relu(layer(tensor(1, 33, 33, 320), 64, 1))
@@ -51,6 +51,10 @@ def test_streamed_conv_norm_tail(tmp_path):
         assert conv["replay_words_per_mma"] == 11
         assert conv["workers"] == conv["grid_workers"] > 1
         assert conv["dram_write_bytes"] == 0
+    for op, depth in ((first, 320), (second, 576)):
+        pitch = op["activation_pitch"]
+        assert pitch == min(depth, (64 // op["block"][0]) * 128)
+        assert pitch % 128 == 0 or pitch == depth
     assert "buffer_slots" not in tail
     assert p["mma"] == 137 * (4 * 20 + 8 * 36 + 8)
     assert p["dram_write_bytes"] == 33 * 33 * 16 * 4
@@ -71,3 +75,37 @@ def test_streamed_conv_norm_tail(tmp_path):
         assert totals["mma"] == p["mma"]
         for key in ("dram_read_bytes_per_bank", "dram_write_bytes_per_bank"):
             assert totals[key] == list(p[key])
+
+
+@pytest.mark.parametrize("size,depth,channels", [(113, 64, 144), (49, 16, 4096)])
+def test_streamed_replica_norm(tmp_path, size, depth, channels):
+    # Multiple column blocks plus a short tail. Read each of four full
+    # parameter vectors once even when the last block has a different pitch.
+    rng = np.random.default_rng(546)
+    data = cnp.asarray(rng.standard_normal((1, size, size, depth), dtype=np.float32))
+    weight = cnp.asarray(rng.standard_normal((channels, 1, 1, depth), dtype=np.float32))
+    x = cnp.nn.convolution(data, weight, channels_last=True)
+    mean, gain, bias = (cnp.asarray(rng.standard_normal(channels, dtype=np.float32)) for _ in range(3))
+    variance = cnp.asarray(rng.random(channels, dtype=np.float32))
+    norm = batch_norm(x, mean, variance, gain, bias)
+    tail = cnp.asarray(rng.standard_normal((16, 1, 1, channels), dtype=np.float32))
+    y = cnp.nn.convolution(norm, tail, channels_last=True)
+
+    def compile_graph(name, tune):
+        return mosaic.compile(y, output_path=tmp_path / name, backend="sonic", target="blackhole", autotune=tune)
+
+    run = compile_graph("stream", True)
+    (op,) = (o for o in run.plan["performance"]["operations"] if o.get("conv_norm"))
+    if channels == 4096:
+        # A 256 KiB filter fits, but the eight-bit parameter stride
+        # would wrap to zero. Keep the panel-wise parameter loads.
+        assert "filter_replica_bytes" not in op and "resident_norm_bytes" not in op
+        return
+    assert op["riscv_cores_per_worker"] == 5
+    assert op["filter_replica_bytes"] == channels * 64 * 4
+    assert op["resident_norm_bytes"] == channels * 4 * 4
+    assert op["activation_pitch"] == 64
+    assert channels % op["block"][1]
+    if os.getenv("TT_METAL_SIMULATOR"):
+        expected = compile_graph("reference", False)()
+        np.testing.assert_array_equal(run().view(np.uint32), expected.view(np.uint32))

@@ -24,18 +24,51 @@ struct GraphIO : DeviceIO {
   [[gnu::noinline]] void preload(unsigned addr, unsigned src, unsigned bytes, bool dual_port = false) {
     const unsigned first = addr - sram_base;
     const unsigned first_page = first / sram_stripe;
-    const unsigned skip = (core_index + core_count - first_page % core_count) % core_count;
-    for (unsigned page = first_page + skip; page * sram_stripe < first + bytes; page += core_count) {
-      const unsigned inside = page == first_page ? first % sram_stripe : 0;
-      const unsigned used = page * sram_stripe + inside - first;
-      const unsigned available = sram_stripe - inside;
-      const unsigned count = available < bytes - used ? available : bytes - used;
-      const unsigned offset = page / core_count * sram_stripe + inside;
-      // Alternate complete destination pages between two DRAM endpoints.
-      // Even if the source crosses a bank boundary, keep its page on
-      // the same port number of each bank without adding requests.
-      copy<false>(src + used, arena + offset / sizeof(float), count, dual_port ? page % 2 : 0);
+    // Find the first page owned by this worker at or after first_page.
+    unsigned group = page_group(first_page + core_count - 1 - core_index);
+    const unsigned begin = group * core_count + core_index;
+    const unsigned end = first + bytes;
+    if (begin * sram_stripe >= end) return;
+    auto* const noc = reinterpret_cast<volatile unsigned*>(0xffb20000);
+    // Every stripe preserves low address bits. Only aligned reads can
+    // run ahead, since a staging buffer would be shared across requests.
+    const bool direct = ((first ^ src) & 63) == 0;
+    if (direct) {
+      asm volatile("" ::: "memory");
+      noc[5] = noc[0x148 / 4] & 0xfff;
+      noc[7] = 0x2090;
     }
+    const unsigned step = core_count * sram_stripe;
+    unsigned pending = 0;
+    for (unsigned page = begin * sram_stripe; page < end; page += step, ++group) {
+      const unsigned start = page < first ? first : page;
+      const unsigned stop = end < page + sram_stripe ? end : page + sram_stripe;
+      const unsigned count = stop - start;
+      auto* dest = arena + (group * sram_stripe + start - page) / sizeof(float);
+      const unsigned address = src + (start - first);
+      const unsigned port = dual_port ? (page / sram_stripe) % 2 : 0;
+      if (!direct) {
+        copy<false>(address, dest, count, port);
+        continue;
+      }
+      dram<false>(address, dest, count, port, sram_stripe, [&](unsigned target, unsigned offset, float* ptr, unsigned n) {
+        noc[0] = offset;
+        noc[2] = target;
+        noc[3] = reinterpret_cast<__UINTPTR_TYPE__>(ptr);
+        noc[8] = n;
+        noc[16] = 1;
+        while (noc[16]) {}
+        // Keep the eight-bit outstanding counter below wraparound.
+        if (++pending == 128) {
+          while (noc[0x240 / 4] & 255) {}
+          pending = 0;
+        }
+      });
+    }
+    if (pending) {
+      while (noc[0x240 / 4] & 255) {}
+    }
+    asm volatile("" ::: "memory");
   }
 
   // IDs are checked on the host before conversion to unsigned device words.

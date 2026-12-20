@@ -16,12 +16,12 @@ struct Block {
 // order of FP32 accumulation. Index zero is the original traversal.
 // A packed RHS can spend more L1 on columns. Shallow bands let a
 // worker reuse the same eight input rows across a wide output panel.
-inline constexpr unsigned ordinary_count = 4, count = 7;
+inline constexpr unsigned ordinary_count = 4, packed_count = 7, count = 9;
 constexpr Block block(unsigned index, bool convolution) {
-  constexpr Block product[count] = {{128, 32, 256}, {32, 32, 256}, {8, 32, 256}, {256, 16, 256},
+  constexpr Block product[packed_count] = {{128, 32, 256}, {32, 32, 256}, {8, 32, 256}, {256, 16, 256},
                                      {8, 64, 256}, {8, 128, 256}, {24, 80, 256}};
   constexpr Block image[count] = {{96, 64, 128}, {32, 80, 128}, {16, 96, 128}, {256, 32, 128},
-                                   {8, 128, 128}, {64, 128, 128}, {24, 80, 128}};
+                                   {8, 128, 128}, {64, 128, 128}, {24, 80, 128}, {16, 128, 128}, {32, 128, 128}};
   return convolution ? image[index] : product[index];
 }
 

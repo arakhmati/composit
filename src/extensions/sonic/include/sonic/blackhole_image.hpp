@@ -4,6 +4,8 @@
 
 namespace sonic::blackhole {
 
+extern "C" void bh_max_pool(float* strip);
+
 template <unsigned Elements>
 struct PatchCache {
   static_assert(Elements * sizeof(float) <= 96 * 1024);
@@ -123,7 +125,7 @@ struct ImageBlock : BlockedProduct<Rows, Columns, 128, PackedRHS, RowInput>,
   static void gather(IO& io, float* dest, unsigned input, unsigned height, unsigned width,
                      unsigned channels, unsigned oh, unsigned ow, unsigned kw, unsigned sh, unsigned sw,
                      unsigned ph, unsigned pw, unsigned pixel, unsigned lanes, unsigned start, unsigned count,
-                     const Divisors& index) {
+                     const Divisors& index, unsigned row_pitch = depth) {
     const unsigned pitch = kw * channels, words = width * channels;
     const unsigned first = index.quotient(start, pitch, index.pitch), column = start - first * pitch;
     const unsigned left = pw * channels;
@@ -137,7 +139,7 @@ struct ImageBlock : BlockedProduct<Rows, Columns, 128, PackedRHS, RowInput>,
         const unsigned size = smaller(count - i, pitch - offset);
         unsigned pos = x * sw * channels + offset;
         for (unsigned j = 0; j < n; ++j, pos += sw * channels) {
-          auto* row = dest + j * depth + i;
+          auto* row = dest + j * row_pitch + i;
           const unsigned begin = pos < left ? smaller(size, left - pos) : 0;
           const unsigned ix = pos + begin - left;
           const unsigned valid = iy < height && ix < words ? smaller(size - begin, words - ix) : 0;
@@ -149,19 +151,12 @@ struct ImageBlock : BlockedProduct<Rows, Columns, 128, PackedRHS, RowInput>,
       }
       lanes -= n;
       pixel += n;
-      dest += n * depth;
+      dest += n * row_pitch;
     }
   }
 
   static constexpr bool pointwise(unsigned kh, unsigned kw, unsigned sh, unsigned sw, unsigned ph, unsigned pw) {
     return kh == 1 && kw == 1 && sh == 1 && sw == 1 && !ph && !pw;
-  }
-
-  // The row unpacker accepts a shorter pitch for a single aligned K
-  // slice. A dense strip of those pixels needs just one contiguous read.
-  static constexpr unsigned input_pitch(unsigned channels, unsigned kh, unsigned kw, unsigned sh, unsigned sw,
-                                        unsigned ph, unsigned pw) {
-    return channels < depth && channels % 16 == 0 && pointwise(kh, kw, sh, sw, ph, pw) ? channels : depth;
   }
 
   template <class IO>
@@ -261,10 +256,36 @@ struct ImageBlock : BlockedProduct<Rows, Columns, 128, PackedRHS, RowInput>,
         kh * kw * channels, oc, index, cores, finish);
   }
 
-  template <class IO>
+  template <bool Strip = false, class IO>
   void pool(IO& io, unsigned input, unsigned output, unsigned batch, unsigned height, unsigned width,
             unsigned channels, unsigned oh, unsigned ow, unsigned kh, unsigned kw, unsigned sh, unsigned sw,
             unsigned ph, unsigned pw, unsigned index = 0, unsigned cores = 1) {
+#ifdef __riscv
+    if constexpr (Strip) {
+      // The first RHS panel holds 2,048 floats. Reuse its first 1,728
+      // for the inputs and pack the four 64-channel results in place.
+      constexpr unsigned span = 9;
+      const auto [start, finish] = split(batch * oh * (ow / 4), index, cores);
+      auto* strip = this->rhs[0];
+      for (unsigned i = start; i < finish; ++i) {
+        const unsigned row = i / (ow / 4), left = (i % (ow / 4)) * 8;
+        const unsigned b = row / oh, top = (row % oh) * 2;
+        for (unsigned dy = 0; dy < 3; ++dy) {
+          auto* dest = strip + dy * span * 64;
+          const unsigned y = top + dy - 1;
+          const unsigned begin = left == 0;
+          const unsigned x = left + begin - 1;
+          const unsigned valid = y < height ? smaller(width - x, span - begin) : 0;
+          for (unsigned j = 0; j < begin * 64; ++j) dest[j] = -__builtin_inff();
+          if (valid) io.read(input + ((b * height + y) * width + x) * 256, dest + begin * 64, valid * 256);
+          for (unsigned j = (begin + valid) * 64; j < span * 64; ++j) dest[j] = -__builtin_inff();
+        }
+        bh_max_pool(strip);
+        io.write(output + i * 1024, strip, 1024);
+      }
+      return;
+    }
+#endif
     const auto [begin, end] = split(batch * oh * ow, index, cores);
     for (unsigned pixel = begin; pixel < end; ++pixel) {
       const unsigned b = pixel / (oh * ow), y = pixel / ow % oh * sh - ph, x = pixel % ow * sw - pw;

@@ -32,7 +32,8 @@ consteval auto product_choices(const Plan& plan, Policy policy) {
     if (plan.skip[i] || a.flash || (kind != Op::matmul && kind != Op::convolution)) continue;
     const auto layout = blocking::window_layout(plan, i);
     auto& choices = result[next++];
-    choices.blocks = policy == Policy::baseline ? 1 : a.packed_rhs ? blocking::count : blocking::ordinary_count;
+    choices.blocks = policy == Policy::baseline ? 1 : !a.packed_rhs ? blocking::ordinary_count :
+                     a.convolution >= 0 ? blocking::count : blocking::packed_count;
     for (unsigned w = a.workers; ; w = (w + 1) / 2) {
       auto& team = choices.teams[choices.count++];
       team.work = product_work(plan, i, w);
@@ -109,8 +110,10 @@ struct Candidate {
       const unsigned grid = initial.grid;
       const unsigned cached = preload(initial, i, loaded);
       initial.access(plan, i, plan.volumes[i] * 4, true);
-      const unsigned levels = (std::bit_width(3 * (grid - 1) + 1) - 1) / 2;
-      initial.sync_events = 2 * levels * (1 - a.defer_barrier + cached + (t.commands != 0) + (a.groups ? 4 : 0));
+      const unsigned levels = firmware::barrier_levels(grid);
+      initial.sync_events = 2 * levels * (1 - a.defer_barrier + cached + (t.commands != 0));
+      // GroupNorm preserves the four-way reduction order for FP32 sums.
+      if (a.groups) initial.sync_events += 8 * ((std::bit_width(3 * (grid - 1) + 1) - 1) / 2);
       auto& winner = operations[i];
       const auto kind = plan.kernel(i).kind;
       const auto chips = plan.shard_count(i);
@@ -309,7 +312,14 @@ struct Search {
       out << ",\"band_bytes\":" << a.band_bytes
           << ",\"bias_tiles\":" << (a.bias_columns ? "true" : "false");
       if (a.bias_columns) out << ",\"bias_columns\":" << a.bias_columns;
-      if (a.stream) out << ",\"riscv_cores_per_worker\":5,\"buffer_slots\":2";
+      if (plan.pool_strip(i)) out << ",\"pool_strip_pixels\":4";
+      if (a.stream) {
+        const auto& image = plan.kernel(i);
+        const auto block = blocking::block(a.blocking, true);
+        const auto pitch = StreamLayout::input_pitch(block.rows, plan.width(a.args[0]), image.kh, image.kw);
+        out << ",\"riscv_cores_per_worker\":5,\"buffer_slots\":2,\"activation_pitch\":" << pitch;
+        if (a.replica_bytes) out << ",\"resident_norm_bytes\":" << 16 * plan.width(i);
+      }
       if (a.replica_bytes) out << ",\"filter_replica_bytes\":" << a.replica_bytes;
       if (a.sfpu) out << ",\"sfpu\":true";
       if (a.residual_relu) out << ",\"residual_relu\":true,\"fused_ops\":2";

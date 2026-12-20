@@ -11,9 +11,15 @@ namespace sonic::blackhole::firmware {
 // worker, never the sum of concurrently executing worker clocks.
 using graph::Op;
 
+// The device releases up to twelve children at once. With at most
+// 130 workers a second level suffices for every supported grid.
+constexpr unsigned barrier_levels(unsigned workers) {
+  return workers <= 1 ? 0 : workers <= 13 ? 1 : 2;
+}
+
 constexpr Count dispatch(Count events, Rates rates) {
   // DeviceIO::invalidate clears 96 tags/victims, then the kernel sets up
-  // its partition. Grid::barrier sends one arrival and up to four serial
+  // its partition. Grid::barrier sends one arrival and up to twelve batched
   // releases per level. sync_cycles already covers part of each event.
   const auto signal = round_up_div(216ull * rates.sync_cycles, Rates{}.sync_cycles);
   return plus(960, times(events, signal));

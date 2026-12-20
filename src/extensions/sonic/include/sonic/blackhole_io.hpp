@@ -38,6 +38,7 @@ struct alignas(64) DeviceIO {
   }
 
   static void move(float* out, const float* data, unsigned bytes) {
+#pragma GCC unroll 8
     for (unsigned i = 0; i < bytes / sizeof(float); ++i) out[i] = data[i];
   }
 
@@ -57,20 +58,35 @@ struct alignas(64) DeviceIO {
     }
   }
 
+  // A 16-bit page number makes the rounding error smaller than
+  // 1/256, less than one step for any worker count up to 130.
+  struct PageDivisors {
+    unsigned values[grid::max_workers + 1]{};
+    consteval PageDivisors() {
+      for (unsigned n = 1; n <= grid::max_workers; ++n) values[n] = ((1u << 24) + n - 1) / n;
+    }
+  };
+
+  unsigned page_group(unsigned page) const {
+    static constexpr PageDivisors divisors;
+    return (1ull * page * divisors.values[core_count]) >> 24;
+  }
+
   template <bool Write, class T>
   void sram(unsigned address, T* data, unsigned bytes) {
     unsigned offset = address - sram_base;
     while (bytes) {
       const unsigned page = offset / sram_stripe, inside = offset % sram_stripe;
-      const unsigned owner = page % core_count;
+      const unsigned group = page_group(page);
+      const unsigned owner = page - group * core_count;
       const unsigned remaining = sram_stripe - inside;
       const unsigned n = bytes < remaining ? bytes : remaining;
-      float* local = arena + (page / core_count * sram_stripe + inside) / sizeof(float);
+      float* local = arena + (group * sram_stripe + inside) / sizeof(float);
       if (owner == core_index) {
         if constexpr (Write) move(local, data, n);
         else move(data, local, n);
       } else {
-        transfer<Write>(grid::coord(owner), reinterpret_cast<__UINTPTR_TYPE__>(local), data, n, 15);
+        transfer<Write>(grid::tile(owner), reinterpret_cast<__UINTPTR_TYPE__>(local), data, n, 15);
       }
       data += n / sizeof(float);
       offset += n;
@@ -84,6 +100,15 @@ struct alignas(64) DeviceIO {
     constexpr unsigned mask = Write ? 15 : 63;
     const bool direct = ((reinterpret_cast<__UINTPTR_TYPE__>(data) ^ address) & mask) == 0;
     const unsigned limit = direct ? noc::max_transfer : staging_bytes;
+    dram<Write>(address, data, bytes, dram_port, limit, [&](unsigned target, unsigned offset, T* dest, unsigned n) {
+      transfer<Write>(target, offset, dest, n, mask);
+    });
+  }
+
+  // Blocking copies and asynchronous preloads use the same logical
+  // stripes, port selection and instrumentation at each bank boundary.
+  template <bool Write, class T, class Issue>
+  static void dram(unsigned address, T* data, unsigned bytes, unsigned dram_port, unsigned limit, const Issue& issue) {
     while (bytes) {
       const unsigned left = stripe - (address & (stripe - 1));
       unsigned n = bytes < limit ? bytes : limit;
@@ -93,7 +118,7 @@ struct alignas(64) DeviceIO {
       // same backing memory. Keep the bank and the byte offset fixed.
       const unsigned target = (17 + bank / 4) | ((12 + 3 * (bank % 4) + dram_port) << 6);
       const unsigned offset = stripe + ((address >> 19) << 16) + (address & (stripe - 1));
-      transfer<Write>(target, offset, data, n, mask);
+      issue(target, offset, data, n);
 #ifdef SONIC_PROFILE
       auto& p = *reinterpret_cast<volatile Profile*>(0x40);
       auto& requests = Write ? p.dram_writes : p.dram_reads;
@@ -113,7 +138,9 @@ struct alignas(64) DeviceIO {
   // Cache only read-only operands of this command. Invalidate before the
   // next command, which may read a reused intermediate storage location.
   void invalidate() {
+#pragma GCC unroll 16
     for (auto& tag : tags) tag = ~0u;
+#pragma GCC unroll 16
     for (auto& way : victim) way = 0;
   }
 

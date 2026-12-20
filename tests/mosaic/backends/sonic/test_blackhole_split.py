@@ -17,7 +17,7 @@ def test_split_panels_with_changing_strides(tmp_path):
     from mosaic.backends.sonic import blackhole_compiler, ttsim
 
     rng = np.random.default_rng(765)
-    lhs = rng.integers(-8, 9, (8, 96)).astype(np.float32)
+    lhs = rng.integers(-8, 9, (24, 96)).astype(np.float32)
     rhs = rng.integers(-8, 9, (3, 80, 16)).astype(np.float32)
     source = Path(__file__).with_name("blackhole_split_device.cpp")
     firmware, plan = blackhole_compiler.build(tmp_path / "split.S", source, kernels=("blackhole_split.inc",))
@@ -25,12 +25,12 @@ def test_split_panels_with_changing_strides(tmp_path):
         firmware,
         {0x10000: lhs.tobytes(), 0x20000: rhs.tobytes()},
         output_address=0x30000,
-        output_size=8 * 80 * 4,
+        output_size=(24 * 48 + 8 * 32) * 4,
         done_address=plan["done"],
         max_cycles=100_000,
     )
 
-    # Two K slices (48 + 16) with padding on both inputs, followed by
+    # Three strips share a dispatch for each K slice (48 + 16), then
     # an unpadded 8x32 by 32x32 product using the same L1 buffers.
     wide = lhs[:, :64] @ np.concatenate(rhs[:, :64], axis=1)
     packed = rhs.ravel()[: 32 * 32].reshape(2, 32, 16)

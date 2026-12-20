@@ -232,7 +232,8 @@ class Emitter {
         code << a << "," << b;
       } else {
         scratch.insert("Image image");
-        code << (node.kind == Op::pool ? "work.image.pool(io," : "work.image.interpolate(io,") << a;
+        if (Plan.pool_strip(i)) code << "work.image.pool<true>(io," << a;
+        else code << (node.kind == Op::pool ? "work.image.pool(io," : "work.image.interpolate(io,") << a;
       }
       code << "," << out;
       for (auto d : source.shape) code << "," << d;
@@ -402,6 +403,12 @@ class Emitter {
              "#include \"blackhole_group_norm.hpp\"\n";
     if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.sfpu; }))
       out << "asm(\".equ SONIC_VECTOR, 1\");\n";
+    for (int i = 0; i < Plan.size; ++i) {
+      if (!Plan.skip[i] && Plan.pool_strip(i)) {
+        out << "asm(\".equ SONIC_POOL, 1\");\n";
+        break;
+      }
+    }
     for (Op kind : {Op::gelu, Op::silu}) {
       for (int i = 0; i < Plan.size; ++i) {
         const auto& a = actions[i];

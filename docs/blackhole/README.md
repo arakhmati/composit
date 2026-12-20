@@ -216,8 +216,11 @@ the original operations.
 Within a chip, workers own whole 8×16 output tiles for matrix products,
 eight spatial positions by 16 channels for convolutions, or eight queries
 for attention. The stage launches the maximum number of workers needed
-by any one operation. A [four-way tree barrier](../../src/extensions/sonic/include/sonic/blackhole_grid.hpp)
-synchronizes them over the on-chip network (NoC).
+by any one operation. A [tree barrier](../../src/extensions/sonic/include/sonic/blackhole_grid.hpp)
+synchronizes them over the on-chip network (NoC). Each parent can have
+12 children, so even a 130-worker grid needs just two levels. Parents
+queue the release writes together and wait once for all acknowledgments.
+GroupNorm keeps its four-way tree to preserve the FP32 summation order.
 
 At each stage boundary the [pipeline](../../src/extensions/sonic/include/sonic/blackhole_pipeline.hpp)
 forwards every activation still needed downstream, including residuals
@@ -246,7 +249,10 @@ Inspect the general graph schedule in `run.plan`.
   A preloaded input used by several operations stays resident for its
   consuming stage. With the default `reuse_buffers=True`, workers preload
   a single-use weight just before its operation. Later layers can reuse
-  the same SRAM. For the standard BERT encoder on Galaxy, the 32-stage
+  the same SRAM. For aligned DRAM reads the firmware queues up to 128
+  transfers and drains them before the consumer barrier. Misaligned reads
+  use a shared staging buffer and complete individually.
+  For the standard BERT encoder on Galaxy, the 32-stage
   plan selects 339,739,140 input bytes for preloading and reserves
   106,496 bytes per core for the shared arena.
 * `dram_bytes` covers the logical DRAM layout, including inputs, requested
@@ -364,7 +370,9 @@ alternatives. It breaks ties in favor of the first candidate.
 
 Each alternative rebuilds lifetimes, placements, transfers and SRAM/DRAM
 allocations. Each product tries four output block shapes, plus three more
-panels for eligible packed operands. Stage-local products can also use
+panels for eligible packed operands. Packed convolutions with fused
+BatchNorm can also try 16×128 and 32×128 panels to share dispatch work
+across multiple eight-row strips. Stage-local products can also use
 the original worker count, half, or a quarter, rounded up. The launch grid stays
 fixed for barriers and SRAM ownership. The planner caches per-depth
 operand counts for identical output shapes, patch layouts and worker
@@ -491,9 +499,27 @@ The planner can reduce data movement and divide work across cores in several way
   indexing reciprocals into the same firmware image as the other layers.
   `buffer_slots=2` selects two operand slots and two result slots in
   the kernel scratch union. Sequence numbers protect slot reuse and
-  hardware semaphores protect the destination registers. The compiler
-  limits outstanding page requests and retains the regular kernel for
-  sharded, spilled or unsupported blocks.
+  hardware semaphores protect the destination registers.
+  Each 128-word depth slice runs one call per TRISC for the entire block.
+  Up to eight strips reuse a single filter unpack at each depth step.
+  One semaphore exchange hands all the rows of a 16-column panel to the
+  packer. The order of depth accumulation stays the same.
+  [Activation groups](../../src/extensions/sonic/include/sonic/blackhole_stream_layout.hpp)
+  can span multiple slices. `activation_pitch` counts FP32 words per row
+  in a 32 KiB input slot. The gatherer can reuse a slot only after the
+  last slice in its group has finished unpacking. The planner bounds
+  outstanding requests even for gathers that cross pages or kernel rows.
+  For multicast filters, one free filter bank holds the four complete
+  normalization vectors (`resident_norm_bytes` per worker). For fused
+  layers with 4,096 or more output channels the parameter stride cannot
+  fit the unpacker, so the compiler stages individual panels instead.
+  Sharded, spilled and unsupported blocks retain the regular kernel.
+* The [SFPU max-pool kernel](../../src/extensions/sonic/include/sonic/blackhole_image.hpp)
+  combines four neighboring outputs (`pool_strip_pixels=4`) for a
+  64-channel 3×3 window with stride 2 and padding 1. It reads up to nine
+  adjacent pixels per input row, sharing the overlaps. The input must
+  reside in shared SRAM and the output width must be divisible by four.
+  The comparison order preserves signed-zero ties and NaN payloads.
 * A single-stage plan can also combine a dense addition with ReLU
   (`residual_relu`). The inputs must have identical shapes and contain
   a whole number of 64-element groups. The sum must be private. A
@@ -577,7 +603,7 @@ It uses the emitted loop structure, shapes and placement. No simulator
 or runtime profiling step is required.
 
 * Grid dispatch includes tag invalidation, partition setup and the
-  serialized release signals at each level of the four-way barrier.
+  arrival and batched release at each level of the grid barrier.
 * Products pay for panel packing, blocking transfers and depth slices.
   An implicit convolution also gathers image patches. Reusing a window
   avoids repeated address calculations for individual pixels. For packed
@@ -609,16 +635,18 @@ or runtime profiling step is required.
 
 The row kernel counts 15 issued words per tile including replay.
 The single-row broadcast variant counts seven. The five-processor
-schedule uses the longer of two concurrent issue sequences, 11 words
-for unpack and five for math. For image windows,
+schedule estimates 11 unpack words per tile, concurrent with five math
+words. Unpack uses ten per strip plus three shared across one to eight
+strips. The estimate uses three strips per panel. For image windows,
 `packer_zero_tiles` counts the estimated padding tiles, charged at
 20 work units each. The planner accounts for the specific bands
 repeated by worker cuts on one chip and on equal, row-aligned shards.
 Other shard layouts use the mean window cost. A scalar read through
 `io.get` costs one 64-byte cache line per worker.
 The model assumes the instruction stream can overlap matrix execution.
-It conservatively charges 23 setup and restore work units per output
-tile per depth slice and ten more for a strided pack. Adjacent columns
+It charges 23 setup and restore work units per depth slice per block
+for the five-processor kernel and per output tile for the regular kernel.
+A strided pack costs ten additional units. Adjacent columns
 can share some of this work. The scalar traversal charges
 for all lanes of each tile it packs and accumulates, including the
 ones that hold padding. Other paths have zero replay
