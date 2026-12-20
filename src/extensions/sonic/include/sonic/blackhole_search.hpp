@@ -109,7 +109,7 @@ struct Candidate {
       initial.grid = plan.workers[a.stage];
       const unsigned grid = initial.grid;
       const unsigned cached = preload(initial, i, loaded);
-      initial.access(plan, i, plan.volumes[i] * 4, true);
+      if (!a.local_residual) initial.access(plan, i, plan.volumes[i] * 4, true);
       const unsigned levels = firmware::barrier_levels(grid);
       initial.sync_events = 2 * levels * (1 - a.defer_barrier + cached + (t.commands != 0));
       // GroupNorm preserves the four-way reduction order for FP32 sums.
@@ -189,6 +189,8 @@ struct Candidate {
             ++trials;
           }
         }
+        if (winner.stream && !winner.replica_bytes)
+          trials += try_channel_teams(winner, initial, plan, i, choices.teams[0].work, t, rates);
         winner.alternatives = trials;
       }
       a.defer_stores = winner.defer_stores;
@@ -341,10 +343,12 @@ struct Search {
         const auto pitch = StreamLayout::input_pitch(block.rows, plan.width(a.args[0]), image.kh, image.kw);
         out << ",\"riscv_cores_per_worker\":5,\"buffer_slots\":2,\"activation_pitch\":" << pitch;
         if (a.defer_stores) out << ",\"defer_stores\":true,\"cut_strips\":" << a.cut_strips;
-        if (a.replica_bytes) out << ",\"resident_norm_bytes\":" << 16 * plan.width(i);
+        if (a.replica_bytes) out << ",\"resident_norm_bytes\":" << 16 * (plan.width(i) / a.channel_teams);
+        if (a.channel_teams > 1) out << ",\"channel_teams\":" << a.channel_teams;
       }
       if (a.replica_bytes) out << ",\"filter_replica_bytes\":" << a.replica_bytes;
       if (a.sfpu) out << ",\"sfpu\":true";
+      if (a.local_residual) out << ",\"local_residual\":true";
       if (a.residual_relu) out << ",\"residual_relu\":true,\"fused_ops\":2";
       if (a.prepare_norm) out << ",\"prepare_norm\":true,\"fused_ops\":2";
       if (const auto bytes = op.secondary_reads()) out << ",\"dram_read_bytes_port1\":" << bytes;
@@ -373,7 +377,8 @@ struct Search {
           out << ",\"rhs_padding_bytes\":" << std::size_t(plan.nodes[rhs].dim(0)) * (16 - plan.width(i) % 16) * 4;
         }
         const auto b = blocking::block(a.blocking, kind == Op::convolution);
-        out << ",\"block\":[" << b.rows << "," << b.columns << "," << b.depth << "]";
+        const unsigned columns = a.channel_teams > 1 ? plan.width(i) / a.channel_teams : b.columns;
+        out << ",\"block\":[" << b.rows << "," << columns << "," << b.depth << "]";
         if (kind == Op::convolution)
           out << ",\"patch_cache_bytes\":" << blocking::patch_strips(plan, i) * (a.row_input ? 10 : 8)
               * blocking::patch_channels(plan, i, a.blocking, a.row_input) * 4;

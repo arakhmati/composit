@@ -130,6 +130,23 @@ struct Elementwise {
     }
   }
 
+  // All three tensors start on a grid boundary. Each round of the
+  // stripe distribution adds one contiguous page per worker in L1.
+  // Only the final round can deliver a partial page.
+  template <class IO>
+  void residual_local(IO& io, unsigned a, unsigned b, unsigned out, unsigned size, unsigned index, unsigned workers) {
+    constexpr unsigned words = IO::sram_stripe / sizeof(float);
+    static_assert(words == 1024);
+    const unsigned full = io.page_group(size / words);
+    const unsigned tail = size - full * workers * words;
+    const unsigned extra = tail > index * words ? tail - index * words : 0;
+    const unsigned count = full * words + (extra < words ? extra : words);
+    auto local = [&](unsigned address) {
+      return io.arena + io.page_group((address - IO::sram_base) / IO::sram_stripe) * words;
+    };
+    if (count) bh_residual_local(local(a), local(b), local(out), count);
+  }
+
   // Address both operands in whole 64-float SFPU groups. For a
   // broadcast, keep the second operand resident across the team's rows.
   template <Op op, bool Relu = false, class IO>

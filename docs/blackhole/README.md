@@ -421,8 +421,21 @@ The planner can reduce data movement and divide work across cores in several way
   The unpacker reads each private copy in place. The planner requires
   at least two filter reads per worker on average and limits the
   filter to 256 KiB to keep the unpacker's Z offset in range.
-  `filter_replica_bytes` gives the per-worker allocation. The shared
-  arena reserves the largest such allocation once across the graph.
+* A streamed convolution can instead split the output channels among
+  `channel_teams`. Each team computes every pixel for 32, 64 or 128
+  channels and divides eight-row strips among its workers. A team's
+  filter shard must fit in 256 KiB. Each physical column has one
+  sender for each team that intersects it. The sender multicasts
+  just the shard and waits for exactly the recipients in its segment.
+  A single worker in a segment reads its own copy directly. All workers
+  enter the same barrier before using the filters. No reduction is needed.
+  The tuner considers these partitions when the original schedule reaches
+  1,024 tile MMAs on its busiest worker and the largest team can assign
+  at least four strips per worker. It accounts for the cost of reading
+  activations once per team, the peak load and the extra synchronization.
+  For both multicast schedules, `filter_replica_bytes` gives the
+  per-worker allocation. The shared arena reserves the largest such
+  allocation once across the graph.
 * For a single LHS row, `broadcast_lhs` selects the hardware MVMUL
   broadcast mode. The worker unpacks a single row, packs one row and
   restores the 8-row configuration before the next kernel.
@@ -505,11 +518,14 @@ The planner can reduce data movement and divide work across cores in several way
   packer. The order of depth accumulation stays the same.
   [Activation groups](../../src/extensions/sonic/include/sonic/blackhole_stream_layout.hpp)
   can span multiple slices. `activation_pitch` counts FP32 words per row
-  in a 32 KiB input slot. The gatherer can reuse a slot only after the
-  last slice in its group has finished unpacking. The planner bounds
+  in a 64 KiB input slot. A group holds up to 1,024 words per row.
+  When the entire reduction fits, consecutive panels with the same
+  row interval reuse one gather. The producer waits until the last
+  use before overwriting the slot. The planner bounds
   outstanding requests even for gathers that cross pages or kernel rows.
-  For multicast filters, one free filter bank holds the four complete
-  normalization vectors (`resident_norm_bytes` per worker). For fused
+  For multicast filters, one free filter bank holds the four
+  normalization vectors for the worker's channels
+  (`resident_norm_bytes` per worker). For fused
   layers with 4,096 or more output channels the parameter stride cannot
   fit the unpacker, so the compiler stages individual panels instead.
   Sharded, spilled and unsupported blocks retain the regular kernel.
@@ -535,7 +551,14 @@ The planner can reduce data movement and divide work across cores in several way
 * A single-stage plan can also combine a dense addition with ReLU
   (`residual_relu`). The inputs must have identical shapes and contain
   a whole number of 64-element groups. The sum must be private. A
-  shortcut input can still feed other branches.
+  shortcut input can still feed other branches. For large resident
+  tensors, the allocator tries aligning both inputs and the result to
+  a full round of 4 KiB pages across the grid. With `local_residual`
+  each worker reads and writes its own contiguous span in L1, including
+  any final partial page. This eliminates operand traffic on the NoC.
+  Smaller, spilled or misaligned residuals use the vector path. The
+  original placement is retained if alignment would exceed capacity or
+  take away space needed for a filter replica.
 * [SFPU activations](../../src/extensions/sonic/include/sonic/blackhole_activation.hpp)
   support bias followed by GELU and scale plus bias followed by SiLU.
   The `sfpu_activation` field identifies these two cases. C++ generates

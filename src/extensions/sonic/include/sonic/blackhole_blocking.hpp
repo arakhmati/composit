@@ -140,6 +140,9 @@ struct Reads {
   std::uint64_t lhs, rhs, joined_tiles, lhs_strips, rhs_panels;
   WindowTraffic windows{};
   std::uint64_t blocks{};
+  // When all of K fits in one activation bank, consecutive column
+  // panels of the same row interval need only one gather.
+  std::uint64_t input_rows{}, input_strips{}, input_blocks{};
 };
 
 // Operand bytes for one local product, before mapping each operand to
@@ -175,6 +178,7 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
   U joined_tiles = joined(nt) * mt, strips = panels(nt) * mt, rhs_panels = bands * nt;
   U rows = panels(nt) * m, columns = bands * n, cut = 0;
   U blocks = bands * panels(nt);
+  U input_rows = m, input_strips = mt, input_blocks = bands;
   U last_band = ~0ull;
   WindowTraffic current;
   for (U i = 0; i + 1 < active; ++i) {
@@ -188,6 +192,7 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
     if (partial) {
       columns += std::min<U>(16, n - col * 16);
       ++rhs_panels;
+      ++input_blocks;
       // A split column has two blocks sharing the same strips.
       ++blocks;
     }
@@ -197,6 +202,12 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
     // Repack the complete columns on either side into independent panels.
     const U first = previous > start ? (previous - start + h - 1) / h : 0;
     if (first > col || width == 1) continue;  // No complete columns lost.
+    // Count gathers with unbounded panel width as well. Two
+    // fragments of one column read disjoint parts of the same band.
+    const U extra_inputs = U(first < col) + partial + (col + partial < nt) - (first < nt);
+    input_rows += extra_inputs * pixels;
+    input_strips += extra_inputs * h;
+    input_blocks += extra_inputs;
     const U split = panels(col - first) + partial + panels(nt - col - partial);
     const U extra_panels = split - panels(nt - first);
     blocks += extra_panels;
@@ -214,7 +225,8 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
     joined_tiles -= joined(nt - first) * h;
     joined_tiles += (joined(col - first) + joined(nt - col - partial)) * h;
   }
-  return {rows * pitch, columns * pitch, joined_tiles, strips, rhs_panels, windows, blocks};
+  return {rows * pitch, columns * pitch, joined_tiles, strips, rhs_panels, windows, blocks,
+          input_rows, input_strips, input_blocks};
 }
 
 // Repeated projections and residual blocks share worker cuts, even when

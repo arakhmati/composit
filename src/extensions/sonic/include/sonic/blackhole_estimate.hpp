@@ -229,7 +229,7 @@ constexpr ProductWork product_work(const auto& p, int i, unsigned workers) {
 }
 
 constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork& work,
-                            const blocking::Reads& reads, unsigned block, bool row_input) {
+                            const blocking::Reads& reads, unsigned block, bool row_input, unsigned teams = 1) {
   const auto& [image, n, k, heads, chips, rows, workers, strips, nt, kt, peak] = work;
   const auto& op = p.kernel(i);
   const auto& a = p.actions[i];
@@ -239,6 +239,21 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
   auto lhs = times(reads.lhs, pieces);
   Count zeroes = 0;
   const auto cached = image ? blocking::patch_channels(p, i, block, row_input) : 0;
+  const auto geometry = blocking::block(block, image);
+  // The bare NoC ports need aligned endpoints and a bounded number
+  // of requests before each drain. Both banks live in kernel scratch.
+  if (a.convolution >= 0 && row_input && a.packed_rhs && !cached && !a.split &&
+      workers == e.grid && workers > 1 && e.max_mma_per_core >= 48 &&
+      geometry.rows <= StreamLayout::rows && geometry.columns <= StreamLayout::columns &&
+      p.width(a.args[0]) % 16 == 0 && n % 16 == 0 && a.address >= p.local && p.stages == 1 &&
+      StreamLayout::fits(geometry.rows, op.kw * p.width(a.args[0]), op.kh, StreamLayout::depth)) {
+    e.stream = true;
+    for (int input : a.args)
+      if (input < 0 || p.actions[input].address < p.local) e.stream = false;
+  }
+  const auto group = e.stream ? StreamLayout::input_pitch(geometry.rows, p.width(a.args[0]), op.kh, op.kw) : 0;
+  const bool reuse = e.stream && group == k && reads.input_rows;
+  if (reuse) lhs = times(reads.input_rows, k * 4);
   const bool rgb = image && row_input && k == 147 && op.kh == 7 && op.kw == 7 && op.sh == 2 && op.sw == 2 &&
                    op.ph == 3 && op.pw == 3 && op.dim(2) % 8 == 0 && p.actions[a.args[0]].address >= p.local;
   if (rgb) {
@@ -294,7 +309,16 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
   // 16x16 FP32 panels in place. The cached BatchNorm epilogue also
   // needs its full parameter pitch (N/16) to fit an eight-bit field.
   const Count span = p.volumes[a.args[1]] * 4;
-  if (image && row_input && a.packed_rhs && k % 16 == 0 && n % 16 == 0 && p.stages == 1 &&
+  if (teams > 1) {
+    // One sender on each column plus any team boundary inside it.
+    unsigned senders = workers / 10;
+    for (unsigned j = 1; j < teams; ++j)
+      senders += ChannelTeam::boundary(j, workers, teams) % 10 != 0;
+    e.replica_bytes = span / teams;
+    e.access(p, a.args[1], Count(e.replica_bytes) * senders);
+    e.local_bytes = plus(e.local_bytes, Count(e.replica_bytes) * (workers - senders));
+    e.sync_events += 2 * firmware::barrier_levels(workers);
+  } else if (image && row_input && a.packed_rhs && k % 16 == 0 && n % 16 == 0 && p.stages == 1 &&
       workers == e.grid && workers % 10 == 0 && p.actions[a.args[1]].preload &&
       (a.convolution < 0 || n < 4096) && span <= 256 * 1024 && p.sram_bytes + span <= p.capacity && rhs >= span * workers * 2) {
     e.replica_bytes = span;
@@ -310,18 +334,6 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
   const Count padded = kt * 16;
   const Count lhs_words = times(reads.lhs_strips, 8 * padded);
   const Count rhs_words = times(reads.rhs_panels, 16 * (a.packed_rhs ? padded - k : padded));
-  const auto geometry = blocking::block(block, image);
-  // The bare NoC ports need aligned endpoints and a bounded number
-  // of requests before each drain. Both banks live in kernel scratch.
-  if (a.convolution >= 0 && row_input && a.packed_rhs && !cached && !a.split &&
-      workers == e.grid && workers > 1 && e.max_mma_per_core >= 48 &&
-      geometry.rows <= StreamLayout::rows && geometry.columns <= StreamLayout::columns &&
-      p.width(a.args[0]) % 16 == 0 && n % 16 == 0 && a.address >= p.local && p.stages == 1 &&
-      StreamLayout::fits(geometry.rows, op.kw * p.width(a.args[0]), op.kh, StreamLayout::depth)) {
-    e.stream = true;
-    for (int input : a.args)
-      if (input < 0 || p.actions[input].address < p.local) e.stream = false;
-  }
   if (row_input) {
     // The two source banks overlap unpack with the previous MMA. Charge
     // the slower of matrix throughput and expanded issue (ten address
@@ -344,7 +356,7 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
       // K=1. Only the final K slice invokes the epilogue. Count padded
       // rows for SFPU work, but never for output traffic.
       // A private filter frees the RHS bank for permanent parameters.
-      const Count norm = e.stream && e.replica_bytes ? times(workers, n * 4) : reads.rhs_panels * 64;
+      const Count norm = e.stream && e.replica_bytes ? times(workers, n / teams * 4) : reads.rhs_panels * 64;
       for (int j = 2; j < 6; ++j) e.access(p, a.args[j], norm);
       const auto issue = epilogue_cost(reads.blocks, reads.lhs_strips, peak * workers, p.nodes[i].kind == Op::relu);
       e.scalar_ops = plus(e.scalar_ops, issue);
@@ -399,13 +411,13 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
       e.replay_words = 11;
       // Separate controllers handle inputs, Tensix issue and results.
       // Include a startup/drain charge and overlap successive panels.
-      const auto group = StreamLayout::input_pitch(geometry.rows, p.width(a.args[0]), op.kh, op.kw);
       const auto groups = round_up_div(k, group);
       const auto visits = round_up_div(reads.lhs_strips, workers);
+      const auto gathers = reuse ? round_up_div(reads.input_strips, workers) : visits;
       // A grouped gather must still start a segment at every kernel
       // row. As above, approximate coincident row and slice boundaries.
-      const auto loads = dense && group == k ? round_up_div(reads.blocks, workers)
-                                            : times(visits * 8, std::max<Count>(groups, op.kh));
+      const auto loads = dense && group == k ? round_up_div(reuse ? reads.input_blocks : reads.blocks, workers)
+                                            : times(gathers * 8, std::max<Count>(groups, op.kh));
       const auto input = plus(transfer, times(loads, address_cost));
       const auto math = plus(issue, packing);
       const auto output = plus(times(visits, 8 * 180), times(round_up_div(reads.blocks, workers), 1024));
@@ -448,6 +460,62 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     // Set up row unpack and restore the packer for every depth slice.
     e.loop_cycles = plus(e.loop_cycles, times(peak * slices, 320));
   }
+}
+
+// Trial a channel split only on an eligible resident stream. Every
+// worker gets a complete filter shard. It reads that shard once for
+// all its spatial strips, at the cost of each team reading the input.
+constexpr unsigned try_channel_teams(Estimate& winner, const Estimate& initial, auto& p, int i,
+                                     ProductWork work, const Traffic& t, Rates rates) {
+  auto& a = p.actions[i];
+  const auto& op = p.kernel(i);
+  const unsigned workers = work.workers, k = work.k, n = work.n;
+  // Below this issue volume a fresh per-team multicast costs more
+  // than the few filter panels it would replace.
+  if (winner.max_mma_per_core < 1024 || !p.actions[a.args[1]].preload || workers % 10 || workers != initial.grid ||
+      k % 16 || k > 2048 || n >= 4096 || p.volumes[a.args[1]] != Count(k) * n) return 0;
+  unsigned trials = 0;
+  // A single 16-column tile offers no reuse of input rows across
+  // columns. Require enough spatial strips to amortize the multicast.
+  for (unsigned width : {128u, 64u, 32u}) {
+    const unsigned teams = n / width, bytes = k * width * 4;
+    if (teams < 2 || teams > workers / 2 || n % width || bytes > 256 * 1024 ||
+        p.sram_bytes + bytes > p.capacity || work.strips < 4 * round_up_div(workers, teams)) continue;
+    const unsigned small = workers / teams, large_teams = workers % teams;
+    const auto peak_rows = round_up_div(work.strips, small);
+    work.peak = peak_rows * (width / 16);
+    // Prefer complete K rows; use smaller blocks to keep pointwise
+    // activations contiguous. Avoid redundant trials above peak_rows.
+    for (unsigned b : {4u, 7u, 8u, 5u}) {
+      const auto rows = blocking::block(b, true).rows;
+      if (rows > 8 && rows / 16 >= peak_rows) continue;
+      if (blocking::patch_channels(p, i, b, true)) continue;
+      if (!StreamLayout::fits(rows, op.kw * p.width(a.args[0]), op.kh, StreamLayout::depth)) continue;
+      auto blocks = [&](unsigned size) {
+        const auto q = work.strips / size, tail = work.strips % size;
+        return (size - tail) * round_up_div(q, rows / 8) + tail * round_up_div(q + 1, rows / 8);
+      };
+      const auto count = (teams - large_teams) * blocks(small) + large_teams * blocks(small + 1);
+      blocking::Reads reads{Count(work.rows) * k * teams * 4, Count(bytes) * workers,
+                            work.strips * work.nt, work.strips * teams,
+                            count * (width / 16), {}, count};
+      auto trial = initial;
+      product_cost(trial, p, i, work, reads, b, true, teams);
+      if (!trial.stream) continue;
+      // Account for the sender's burst of page reads before the team
+      // can issue any matrix work. The NoC floor charges payload bytes.
+      trial.loop_cycles = plus(trial.loop_cycles, times(round_up_div(bytes, 4096), 320));
+      trial.finish(t, workers, 1, rates);
+      ++trials;
+      if (trial.estimated_cycles < winner.estimated_cycles) {
+        winner = trial;
+        a.channel_teams = teams;
+        a.blocking = b;
+        a.cut_strips = 1;
+      }
+    }
+  }
+  return trials;
 }
 
 // Flash workers take every team-th query strip. The worker assigned

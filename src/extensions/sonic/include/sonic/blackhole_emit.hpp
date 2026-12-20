@@ -215,7 +215,7 @@ class Emitter {
       for (auto d : source.shape) code << "," << d;
       for (int j = 1; j < 4; ++j) code << "," << shape[j];
       for (auto d : {node.kh, node.kw, node.sh, node.sw, node.ph, node.pw}) code << "," << d;
-      code << "," << block.rows << "," << block.columns << "," << task.defer_stores << "," << task.cut_strips << "};\n"
+      code << "," << block.rows << "," << block.columns << "," << task.defer_stores << "," << task.cut_strips << "," << task.channel_teams << "};\n"
            << "work.stream.run(io,convolution_" << i << ",index," << task.workers << ",state.grid);\n";
       return;
     }
@@ -266,6 +266,11 @@ class Emitter {
              << "," << Plan.volumes[first] / Plan.volumes[i] << "," << reduced.size() << ","
              << dimensions(reduced) << "," << dimensions(stride);
       } else if (task.sfpu) {
+        if (task.local_residual) {
+          code << "work.element.residual_local(io," << a << "," << b << "," << out << ","
+               << Plan.volumes[i] << ",index," << task.workers << ");\n";
+          return;
+        }
         if (task.residual_relu) code << "work.element.vector<Op::add,true>";
         else code << "work.element.vector<Op(" << int(node.kind) << ")>";
         code << "(io," << a << "," << b << "," << out << ",";
@@ -401,6 +406,8 @@ class Emitter {
     if (Plan.collective)
       out << "#include \"blackhole_shard.hpp\"\n#include \"blackhole_halo.hpp\"\n"
              "#include \"blackhole_group_norm.hpp\"\n";
+    if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.local_residual; }))
+      out << "asm(\".equ SONIC_RESIDUAL_LOCAL, 1\");\n";
     if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.sfpu; }))
       out << "asm(\".equ SONIC_VECTOR, 1\");\n";
     for (int i = 0; i < Plan.size; ++i) {
@@ -485,7 +492,7 @@ class Emitter {
         if (subset) code << "if(index<" << actions[i].workers << "){\n";
         if (const auto bytes = actions[i].replica_bytes)
           code << "io.local_rhs=replicate_filter(io,state.grid," << address(actions[i].args[1])
-               << ",state.sram+" << (Plan.sram_bytes - bytes) / 4 << "," << bytes << ");\n";
+               << ",state.sram+" << (Plan.sram_bytes - bytes) / 4 << "," << bytes << "," << actions[i].channel_teams << ");\n";
         command(i);
         if (actions[i].replica_bytes) code << "io.local_rhs=nullptr;\n";
         if (subset) code << "}\n";

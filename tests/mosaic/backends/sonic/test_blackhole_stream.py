@@ -53,7 +53,7 @@ def test_streamed_conv_norm_tail(tmp_path):
         assert conv["dram_write_bytes"] == 0
     for op, depth in ((first, 320), (second, 576)):
         pitch = op["activation_pitch"]
-        assert pitch == min(depth, (64 // op["block"][0]) * 128)
+        assert pitch == min(depth, 1024, (128 // op["block"][0]) * 128)
         assert pitch % 128 == 0 or pitch == depth
     assert "buffer_slots" not in tail
     assert p["mma"] == 137 * (4 * 20 + 8 * 36 + 8)
@@ -116,23 +116,61 @@ def test_streamed_store_budget(tmp_path, batch):
     # The stride-2 projection of a 56x56 feature map. At batch 8
     # every worker can finish reading before the first output store.
     # Batch 9 needs more than the 208-tile bank even with balanced cuts.
+    # Use 31 column tiles to exercise the staged filter path. Equal
+    # teams would each need at least two columns.
     rng = np.random.default_rng(547)
 
     def tensor(*shape):
         return cnp.asarray(rng.standard_normal(shape, dtype=np.float32))
 
-    x = cnp.nn.convolution(tensor(batch, 56, 56, 256), tensor(512, 1, 1, 256), strides=(2, 2), channels_last=True)
-    y = batch_norm(x, tensor(512), cnp.asarray(rng.random(512, dtype=np.float32)), tensor(512), tensor(512))
-    z = cnp.nn.convolution(y, tensor(16, 1, 1, 512), channels_last=True)
+    x = cnp.nn.convolution(tensor(batch, 56, 56, 256), tensor(496, 1, 1, 256), strides=(2, 2), channels_last=True)
+    y = batch_norm(x, tensor(496), cnp.asarray(rng.random(496, dtype=np.float32)), tensor(496), tensor(496))
+    z = cnp.nn.convolution(y, tensor(16, 1, 1, 496), channels_last=True)
     run = mosaic.compile(z, output_path=tmp_path, backend="sonic", target="galaxy", autotune=True)
     (op,) = (o for o in run.plan["performance"]["operations"] if o.get("conv_norm"))
     assert op["riscv_cores_per_worker"] == 5 and op["workers"] == 130
-    assert op["mma"] == batch * 98 * 32 * 16
+    assert op["mma"] == batch * 98 * 31 * 16
     if batch == 8:
         assert op["defer_stores"] and op["cut_strips"] > 1
         cut = op["cut_strips"]
         assert 8 * 98 % cut == 0
-        assert op["max_mma_per_core"] == ((8 * 98 * 32 // cut + 129) // 130) * cut * 16 <= 208 * 16
+        assert op["max_mma_per_core"] == ((8 * 98 * 31 // cut + 129) // 130) * cut * 16 <= 208 * 16
     else:
         assert not op.get("defer_stores")
         assert op["max_mma_per_core"] > 208 * 16
+
+
+def test_streamed_channel_teams(tmp_path):
+    # The team boundaries cross physical ten-worker columns. Distinct
+    # integer parameters make a wrong filter or normalization offset
+    # visible without introducing an FP32 tolerance.
+    rng = np.random.default_rng(548)
+
+    def values(*shape):
+        return rng.integers(-2, 3, size=shape).astype(np.float32)
+
+    pixels, depth, columns = 1567, 1024, 256
+    data, filters = values(1, 1, pixels, depth), values(columns, 1, 1, depth)
+    x = cnp.nn.convolution(cnp.asarray(data), cnp.asarray(filters), channels_last=True)
+    mean, gain, bias, extra = (values(columns) for _ in range(4))
+    variance = np.full(columns, 1 - 1e-5, dtype=np.float32)
+    y = batch_norm(x, *map(cnp.asarray, (mean, variance, gain, bias))) + cnp.asarray(extra)
+    run = mosaic.compile(y, output_path=tmp_path, backend="sonic", target="galaxy", autotune=True)
+    (op,) = (o for o in run.plan["performance"]["operations"] if o.get("conv_norm"))
+    teams = op["channel_teams"]
+    width = columns // teams
+    assert teams > 1 and op["workers"] == 130
+    assert op["block"][1] == width
+    assert op["resident_norm_bytes"] == 16 * width
+    assert op["filter_replica_bytes"] == filters.nbytes // teams <= 256 * 1024
+    assert op["mma"] == 196 * 16 * 64
+    if os.getenv("COMPOSIT_BLACKHOLE_X32_SIMULATOR"):
+        profile = tmp_path / "profile.json"
+        actual = run(profile_path=profile)
+        expected = (data @ filters[:, 0, 0].T - mean) * gain + bias + extra
+        np.testing.assert_array_equal(actual, expected)
+        cores = json.loads(profile.read_text())["phases"][0]["cores"]
+        counts = [c["mvmul"] // 4 for c in cores if c["scheduled"]]
+        assert len(counts) == 130 and min(counts) > 0
+        assert sum(counts) == op["mma"]
+        assert max(counts) == op["max_mma_per_core"]

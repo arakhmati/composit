@@ -30,8 +30,9 @@ struct Action {
   bool defer_stores{};
   unsigned cut_strips{1};
   unsigned bias_columns{};
-  bool layer_norm{}, channel_chain{}, residual_relu{}, sfpu{};
+  bool layer_norm{}, channel_chain{}, residual_relu{}, local_residual{}, sfpu{};
   unsigned band_bytes{};  // Rank-relative SRAM origin for distributed intermediates.
+  unsigned channel_teams{1};
   unsigned replica_bytes{};  // Packed filter replicated in the private arena tail.
   unsigned preload{};  // DRAM source for a shared SRAM input, plus one.
 };
@@ -553,7 +554,7 @@ struct Graph {
   // whose lifetimes actually intersect that operation. Multi-stage data
   // and persistent inputs retain their conservative stage-wide ranges.
   consteval void pack_preloads() {
-    if (stages != 1 || !cached_input_bytes) return;
+    if (stages != 1 || (!cached_input_bytes && !std::ranges::any_of(actions, [](const auto& a) { return a.residual_relu; }))) return;
     std::array<arena::node, size * 2> ranges{};
     for (int i = 0; i < size; ++i) {
       const auto& a = actions[i];
@@ -568,18 +569,53 @@ struct Graph {
         ranges[2 * i + 1] = {slots[i].bytes, 2 * slots[i].last_use + 1, -1};
       }
     }
-    auto layout = arena::plan<~0uz>(ranges, 0, true);
     const unsigned page = workers[0] * stripe;
-    const auto required = ((layout.required_bytes + page - 1) / page) * stripe;
-    if (required >= sram_bytes) return;
+    auto layout = arena::plan<~0uz>(ranges, 0, true);
+    auto required = ((layout.required_bytes + page - 1) / page) * stripe;
+
+    // Place all three residual operands at the same phase of the
+    // striped arena. A complete round starts on worker zero. Keep the
+    // compact layout if the alignment would displace a filter replica.
+    bool align[size]{}, any = false;
+    for (int i = 0; i < size; ++i) {
+      const auto& a = actions[i];
+      if (!a.residual_relu || skip[i] || a.workers != workers[0] || volumes[i] * 4 < 2 * page) continue;
+      const int x = root(a.args[0]), y = root(a.args[1]);
+      if (ranges[2*i+1].bytes && ranges[2*x+1].bytes && ranges[2*y+1].bytes)
+        any = align[i] = align[x] = align[y] = true;
+    }
+    bool aligned = false;
+    if (any) {
+      auto padded = ranges;
+      // The allocator already aligns every range to 64 bytes. Reserve
+      // enough room to advance each base without touching another range.
+      for (int i = 0; i < size; ++i) {
+        if (align[i]) padded[2*i+1].bytes += page - 64;
+        if (packed_input[i] && actions[i].preload)
+          padded[2*actions[i].load_before].bytes += stripe - 64;
+      }
+      const auto trial = arena::plan<~0uz>(padded, 0, true);
+      const auto bytes = ((trial.required_bytes + page - 1) / page) * stripe;
+      if (bytes <= capacity && (bytes <= std::min(required, sram_bytes) || bytes + 256 * 1024 <= capacity)) {
+        layout = trial;
+        required = bytes;
+        aligned = true;
+      }
+    }
+    if (!aligned && required >= sram_bytes) return;
     sram_bytes = required;
     for (int i = 0; i < size; ++i) {
       auto& a = actions[i];
       if (a.preload) {
         auto& offset = layout.offsets[2 * a.load_before];
+        if (aligned && packed_input[i]) offset = (offset + stripe - 1) / stripe * stripe;
         a.address = local + offset;
         offset += arena::detail::align(volumes[i] * 4);
-      } else if (ranges[2 * i + 1].bytes) a.address = local + layout.offsets[2 * i + 1];
+      } else if (ranges[2 * i + 1].bytes) {
+        auto offset = layout.offsets[2 * i + 1];
+        if (aligned && align[i]) offset = (offset + page - 1) / page * page;
+        a.address = local + offset;
+      }
     }
   }
 
@@ -691,6 +727,18 @@ struct Graph {
       if (root(i) != i) {
         actions[i].address = actions[root(i)].address;
         actions[i].stage = actions[root(i)].stage;
+      }
+    }
+    if (stages == 1) {
+      const unsigned period = workers[0] * stripe;
+      auto owned = [&](int id) {
+        const auto base = actions[id].address;
+        return base >= local && (base - local) % period == 0;
+      };
+      for (int i = 0; i < size; ++i) {
+        auto& a = actions[i];
+        if (a.residual_relu && !skip[i] && a.workers == workers[0] && volumes[i] * 4 >= 2 * period)
+          a.local_residual = owned(i) && owned(a.args[0]) && owned(a.args[1]);
       }
     }
   }

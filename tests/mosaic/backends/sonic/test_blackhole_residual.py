@@ -76,3 +76,26 @@ def test_residual_guards(tmp_path):
     if os.getenv("TT_METAL_SIMULATOR"):
         for actual, expected in zip(run(), cnp.evaluate(*outputs), strict=True):
             np.testing.assert_array_equal(actual, expected)
+
+
+def test_local_residual_page_tail(tmp_path):
+    # Two complete rounds of 4 KiB pages on 120 cores, followed by
+    # a 192-value tail on worker zero. All operands are intermediates.
+    rng = np.random.default_rng(419)
+    left, right = (rng.standard_normal((3843, 64), dtype=np.float32) for _ in range(2))
+    left[:, :4] = [0.0, -0.0, -np.inf, np.inf]
+    right[:, :4] = -0.0
+    x, y = cnp.asarray(left), cnp.asarray(right)
+    hidden = cnp.nn.relu((x + x) + (y + y))
+    run = _compile(tmp_path, hidden + hidden)
+    ops = run.plan["performance"]["operations"]
+    (op,) = (op for op in ops if op.get("residual_relu"))
+    assert op["local_residual"] and op["sfpu"]
+    assert op["workers"] == op["grid_workers"] == 120
+    assert op["dram_read_bytes"] == op["dram_write_bytes"] == op["noc_bytes"] == 0
+    assert ".equ SONIC_RESIDUAL_LOCAL, 1" in run.assembly_path.read_text()
+    if os.getenv("TT_METAL_SIMULATOR"):
+        summed = (left + left) + (right + right)
+        relu = np.where(summed < 0, np.float32(0), summed)
+        expected = relu + relu
+        np.testing.assert_array_equal(run().view(np.uint32), expected.view(np.uint32))

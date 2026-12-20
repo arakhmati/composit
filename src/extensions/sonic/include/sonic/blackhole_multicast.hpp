@@ -1,21 +1,26 @@
 #pragma once
 
 #include "blackhole_grid.hpp"
+#include "blackhole_stream_layout.hpp"
 
 namespace sonic::blackhole {
 
-// Each complete column has one sender, so no two multicast paths share
-// links and a harvested column is never inside the destination rectangle.
-// The source already has its own copy. Reserve a separate transaction ID
-// because a multicast produces nine acknowledgments for one request.
+// A sender covers the intersection of its team with one physical
+// column. The rectangle never crosses a harvested column or reaches
+// another team. Each destination acknowledges the multicast separately.
 template <class IO>
 [[gnu::noinline]] const float* replicate_filter(IO& io, grid::Grid& grid, unsigned source,
-                                               float* replica, unsigned bytes) {
-  if (grid.index % 10 == 0) {
-    io.read(source, replica, bytes);
+                                               float* replica, unsigned bytes, unsigned teams = 1) {
+  const ChannelTeam team(grid.index, grid.count, teams);
+  const unsigned top = grid.index / 10 * 10;
+  const unsigned last = team.end < top + 10 ? team.end : top + 10;
+  const bool sender = grid.index == top || grid.index == team.first;
+  const unsigned peers = last - grid.index - 1;
+  if (sender) io.read(source + team.id * bytes, replica, bytes);
+  if (sender && peers) {
     auto* const noc = reinterpret_cast<volatile unsigned*>(0xffb20000);
     const unsigned tile = grid::coord(grid.index);
-    const unsigned targets = ((tile + (1 << 6)) << 12) | (tile + (9 << 6));
+    const unsigned targets = ((tile + (1 << 6)) << 12) | (tile + (peers << 6));
     const auto base = reinterpret_cast<__UINTPTR_TYPE__>(replica);
     asm volatile("fence iorw, iorw" ::: "memory");
     noc[2] = tile;
@@ -30,7 +35,7 @@ template <class IO>
       noc[8] = left < noc::max_transfer ? left : noc::max_transfer;
       noc[16] = 1;
       while (noc[16]) {}
-      expected += 9;
+      expected += peers;
       while (noc[0x204 / 4] != expected) {}
     }
     noc[6] = 0;

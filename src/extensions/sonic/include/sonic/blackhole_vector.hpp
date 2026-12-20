@@ -19,6 +19,10 @@ extern "C" void bh_affine_silu(float* lhs, const float* gain, const float* bias,
 extern "C" void bh_normalize_affine_relu(float* lhs, const float* means, const float* inverses,
                                          const float* gain, const float* bias, unsigned count);
 
+// Direct SRAM-to-SRAM residual connection. Both operands and the output
+// start at local page boundaries. count is a positive multiple of 64.
+extern "C" void bh_residual_local(const float* lhs, const float* rhs, float* out, unsigned count);
+
 // Round up the fixed issue counts (call, operand setup, one pass through
 // each completion poll and state restoration). Per 64 values charge the
 // expanded SFPU sequence, one REPLAY and one PACR, including the first

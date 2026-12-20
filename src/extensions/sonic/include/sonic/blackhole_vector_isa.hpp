@@ -77,6 +77,7 @@ consteval void vector_instructions(auto begin, auto end, auto issue, auto encode
   kernel("bh_vector_normalize_affine", "bh_repeat_normalize_affine",
          {Op::subtract, Op::multiply, Op::multiply, Op::add});
   kernel("bh_vector_add_relu", "bh_repeat_add_relu", {Op::add}, true);
+  kernel("bh_vector_residual", "bh_repeat_residual", {Op::add}, true, 64);
   kernel("bh_vector_affine_relu", "bh_repeat_affine_relu", {Op::multiply, Op::add}, true);
   kernel("bh_vector_normalize_affine_relu", "bh_repeat_normalize_affine_relu",
          {Op::subtract, Op::multiply, Op::multiply, Op::add}, true);

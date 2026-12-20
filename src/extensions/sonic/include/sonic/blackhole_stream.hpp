@@ -20,12 +20,13 @@ struct alignas(64) ConvStream : StreamLayout {
     unsigned mean, inverse, gain, bias, relu, input, weight, output;
     unsigned batch, h, w, channels, oh, ow, oc, kh, kw, sh, sw, ph, pw;
     unsigned block_rows, block_columns;
-    unsigned defer_stores, cut_strips;
+    unsigned defer_stores, cut_strips, channel_teams;
     Image::Divisors divisors{oh, ow, kw * channels};
     unsigned input_pitch = StreamLayout::input_pitch(block_rows, channels, kh, kw);
   };
   const Geometry* shape;
   unsigned index, workers, reciprocal;
+  unsigned first_row, end_row, first_col, team_channels;
   const float* local;
   float* arena;
 
@@ -45,7 +46,7 @@ struct alignas(64) ConvStream : StreamLayout {
   Signal activations, filters, consumed, released, computed, packed, normalized, stored, finished[4];
 
   struct alignas(64) Operands {
-    float lhs[rows * depth], rhs[columns * depth];
+    float lhs[lhs_words], rhs[columns * depth];
   } inputs[2];
   alignas(64) float sums[output_tiles * 128];
   alignas(64) float norm[2][columns * 4];
@@ -98,9 +99,26 @@ struct alignas(64) ConvStream : StreamLayout {
 
   template <class Visit>
   void blocks(const Visit& visit) {
+    if (shape->channel_teams > 1) {
+      for (unsigned row = first_row; row < end_row; row += shape->block_rows)
+        visit(row, first_col, Image::smaller(shape->block_rows, end_row - row), team_channels);
+      return;
+    }
     Image::visit_blocks(shape->batch * shape->oh * shape->ow, shape->oc, shape->block_rows, shape->block_columns,
                         index, workers, visit, shape->cut_strips);
   }
+
+  // NCRISC and TRISC0 walk the same blocks. Only a complete kernel
+  // can stay in one bank across adjacent output column panels.
+  struct ActivationRows {
+    unsigned first{}, count{};
+    bool reuse(unsigned row, unsigned nr) {
+      if (row == first && nr == count) return true;
+      first = row;
+      count = nr;
+      return false;
+    }
+  };
 
   void gather() {
     const auto& s = *shape;
@@ -108,7 +126,9 @@ struct alignas(64) ConvStream : StreamLayout {
     const unsigned k = s.kh * s.kw * s.channels;
     unsigned seq = 0;
     const unsigned pitch = s.input_pitch;
+    ActivationRows previous;
     blocks([&](unsigned row, unsigned, unsigned nr, unsigned) {
+      if (pitch == k && previous.reuse(row, nr)) return;
       for (unsigned start = 0; start < k; start += pitch) {
         if (seq >= 2) released.wait(seq - 1);
         auto* lhs = inputs[seq & 1].lhs;
@@ -118,14 +138,14 @@ struct alignas(64) ConvStream : StreamLayout {
                            s.kh, s.kw, s.sh, s.sw, s.ph, s.pw, row, nr, start, count, pitch, s.divisors);
         } else {
           for (unsigned r = 0; r < nr; r += 8)
-            Image::gather(port, lhs + r * pitch, s.input, s.h, s.w, s.channels, s.oh, s.ow,
+            Image::gather<true>(port, lhs + r * pitch, s.input, s.h, s.w, s.channels, s.oh, s.ow,
                           s.kw, s.sh, s.sw, s.ph, s.pw, row + r, Image::smaller(8, nr - r),
                           start, count, s.divisors, pitch);
         }
         // No inactive row can contribute to a live result. Initialize
         // the padding in the last strip before unpacking it.
         for (unsigned r = nr; r % 8; ++r)
-          for (unsigned i = 0; i < count; ++i) lhs[r * pitch + i] = 0;
+          Image::zero_aligned(lhs + r * pitch, count);
         port.drain();
         activations.publish(++seq);
       }
@@ -137,7 +157,16 @@ struct alignas(64) ConvStream : StreamLayout {
     const auto& s = *shape;
     unsigned seq = 0, group = 0, block = 0, cursor = 0;
     const unsigned k = s.kh * s.kw * s.channels;
-    blocks([&](unsigned, unsigned col, unsigned nr, unsigned nc) {
+    ActivationRows previous;
+    blocks([&](unsigned row, unsigned col, unsigned nr, unsigned nc) {
+      if constexpr (Pipe == 0) {
+        // Keep a complete group until a different row interval starts.
+        // The producer has a second bank for prefetching that interval.
+        if (s.input_pitch == k && !previous.reuse(row, nr)) {
+          if (block) released.publish(++group);
+          activations.wait(group + 1);
+        }
+      }
       if constexpr (Pipe == 2)
         if (!s.defer_stores && block >= 2) stored.wait(block - 1);
       const unsigned strips = (nr + 7) / 8;
@@ -147,14 +176,14 @@ struct alignas(64) ConvStream : StreamLayout {
       for (unsigned start = 0; start < k; start += depth) {
         const unsigned tiles = Image::smaller(depth, k - start) / 16;
         if constexpr (Pipe == 0) {
-          if (!offset) activations.wait(group + 1);
+          if (s.input_pitch != k && !offset) activations.wait(group + 1);
           if (!local) filters.wait(seq + 1);
-          const float* filter = local ? local + col * k + start * 16 : inputs[seq & 1].rhs;
+          const float* filter = local ? local + (col - first_col) * k + start * 16 : inputs[seq & 1].rhs;
           bh_split_unpack(inputs[group & 1].lhs + offset, filter, tiles, s.input_pitch, nc,
                           local ? k : depth, strips);
           if (!local) consumed.publish(++seq);
           offset += depth;
-          if (offset >= s.input_pitch || start + depth >= k) {
+          if (s.input_pitch != k && (offset >= s.input_pitch || start + depth >= k)) {
             released.publish(++group);
             offset = 0;
           }
@@ -171,8 +200,8 @@ struct alignas(64) ConvStream : StreamLayout {
       if constexpr (Pipe == 0) {
         computed.wait(block);
         packed.wait(block);
-        const float* params = local ? inputs[0].rhs + col : norm[(block - 1) & 1];
-        bh_conv_epilogue(result, params, nc, s.relu, strips, local ? s.oc : nc);
+        const float* params = local ? inputs[0].rhs + (col - first_col) : norm[(block - 1) & 1];
+        bh_conv_epilogue(result, params, nc, s.relu, strips, local ? team_channels : nc);
         normalized.publish(block);
       } else {
         (Pipe == 1 ? computed : packed).publish(block);
@@ -196,6 +225,17 @@ struct alignas(64) ConvStream : StreamLayout {
     shape = &job;
     index = worker;
     workers = count;
+    team_channels = job.oc;
+    first_col = 0;
+    if (job.channel_teams > 1) {
+      const ChannelTeam team(index, count, job.channel_teams);
+      team_channels /= job.channel_teams;
+      first_col = team.id * team_channels;
+      const unsigned pixels = job.batch * job.oh * job.ow;
+      const auto part = Image::split((pixels + 7) / 8, index - team.first, team.end - team.first);
+      first_row = part.first * 8;
+      end_row = Image::smaller(pixels, part.last * 8);
+    }
     arena = io.arena;
     local = io.local_rhs;
     reciprocal = ((1u << 24) + count - 1) / count;
@@ -213,7 +253,7 @@ struct alignas(64) ConvStream : StreamLayout {
     if (local) {
       // A replicated filter frees both RHS slots. Its K >= 16 and
       // K * oc <= 65536 guarantee room for four complete vectors.
-      ConvEpilogue{inputs[0].rhs}.load(port, job.mean, job.inverse, job.gain, job.bias, 0, job.oc);
+      ConvEpilogue{inputs[0].rhs}.load(port, job.mean, job.inverse, job.gain, job.bias, first_col, team_channels);
       port.drain();
     }
     harts::start();

@@ -223,6 +223,15 @@ constexpr Count dense_vector_cost(Count groups, graph::Op op, bool relu = false)
 constexpr void residual_cost(auto& e, const auto& p, int i) {
   const auto& a = p.actions[i];
   const auto n = p.volumes[i];
+  if (a.local_residual) {
+    // The busiest owner may receive a short final page. Count vector
+    // setup once and charge no NoC copies for reading or writing L1.
+    const Count groups = n / 64, per_round = a.workers * 16;
+    const Count peak = groups / per_round * 16 + std::min<Count>(groups % per_round, 16);
+    e.scalar_ops = times(40 + 48 * round_up_div(peak, 16) + 20 * peak, a.workers);
+    e.loop_cycles = 0;
+    return;
+  }
   e.access(p, a.args[0], n * 4);
   if (p.root(a.args[0]) != p.root(a.args[1])) e.access(p, a.args[1], n * 4);
   const Count peak = round_up_div(n / 64, a.workers);

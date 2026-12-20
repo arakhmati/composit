@@ -118,10 +118,19 @@ struct ImageBlock : BlockedProduct<Rows, Columns, 128, PackedRHS, RowInput>,
     clear(end, 10 - end);
   }
 
+  // Streamed operands start and end on 16-word boundaries. Issue
+  // straight-line stores for padding instead of branching per word.
+  static void zero_aligned(float* data, unsigned count) {
+    for (unsigned i = 0; i < count; i += 16) {
+#pragma GCC unroll 16
+      for (unsigned j = 0; j < 16; ++j) data[i + j] = 0;
+    }
+  }
+
   // Fill up to eight rows of a row-major panel. Walk each kernel row
   // across adjacent pixels together, splitting at output row boundaries.
   // Coordinates and divisions are shared, even for small RGB patches.
-  template <class IO>
+  template <bool Aligned = false, class IO>
   static void gather(IO& io, float* dest, unsigned input, unsigned height, unsigned width,
                      unsigned channels, unsigned oh, unsigned ow, unsigned kw, unsigned sh, unsigned sw,
                      unsigned ph, unsigned pw, unsigned pixel, unsigned lanes, unsigned start, unsigned count,
@@ -143,9 +152,11 @@ struct ImageBlock : BlockedProduct<Rows, Columns, 128, PackedRHS, RowInput>,
           const unsigned begin = pos < left ? smaller(size, left - pos) : 0;
           const unsigned ix = pos + begin - left;
           const unsigned valid = iy < height && ix < words ? smaller(size - begin, words - ix) : 0;
-          for (unsigned d = 0; d < begin; ++d) row[d] = 0;
+          if constexpr (Aligned) zero_aligned(row, begin);
+          else for (unsigned d = 0; d < begin; ++d) row[d] = 0;
           if (valid) io.read(base + (iy * words + ix) * 4, row + begin, valid * 4);
-          for (unsigned d = begin + valid; d < size; ++d) row[d] = 0;
+          if constexpr (Aligned) zero_aligned(row + begin + valid, size - begin - valid);
+          else for (unsigned d = begin + valid; d < size; ++d) row[d] = 0;
         }
         i += size;
       }

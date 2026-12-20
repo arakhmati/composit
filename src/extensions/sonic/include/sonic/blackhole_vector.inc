@@ -157,6 +157,81 @@ bh_normalize_affine\suffix:
     bh_vector_restore
     ret
 
+.ifdef SONIC_RESIDUAL_LOCAL
+# Local 4 KiB pages. a0 and a1 point at the operands and a2 at
+# the output. Use 64 Dst rows per operand and record a single
+# 64-element add + ReLU group for all pages owned by this worker.
+.global bh_residual_local
+.type bh_residual_local, @function
+bh_residual_local:
+    li t0, 0xffef0000
+    li t1, 0xffe00000
+    bh_cfg 73, 0x13
+    bh_vector_setup
+    .irp ptr, a0, a1, a2
+        srli \ptr, \ptr, 4
+        addi \ptr, \ptr, -1
+    .endr
+    li a4, 1
+    la a5, .Lresidual_replayed
+    la a6, .Lresidual_packed
+    .ttinsn (0x5e200000 | ((1024 - 1) << 10))
+    li t6, 64
+.Lresidual_page:
+    li t3, 1024
+    bgeu a3, t3, .Lresidual_unpack
+    # Final partial page. Two instructions per count and one
+    # REPLAY and PACR per 64 elements, as in the vector kernel.
+    la t3, .Lresidual_unpack
+    srli t6, a3, 3
+    sub t3, t3, t6
+    srli t6, t6, 1
+    jr t3
+    .irp count, 960, 896, 832, 768, 704, 640, 576, 512, 448, 384, 320, 256, 192, 128, 64
+        .ttinsn (0x5e200000 | ((\count - 1) << 10))
+        j .Lresidual_unpack
+    .endr
+.Lresidual_unpack:
+    bh_cfg 84, 0x00400040
+    sw a0, 304(t0)
+    sw a2, 276(t0)
+    bh_vector_unpack
+    bh_wait 2
+    bh_cfg 84, (68 * 16)
+    sw a1, 304(t0)
+    bh_vector_unpack
+    bh_vector_wait_unpack
+    sub t4, a5, t6
+    sub t5, a6, t6
+    beqz a4, .Lresidual_repeat
+    bh_vector_residual
+    li a4, 0
+    addi t4, t4, 4          # Recording executed the first group
+.Lresidual_repeat:
+    jr t4
+    .rept 16
+        bh_repeat_residual
+    .endr
+.Lresidual_replayed:
+    bh_vector_wait_math
+    jr t5
+    bh_epilogue_pack
+.Lresidual_packed:
+    bh_wait 8
+    bh_epilogue_next
+    addi a0, a0, 256
+    addi a1, a1, 256
+    addi a2, a2, 256
+    addi a3, a3, -1024
+    bgtz a3, .Lresidual_page
+    bh_vector_end_relu
+    bh_cfg 84, 0x00400040
+    bh_cfg 73, 3
+    bh_vector_restore
+    ret
+.size bh_residual_local, .-bh_residual_local
+.endif
+
 .ifdef SONIC_EPILOGUE
 # a0 = sums, a1 = four packed parameter vectors, a2 = nc (16..128),
 # a3 = ReLU, a4 = strips, a5 = parameter pitch in words. Reserve 64 Dst

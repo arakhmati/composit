@@ -2,6 +2,19 @@
 
 namespace sonic::blackhole {
 
+// Workers in one team cover the entire spatial extent of one
+// contiguous range of output channels. Teams differ by at most one
+// worker. The compiler and both sides of the multicast use the same cuts.
+struct ChannelTeam {
+  unsigned id, first, end;
+  static constexpr unsigned boundary(unsigned team, unsigned workers, unsigned teams) {
+    return (team * workers + teams - 1) / teams;
+  }
+  constexpr ChannelTeam(unsigned worker, unsigned workers, unsigned teams)
+      : id(worker * teams / workers), first(boundary(id, workers, teams)),
+        end(boundary(id + 1, workers, teams)) {}
+};
+
 // Host and device share the bank geometry. A read may cross one 4 KiB
 // page per segment. Never wrap an eight-bit outstanding request count.
 struct StreamLayout {
@@ -9,6 +22,10 @@ struct StreamLayout {
   // doubles as two 64x128 panels for the pipelined fallback.
   static constexpr unsigned output_tiles = 208;
   static constexpr unsigned rows = 64, columns = 128, depth = 128;
+  // A 64 KiB activation bank holds up to 128 rows of one K slice.
+  // Limit each row to one page, or 64 groups of 16 FP32 words in
+  // the unpacker's eight-bit stride field.
+  static constexpr unsigned lhs_words = 16384, max_pitch = 1024;
 
   static constexpr bool fits(unsigned block_rows, unsigned row_words, unsigned kh, unsigned pitch) {
     // An aligned segment contains at least 16 words. If every kernel
@@ -22,7 +39,8 @@ struct StreamLayout {
   // boundary, except when one group covers the entire kernel.
   static constexpr unsigned input_pitch(unsigned block_rows, unsigned channels, unsigned kh, unsigned kw) {
     const unsigned row_words = kw * channels, k = kh * row_words;
-    const unsigned limit = rows / block_rows * depth;
+    const unsigned available = lhs_words / (block_rows * depth) * depth;
+    const unsigned limit = available < max_pitch ? available : max_pitch;
     const unsigned pitch = k < limit ? k : limit;
     return fits(block_rows, row_words, kh, pitch) ? pitch : depth;
   }
