@@ -67,10 +67,11 @@ def test_flash_teams_require_complete_query_bands(tmp_path):
     assert op["chips"] == 32 and op["value_workers"] == 0
 
 
-@pytest.mark.parametrize("firmware,barrier", [(0, 768), (100, 1280)])
+@pytest.mark.parametrize("firmware,barrier", [(0, 1536), (100, 2560)])
 def test_flash_teams_charge_block_barriers(tmp_path, firmware, barrier):
-    # A higher barrier cost should keep the same 32-chip sharding
-    # but select independent eight-query strips within each rank.
+    # The 130-worker tree now has two levels instead of four. Double
+    # the per-level cost to keep the same high total barrier cost and
+    # favor independent eight-query strips within each of the 32 ranks.
     run = _compile(tmp_path, _attention(), sync_cycles=barrier, firmware_percent=firmware)
     (op,) = run.plan["performance"]["operations"]
     assert op["chips"] == 32 and op["alternatives"] > 1

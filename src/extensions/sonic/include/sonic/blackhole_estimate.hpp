@@ -19,7 +19,7 @@ struct Estimate : Cost {
   Count loop_cycles{}, first_page_bytes{};
   Count shared_read_bytes{}, streaming_wait{};
   Count replay_words{};
-  bool stream{};
+  bool stream{}, defer_stores{};
   Count padding_tiles{};  // Zero-filled 8x16 blocks, no matrix multiply.
   Count local_bytes{};  // Worker-to-worker SRAM reads and writes.
   Count idle_mma_slots{};
@@ -409,7 +409,17 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
       const auto input = plus(transfer, times(loads, address_cost));
       const auto math = plus(issue, packing);
       const auto output = plus(times(visits, 8 * 180), times(round_up_div(reads.blocks, workers), 1024));
-      const auto longest = std::max({input, math, output});
+      // A worker can keep its entire interval of padded results
+      // locally until all readers finish. With a resident filter
+      // there is less read contention and BRISC can overlap stores.
+      if (!e.replica_bytes && peak <= StreamLayout::output_tiles) {
+        e.defer_stores = true;
+        e.sync_events += 2 * firmware::barrier_levels(workers);
+      }
+      // Deferred writes follow a grid barrier and cannot overlap
+      // the earlier loads or matrix work.
+      const auto longest = e.defer_stores ? plus(std::max(input, math), output)
+                                          : std::max({input, math, output});
       const auto extra = plus(plus(input, math), output) - longest;
       const auto panels = times(slices, round_up_div(reads.blocks, workers));
       e.loop_cycles = plus(plus(4000, longest), round_up_div(extra, panels));

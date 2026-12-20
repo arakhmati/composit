@@ -20,6 +20,7 @@ struct alignas(64) ConvStream : StreamLayout {
     unsigned mean, inverse, gain, bias, relu, input, weight, output;
     unsigned batch, h, w, channels, oh, ow, oc, kh, kw, sh, sw, ph, pw;
     unsigned block_rows, block_columns;
+    unsigned defer_stores, cut_strips;
     Image::Divisors divisors{oh, ow, kw * channels};
     unsigned input_pitch = StreamLayout::input_pitch(block_rows, channels, kh, kw);
   };
@@ -46,9 +47,9 @@ struct alignas(64) ConvStream : StreamLayout {
   struct alignas(64) Operands {
     float lhs[rows * depth], rhs[columns * depth];
   } inputs[2];
-  struct alignas(64) Result {
-    float sums[rows * columns], norm[columns * 4];
-  } outputs[2];
+  alignas(64) float sums[output_tiles * 128];
+  alignas(64) float norm[2][columns * 4];
+  static_assert(output_tiles * 128 >= 2 * rows * columns);
 
   // Each issuing hart owns a different NoC0 command buffer and transaction
   // ID. The address planner guarantees aligned SRAM for both endpoints.
@@ -98,7 +99,7 @@ struct alignas(64) ConvStream : StreamLayout {
   template <class Visit>
   void blocks(const Visit& visit) {
     Image::visit_blocks(shape->batch * shape->oh * shape->ow, shape->oc, shape->block_rows, shape->block_columns,
-                        index, workers, visit);
+                        index, workers, visit, shape->cut_strips);
   }
 
   void gather() {
@@ -134,13 +135,14 @@ struct alignas(64) ConvStream : StreamLayout {
   template <unsigned Pipe>
   void compute() {
     const auto& s = *shape;
-    unsigned seq = 0, group = 0, block = 0;
+    unsigned seq = 0, group = 0, block = 0, cursor = 0;
     const unsigned k = s.kh * s.kw * s.channels;
     blocks([&](unsigned, unsigned col, unsigned nr, unsigned nc) {
-      auto& result = outputs[block & 1];
       if constexpr (Pipe == 2)
-        if (block >= 2) stored.wait(block - 1);
+        if (!s.defer_stores && block >= 2) stored.wait(block - 1);
       const unsigned strips = (nr + 7) / 8;
+      auto* result = sums + (s.defer_stores ? cursor : (block & 1) * rows * columns);
+      cursor += strips * 8 * nc;
       unsigned offset = 0;
       for (unsigned start = 0; start < k; start += depth) {
         const unsigned tiles = Image::smaller(depth, k - start) / 16;
@@ -160,7 +162,7 @@ struct alignas(64) ConvStream : StreamLayout {
           bh_split_math(tiles, nc, strips);
           DeviceIO::mma(strips * (nc / 16) * tiles);
         } else {
-          bh_split_pack(result.sums, start != 0, nc, strips);
+          bh_split_pack(result, start != 0, nc, strips);
         }
       }
       // BatchNorm needs both the packer and the destination registers.
@@ -169,8 +171,8 @@ struct alignas(64) ConvStream : StreamLayout {
       if constexpr (Pipe == 0) {
         computed.wait(block);
         packed.wait(block);
-        const float* params = local ? inputs[0].rhs + col : result.norm;
-        bh_conv_epilogue(result.sums, params, nc, s.relu, strips, local ? s.oc : nc);
+        const float* params = local ? inputs[0].rhs + col : norm[(block - 1) & 1];
+        bh_conv_epilogue(result, params, nc, s.relu, strips, local ? s.oc : nc);
         normalized.publish(block);
       } else {
         (Pipe == 1 ? computed : packed).publish(block);
@@ -190,7 +192,7 @@ struct alignas(64) ConvStream : StreamLayout {
   }
 
   template <class IO>
-  void run(IO& io, const Geometry& job, unsigned worker, unsigned count) {
+  void run(IO& io, const Geometry& job, unsigned worker, unsigned count, grid::Grid& grid) {
     shape = &job;
     index = worker;
     workers = count;
@@ -217,25 +219,29 @@ struct alignas(64) ConvStream : StreamLayout {
     harts::start();
     unsigned block = 0, seq = 0;
     const unsigned k = job.kh * job.kw * job.channels;
-    // Keep a completed block in the other output slot until its successor
-    // is underway. The packer cannot wrap to it until the write drains.
-    unsigned prev_row = 0, prev_col = 0, prev_nr = 0, prev_nc = 0;
-    auto store = [&] {
-      if (!block) return;
-      normalized.wait(block);
-      auto* sums = outputs[(block - 1) & 1].sums;
-      const unsigned out = job.output + (prev_row * job.oc + prev_col) * 4;
-      if (prev_nc == job.oc) port.copy<true>(out, sums, prev_nr * prev_nc * 4);
-      else for (unsigned r = 0; r < prev_nr; ++r)
-        port.copy<true>(out + r * job.oc * 4, sums + r * prev_nc, prev_nc * 4);
+    auto store = [&](const float* data, unsigned row, unsigned col, unsigned nr, unsigned nc) {
+      const unsigned out = job.output + (row * job.oc + col) * 4;
+      if (nc == job.oc) port.copy<true>(out, data, nr * nc * 4);
+      else for (unsigned r = 0; r < nr; ++r)
+        port.copy<true>(out + r * job.oc * 4, data + r * nc, nc * 4);
       port.drain();
+    };
+    // When all outputs don't fit, release each slot after the next
+    // block starts and the previous write drains.
+    unsigned prev_row = 0, prev_col = 0, prev_nr = 0, prev_nc = 0;
+    auto store_previous = [&] {
+      if (job.defer_stores || !block) return;
+      normalized.wait(block);
+      store(sums + ((block - 1) & 1) * rows * columns, prev_row, prev_col, prev_nr, prev_nc);
       stored.publish(block);
     };
     blocks([&](unsigned row, unsigned col, unsigned nr, unsigned nc) {
       if (local) {
-        store();
+        store_previous();
       } else {
-        ConvEpilogue{outputs[block & 1].norm}.load(port, job.mean, job.inverse, job.gain, job.bias, col, nc);
+        // Deferred results never wrap, but the two parameter banks do.
+        if (job.defer_stores && block >= 2) normalized.wait(block - 1);
+        ConvEpilogue{norm[block & 1]}.load(port, job.mean, job.inverse, job.gain, job.bias, col, nc);
         for (unsigned start = 0; start < k; start += depth) {
           if (seq >= 2) consumed.wait(seq - 1);
           auto* rhs = inputs[seq & 1].rhs;
@@ -244,7 +250,7 @@ struct alignas(64) ConvStream : StreamLayout {
             port.read(job.weight + ((col + j) * k + start * 16) * 4, rhs + j * depth, count * 64);
           port.drain();
           filters.publish(++seq);
-          if (start == 0) store();
+          if (start == 0) store_previous();
         }
       }
       ++block;
@@ -253,9 +259,18 @@ struct alignas(64) ConvStream : StreamLayout {
       prev_nr = nr;
       prev_nc = nc;
     });
-    store();
+    store_previous();
     for (auto& signal : finished) signal.wait(1);
     harts::stop();
+    if (job.defer_stores) {
+      // All workers finish reading before the stores compete for NoC bandwidth.
+      grid.barrier();
+      unsigned cursor = 0;
+      blocks([&](unsigned row, unsigned col, unsigned nr, unsigned nc) {
+        store(sums + cursor, row, col, nr, nc);
+        cursor += ((nr + 7) / 8) * 8 * nc;
+      });
+    }
   }
 };
 

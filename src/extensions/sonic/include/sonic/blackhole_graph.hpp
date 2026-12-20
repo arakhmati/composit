@@ -27,6 +27,8 @@ struct Action {
   int load_before{-1};
   unsigned blocking{};  // Index into the product kernel block shapes.
   bool packed_rhs{}, row_input{}, broadcast_lhs{}, stream{};
+  bool defer_stores{};
+  unsigned cut_strips{1};
   unsigned bias_columns{};
   bool layer_norm{}, channel_chain{}, residual_relu{}, sfpu{};
   unsigned band_bytes{};  // Rank-relative SRAM origin for distributed intermediates.

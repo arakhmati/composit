@@ -109,3 +109,30 @@ def test_streamed_replica_norm(tmp_path, size, depth, channels):
     if os.getenv("TT_METAL_SIMULATOR"):
         expected = compile_graph("reference", False)()
         np.testing.assert_array_equal(run().view(np.uint32), expected.view(np.uint32))
+
+
+@pytest.mark.parametrize("batch", [8, 9])
+def test_streamed_store_budget(tmp_path, batch):
+    # The stride-2 projection of a 56x56 feature map. At batch 8
+    # every worker can finish reading before the first output store.
+    # Batch 9 needs more than the 208-tile bank even with balanced cuts.
+    rng = np.random.default_rng(547)
+
+    def tensor(*shape):
+        return cnp.asarray(rng.standard_normal(shape, dtype=np.float32))
+
+    x = cnp.nn.convolution(tensor(batch, 56, 56, 256), tensor(512, 1, 1, 256), strides=(2, 2), channels_last=True)
+    y = batch_norm(x, tensor(512), cnp.asarray(rng.random(512, dtype=np.float32)), tensor(512), tensor(512))
+    z = cnp.nn.convolution(y, tensor(16, 1, 1, 512), channels_last=True)
+    run = mosaic.compile(z, output_path=tmp_path, backend="sonic", target="galaxy", autotune=True)
+    (op,) = (o for o in run.plan["performance"]["operations"] if o.get("conv_norm"))
+    assert op["riscv_cores_per_worker"] == 5 and op["workers"] == 130
+    assert op["mma"] == batch * 98 * 32 * 16
+    if batch == 8:
+        assert op["defer_stores"] and op["cut_strips"] > 1
+        cut = op["cut_strips"]
+        assert 8 * 98 % cut == 0
+        assert op["max_mma_per_core"] == ((8 * 98 * 32 // cut + 129) // 130) * cut * 16 <= 208 * 16
+    else:
+        assert not op.get("defer_stores")
+        assert op["max_mma_per_core"] > 208 * 16

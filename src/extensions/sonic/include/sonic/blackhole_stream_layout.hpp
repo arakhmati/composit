@@ -5,6 +5,9 @@ namespace sonic::blackhole {
 // Host and device share the bank geometry. A read may cross one 4 KiB
 // page per segment. Never wrap an eight-bit outstanding request count.
 struct StreamLayout {
+  // A 104 KiB result bank holds 208 complete 8x16 outputs. It
+  // doubles as two 64x128 panels for the pipelined fallback.
+  static constexpr unsigned output_tiles = 208;
   static constexpr unsigned rows = 64, columns = 128, depth = 128;
 
   static constexpr bool fits(unsigned block_rows, unsigned row_words, unsigned kh, unsigned pitch) {

@@ -215,8 +215,8 @@ class Emitter {
       for (auto d : source.shape) code << "," << d;
       for (int j = 1; j < 4; ++j) code << "," << shape[j];
       for (auto d : {node.kh, node.kw, node.sh, node.sw, node.ph, node.pw}) code << "," << d;
-      code << "," << block.rows << "," << block.columns << "};\n"
-           << "work.stream.run(io,convolution_" << i << ",index," << task.workers << ");\n";
+      code << "," << block.rows << "," << block.columns << "," << task.defer_stores << "," << task.cut_strips << "};\n"
+           << "work.stream.run(io,convolution_" << i << ",index," << task.workers << ",state.grid);\n";
       return;
     }
     if (node.kind == Op::matmul) return project(i, shape);

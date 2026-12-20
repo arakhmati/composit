@@ -497,8 +497,7 @@ The planner can reduce data movement and divide work across cores in several way
   and TRISC2 packs results. TRISC0 applies the SFPU epilogue after the
   matrix and pack queues drain. The compiler emits the geometry and
   indexing reciprocals into the same firmware image as the other layers.
-  `buffer_slots=2` selects two operand slots and two result slots in
-  the kernel scratch union. Sequence numbers protect slot reuse and
+  `buffer_slots=2` selects two operand slots in the kernel scratch union. Sequence numbers protect slot reuse and
   hardware semaphores protect the destination registers.
   Each 128-word depth slice runs one call per TRISC for the entire block.
   Up to eight strips reuse a single filter unpack at each depth step.
@@ -514,6 +513,19 @@ The planner can reduce data movement and divide work across cores in several way
   layers with 4,096 or more output channels the parameter stride cannot
   fit the unpacker, so the compiler stages individual panels instead.
   Sharded, spilled and unsupported blocks retain the regular kernel.
+* The stream reserves 104 KiB of result scratch per worker. With
+  `defer_stores=true`, the worker appends each block to that scratch,
+  including padding to a whole eight-row strip. The grid finishes
+  all operand reads before BRISC writes the completed blocks to
+  shared SRAM. This avoids contention between readers and writers.
+  The compiler only uses this schedule when the busiest worker
+  needs at most 208 tiles of 8×16 FP32 values and filters are staged.
+  Otherwise two 64×128 slots in the same scratch overlap calculation
+  and stores. Normalization parameters have separate double buffers.
+  For eligible layers the planner tries aligning worker boundaries to
+  a complete column of strips. `cut_strips` is the number of tiles in
+  one unit of work. An aligned cut can save repeated operand reads,
+  at the cost of assigning extra tiles to the busiest worker.
 * The [SFPU max-pool kernel](../../src/extensions/sonic/include/sonic/blackhole_image.hpp)
   combines four neighboring outputs (`pool_strip_pixels=4`) for a
   64-channel 3×3 window with stride 2 and padding 1. It reads up to nine
@@ -612,7 +624,9 @@ or runtime profiling step is required.
   must also zero all its missing rows before the next barrier.
   For the five-processor schedule the model takes the longest of
   input, compute and output work, then adds startup and drain costs.
-  This assumes steady overlap between panels. Count multicast traffic
+  With deferred stores only the inputs and compute can overlap.
+  The estimate adds a grid barrier and the output cost in full.
+  Count multicast traffic
   once per destination when comparing delivered NoC bytes.
 * When each chip receives a single eight-row strip of a matrix, its
   column workers read the same rows. The estimate charges the queue at

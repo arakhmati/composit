@@ -168,8 +168,30 @@ struct Candidate {
             }
           }
         }
+        // Revisit the selected stream with cuts aligned to complete
+        // columns. Charge the actual peak tile count, including extra
+        // work on the busiest worker, against the reduced panel reads.
+        if (winner.defer_stores) {
+          auto work = choices.teams[0].work;
+          const auto height = blocking::block(a.blocking, true).rows / 8;
+          const auto peak = round_up_div(work.peak, height) * height;
+          if (height > 1 && work.strips % height == 0 && work.peak % height != 0 &&
+              peak <= StreamLayout::output_tiles && work.strips * work.nt >= work.workers * height) {
+            work.peak = peak;
+            const auto reads = blocking::reads(work.rows, work.k, work.n, work.workers, true, a.blocking, {}, height);
+            auto aligned = initial;
+            product_cost(aligned, plan, i, work, reads, a.blocking, true);
+            aligned.finish(t, work.workers, chips, rates);
+            if (aligned.defer_stores && aligned.estimated_cycles < winner.estimated_cycles) {
+              winner = aligned;
+              a.cut_strips = height;
+            }
+            ++trials;
+          }
+        }
         winner.alternatives = trials;
       }
+      a.defer_stores = winner.defer_stores;
       a.stream = winner.stream;
       if (winner.replica_bytes) {
         a.replica_bytes = winner.replica_bytes;
@@ -318,6 +340,7 @@ struct Search {
         const auto block = blocking::block(a.blocking, true);
         const auto pitch = StreamLayout::input_pitch(block.rows, plan.width(a.args[0]), image.kh, image.kw);
         out << ",\"riscv_cores_per_worker\":5,\"buffer_slots\":2,\"activation_pitch\":" << pitch;
+        if (a.defer_stores) out << ",\"defer_stores\":true,\"cut_strips\":" << a.cut_strips;
         if (a.replica_bytes) out << ",\"resident_norm_bytes\":" << 16 * plan.width(i);
       }
       if (a.replica_bytes) out << ",\"filter_replica_bytes\":" << a.replica_bytes;

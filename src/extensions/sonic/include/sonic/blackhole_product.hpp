@@ -58,7 +58,7 @@ struct alignas(64) BlockedProduct {
 
   template <class Visit>
   static void visit_blocks(unsigned m, unsigned n, unsigned rows, unsigned columns,
-                           unsigned index, unsigned cores, const Visit& block) {
+                           unsigned index, unsigned cores, const Visit& block, unsigned cut_strips = 1) {
     if (cores == 1 && index == 0) {
       for (unsigned row = 0; row < m; row += rows)
         for (unsigned col = 0; col < n; col += columns)
@@ -70,7 +70,11 @@ struct alignas(64) BlockedProduct {
     // column first so whole columns reuse their RHS panels. Only the ends
     // of a worker's interval can cut a column short.
     const unsigned mt = (m + 7) / 8, nt = (n + 15) / 16, band = rows / 8 * nt;
-    auto [next, end] = split(mt * nt, index, cores);
+    // Aligned streams divide only complete bands of columns. The
+    // planner requires the strip count to be divisible by cut_strips.
+    auto [next, end] = split(mt / cut_strips * nt, index, cores);
+    next *= cut_strips;
+    end *= cut_strips;
     while (next < end) {
       const unsigned top = next / band * (rows / 8);
       const unsigned height = smaller(rows / 8, mt - top);

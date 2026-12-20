@@ -146,14 +146,15 @@ struct Reads {
 // SRAM or DRAM. For convolution, m counts pixels and k includes the taps
 // of the implicit patch (including any zero padding).
 constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool convolution, unsigned index,
-                      WindowLayout layout = {}) {
+                      WindowLayout layout = {}, unsigned cut_strips = 1) {
   using U = std::uint64_t;
   if (!m || !n || !workers) return {};
   const auto b = block(index, convolution);
   const U mt = (U(m) + 7) / 8, nt = (U(n) + 15) / 16;
   const U height = std::min<U>(mt, b.rows / 8), width = b.columns / 16;
-  const U active = std::min<U>(workers, mt * nt);
-  const U share = mt * nt / active, extra = mt * nt % active;
+  const U units = mt / cut_strips * nt;
+  const U active = std::min<U>(workers, units);
+  const U share = units / active, extra = units % active;
   const U pitch = U(k) * sizeof(float);
   WindowTraffic windows;
   const bool cached = layout.channels && patch_fits(index, true, layout.channels);
@@ -178,7 +179,7 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
   WindowTraffic current;
   for (U i = 0; i + 1 < active; ++i) {
     const U previous = cut;
-    cut += share + (i < extra);
+    cut += (share + (i < extra)) * cut_strips;
     const U pos = cut % band;
     if (!pos) continue;
     const U start = cut - pos, pixels = start == last ? tail : b.rows;
