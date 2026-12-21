@@ -79,7 +79,7 @@ def test_streamed_conv_norm_tail(tmp_path):
             assert totals[key] == list(p[key])
 
 
-@pytest.mark.parametrize("size,depth,channels", [(113, 64, 144), (49, 16, 4096)])
+@pytest.mark.parametrize("size,depth,channels", [(113, 64, 144), (49, 16, 4096), (79, 512, 128)])
 def test_streamed_replica_norm(tmp_path, size, depth, channels):
     # Multiple column blocks plus a short tail. Read each of four full
     # parameter vectors once even when the last block has a different pitch.
@@ -104,10 +104,18 @@ def test_streamed_replica_norm(tmp_path, size, depth, channels):
         assert "filter_replica_bytes" not in op and "resident_norm_bytes" not in op
         return
     assert op["riscv_cores_per_worker"] == 5
-    assert op["filter_replica_bytes"] == channels * 64 * 4
+    assert op["filter_replica_bytes"] == channels * depth * 4
     assert op["resident_norm_bytes"] == channels * 4 * 4
-    assert op["activation_pitch"] == 64
-    assert channels % op["block"][1]
+    assert op["activation_pitch"] == depth
+    if channels == 128:
+        # A complete output strip stays on one worker, even on the
+        # final partial strip. The busiest worker owns one extra strip.
+        strips = (size * size + 7) // 8
+        peak = (strips + op["workers"] - 1) // op["workers"]
+        assert op["whole_strips"] and op["block"] == [32, channels, 128]
+        assert op["max_mma_per_core"] == peak * (channels // 16) * (depth // 16)
+    else:
+        assert channels % op["block"][1]
     if os.getenv("TT_METAL_SIMULATOR"):
         expected = compile_graph("reference", False)()
         np.testing.assert_array_equal(run().view(np.uint32), expected.view(np.uint32))

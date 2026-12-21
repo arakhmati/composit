@@ -18,6 +18,10 @@ struct ChannelTeam {
 // Host and device share the bank geometry. A read may cross one 4 KiB
 // page per segment. Never wrap an eight-bit outstanding request count.
 struct StreamLayout {
+  // A spatial cut partitions strips before visiting output columns.
+  // Ordinary cut sizes are at most rows / 8. Zero selects rectangles.
+  static constexpr unsigned spatial_cut = ~0u;
+
   // Small full replicas concentrate all readers on a handful of SRAM
   // owners. Divide these reads across groups of ten adjacent workers.
   static constexpr unsigned replica_group(unsigned workers, unsigned teams, unsigned bytes) {

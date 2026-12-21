@@ -70,7 +70,7 @@ struct alignas(64) ConvStream : StreamLayout {
       visit(first_row, first_col, end_row - first_row, team_channels);
       return;
     }
-    if (shape->retain_words || shape->consume_words) {
+    if (shape->retain_words || shape->consume_words || shape->cut_strips == spatial_cut) {
       // Keep complete eight-pixel strips on the same worker in both
       // convolutions, regardless of each stream's block dimensions.
       for (unsigned row = first_row; row < end_row; row += shape->block_rows)
@@ -214,7 +214,11 @@ struct alignas(64) ConvStream : StreamLayout {
           activations.publish(++seq);
           continue;
         }
-        if (s.shift && (s.vertical || s.staged || seq % 3)) released.wait(seq);
+        // The staged stride-two center reads only odd pixels. The
+        // right tap repairs even pixels and reuses the left tap's
+        // transaction ID, so it only needs the left reader to finish.
+        if (s.staged && seq % 3 == 2) released.wait(seq - 1);
+        else if (s.shift && (s.vertical || s.staged || seq % 3)) released.wait(seq);
         else if (seq >= 2) released.wait(seq - 1);
         port.select(lhs_id(seq));
         auto* lhs = activation(seq);
@@ -363,7 +367,7 @@ struct alignas(64) ConvStream : StreamLayout {
       end_row = Image::smaller(pixels, rows.last * 8);
       first_col = columns.first * 16;
       team_channels = (columns.last - columns.first) * 16;
-    } else if (job.channel_teams > 1 || job.retain_words || job.consume_words) {
+    } else if (job.channel_teams > 1 || job.retain_words || job.consume_words || job.cut_strips == spatial_cut) {
       const ChannelTeam team(index, count, job.channel_teams);
       team_channels /= job.channel_teams;
       first_col = team.id * team_channels;

@@ -570,9 +570,15 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
       // A full contiguous depth panel also needs only one read per
       // 8x128 page, plus at most one boundary fragment per block.
       const bool panel = dense && teams > 1 && k == StreamLayout::depth;
-      const auto commands = panel ? plus(gathers, loads)
+      // A full output panel with a resident filter can gather a dense
+      // contraction directly. An 8x128 page needs a single read and
+      // each new block may add one split boundary.
+      const bool contraction = dense && replicated && group == k && k > n &&
+                               n == StreamLayout::columns && k % StreamLayout::depth == 0;
+      const auto commands = contraction ? plus(times(gathers, k / StreamLayout::depth), loads)
+                                  : panel ? plus(gathers, loads)
                                   : pages && p.actions[a.args[0]].address % p.stripe ? times(loads, 2) : loads;
-      const auto input = plus(pages || panel ? 0 : transfer, a.consume_words ? 0 : times(commands, address_cost));
+      const auto input = plus(pages || panel || contraction ? 0 : transfer, a.consume_words ? 0 : times(commands, address_cost));
       // Stream setup and normalization counts already include issue
       // costs. The serial panel kernel's packing loop is absent.
       const auto math = plus(split.cycles, words);

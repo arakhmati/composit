@@ -210,6 +210,25 @@ struct Candidate {
                            work.n >= 2 * StreamLayout::columns && work.n % StreamLayout::columns == 0;
         if (((winner.stream || cached) && !winner.replica_bytes) || panel)
           trials += try_channel_teams(winner, initial, plan, i, choices.teams[0].work, t, rates);
+        // A replicated pointwise contraction can keep every output
+        // panel together. Four strips share a filter unpack while
+        // leaving room for the complete reduction in each input bank.
+        if (winner.stream && winner.replica_bytes && a.channel_teams == 1 &&
+            work.n == StreamLayout::columns && work.k > work.n && work.k % StreamLayout::depth == 0 &&
+            work.strips >= 4 * work.workers && plan.kernel(i).kh == 1 && plan.kernel(i).kw == 1) {
+          constexpr unsigned index = 8;
+          static_assert(blocking::block(index, true).rows == 32 &&
+                        blocking::block(index, true).columns == StreamLayout::columns);
+          auto trial = initial;
+          strip_cost(trial, plan, i, index, rates);
+          ++trials;
+          if (trial.stream && trial.replica_bytes == winner.replica_bytes &&
+              trial.estimated_cycles < winner.estimated_cycles) {
+            a.blocking = index;
+            a.cut_strips = StreamLayout::spatial_cut;
+            winner = trial;
+          }
+        }
         winner.alternatives = trials;
       }
       // The input's DRAM range has graph lifetime. Drop the private
@@ -452,6 +471,7 @@ struct Search {
             << "],\"filter\":[" << StreamLayout::rhs_id(0) << "," << StreamLayout::rhs_id(1)
             << "],\"output\":[" << StreamLayout::out_id(0) << "," << StreamLayout::out_id(1) << "]}";
         if (a.defer_stores) out << ",\"defer_stores\":true,\"cut_strips\":" << a.cut_strips;
+        if (a.cut_strips == StreamLayout::spatial_cut) out << ",\"whole_strips\":true";
         if (!a.cut_strips) out << ",\"worker_bands\":" << round_up_div(plan.volumes[i] / plan.width(i), block.rows);
         if (a.replica_bytes) out << ",\"resident_norm_bytes\":" << 16 * (plan.width(i) / a.channel_teams);
         if (a.channel_teams > 1) out << ",\"channel_teams\":" << a.channel_teams;
