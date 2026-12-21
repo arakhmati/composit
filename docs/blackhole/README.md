@@ -572,7 +572,7 @@ The planner can reduce data movement and divide work across cores in several way
   matrix and pack queues drain. The compiler emits the geometry and
   indexing reciprocals into the same firmware image as the other layers.
   Consecutive stream convolutions share a single launch of the four
-  helper processors. BRISC initializes the destination semaphore once,
+  helper processors. BRISC initializes both Dst semaphores once,
   publishes each job with a new sequence number, and waits for all four
   acknowledgments before reusing the scratch. Before any ordinary
   kernel runs, BRISC resets the helpers to reclaim the Tensix queues.
@@ -585,16 +585,19 @@ The planner can reduce data movement and divide work across cores in several way
   overwriting its result slot. BRISC drains both output IDs before
   returning. Hardware semaphores protect the destination registers.
   Each 128-word depth slice runs one call per TRISC for the entire block.
-  Up to eight strips reuse a single filter unpack at each depth step.
-  The unpacker puts all active rows in one SrcB bank. The matrix pipe
-  runs each selected TF32 fidelity phase across every eight-row
-  strip before revisiting a destination. With six or more strips this
-  hides the [five-cycle Blackhole destination hazard](https://github.com/tenstorrent/tt-isa-documentation/blob/83f27dc43260e51753bfe8e69b7e61997218fe3c/TensixTile/TensixCoprocessor/Dst.md#blackhole).
-  Each accumulator receives the selected phases in order. The final
-  instruction releases both source banks. Short panels replay a suffix
-  of the same instruction sequence.
-  One semaphore exchange hands all the rows of a 16-column panel to the
-  packer. The order of depth accumulation stays the same.
+  The [matrix kernel](../../src/extensions/sonic/include/sonic/blackhole_split.inc)
+  records REPLAY sequences on the first slice. Nested hardware loops
+  (MOP) reuse them on later slices, including a shorter final slice.
+  Each group holds up to four 16×16 filter panels in SrcA and up to
+  eight 8×16 activation strips in SrcB. Both sources have two banks.
+  TRISC0 can refill one bank while TRISC1 reads the other.
+  TRISC1 walks every strip and panel before advancing TF32 fidelity.
+  Six or more independent output tiles in the group hide the
+  [five-cycle Blackhole destination hazard](https://github.com/tenstorrent/tt-isa-documentation/blob/83f27dc43260e51753bfe8e69b7e61997218fe3c/TensixTile/TensixCoprocessor/Dst.md#blackhole).
+  Each accumulator receives the same sequence of depth tiles and
+  fidelity phases. The last MVMUL of a depth tile releases both banks.
+  Each half of Dst holds up to 256 FP32 rows and has its own semaphore.
+  TRISC2 can pack one half while TRISC1 computes into the other.
   [Activation groups](../../src/extensions/sonic/include/sonic/blackhole_stream_layout.hpp)
   can span multiple slices. `activation_pitch` counts FP32 words per row
   in a 64 KiB input slot. A group holds up to 1,024 words per row.
@@ -757,6 +760,13 @@ or runtime profiling step is required.
   must also zero all its missing rows before the next barrier.
   For the five-processor schedule the model takes the longest of
   input, compute and output work, then adds startup and drain costs.
+  The compiler counts expanded instructions on each TRISC after worker
+  cuts and rounds the busiest queue's words per tile MMA up. For example,
+  one 32×128 by 128×128 block has 256 tile MMAs. At four phases,
+  TRISC0 issues 592 instructions for the operands and Z resets,
+  TRISC1 issues 1,024 MVMULs and TRISC2 issues 256 PACRs.
+  This gives `replay_words_per_mma=4`. Each of the 64 filter panels
+  needs 16 transfer beats, which sets a separate throughput floor.
   With deferred stores only the inputs and compute can overlap.
   The estimate adds a grid barrier and the output cost in full.
   For sustained streams (at least 1,024 tile MMAs per worker on average),

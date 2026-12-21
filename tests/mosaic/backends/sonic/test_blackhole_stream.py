@@ -48,7 +48,9 @@ def test_streamed_conv_norm_tail(tmp_path):
     for conv in (first, second):
         assert conv["conv_norm"] and conv["packed_rhs"] and conv["row_input"]
         assert conv["riscv_cores_per_worker"] == 5 and conv["buffer_slots"] == 2
-        assert conv["replay_words_per_mma"] == 11
+        # The three queues issue concurrently. These cuts share LHS
+        # rows over multiple panels, bounded below by four phases.
+        assert 4 <= conv["replay_words_per_mma"] < 10
         assert conv["workers"] == conv["grid_workers"] > 1
         assert conv["dram_write_bytes"] == 0
     for op, depth in ((first, 320), (second, 576)):
@@ -183,6 +185,19 @@ def test_streamed_channel_teams(tmp_path, pixels):
     assert tiles <= 208 and op["defer_stores"]
     assert op["max_mma_per_core"] == tiles * (depth // 16)
     assert op["mma"] == 196 * 16 * 64
+
+    # Count the actual panel groups independently, including unequal
+    # team sizes and partial strips. Each group issues one Z reset.
+    height = op["block"][0] // 8
+    groups = (width + 63) // 64
+    unpack = 0
+    for team in range(teams):
+        size = ((team + 1) * 130 + teams - 1) // teams - (team * 130 + teams - 1) // teams
+        for worker in range(size):
+            strips = 196 // size + (worker < 196 % size)
+            blocks = (strips + height - 1) // height
+            unpack += strips * 8 * groups + blocks * (width // 16 + groups)
+    assert op["replay_words_per_mma"] == max(4, (unpack + 196 * 16 - 1) // (196 * 16))
     if os.getenv("COMPOSIT_BLACKHOLE_X32_SIMULATOR"):
         profile = tmp_path / "profile.json"
         actual = run(profile_path=profile)

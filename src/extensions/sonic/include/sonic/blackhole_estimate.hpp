@@ -291,6 +291,36 @@ constexpr void stem_cost(Estimate& e, const auto& p, int i, const ProductWork& w
   e.loop_cycles = 2800 + peak * (40 * 64 + 2 * 320) + round_up_div(bytes * 5, 16);
 }
 
+// One stream dispatch covers up to four SrcA panels and one SrcB
+// strip sequence. Wider blocks run a second group against the same
+// L1 activation rows. Count the actual groups after partitioning.
+struct StreamIssue {
+  Count replay_words, cycles;
+};
+
+constexpr StreamIssue stream_issue(const blocking::Reads& reads, const ProductWork& work,
+                                   Count slices, unsigned phases) {
+  const Count groups = reads.blocks + reads.panels.wide_blocks;
+  const Count rows = times(8, reads.lhs_strips + reads.panels.wide_strips);
+  const Count tiles = times(work.strips, work.nt);
+  const Count mma = times(tiles, work.kt);
+  // TRISC0 issues one UNPACR per row or panel and a SETADCZW after
+  // both banks publish. TRISC1 and TRISC2 have independent queues.
+  const Count unpack = times(plus(plus(rows, reads.rhs_panels), groups), work.kt);
+  const Count pack = times(tiles, 8);  // Strided PACR rows per slice.
+  const auto expanded = std::max({unpack, times(mma, phases), times(pack, slices)});
+  // An RHS panel takes 16 beats even though only one UNPACR issues.
+  // Interleave it with SrcB rows and charge the slower of transfer
+  // and instruction issue. Include one fill and drain per block.
+  const Count rhs = times(16, reads.rhs_panels);
+  const auto service = std::max(expanded, times(rhs, work.kt));
+  const auto active = std::min<Count>(work.workers, tiles);
+  const auto peak = times(times(work.peak, work.kt), phases);
+  const auto pipeline = std::max(peak, round_up_div(service, active));
+  const auto edges = round_up_div(plus(std::max(rows, rhs), pack), active);
+  return {round_up_div(expanded, mma), plus(pipeline, edges)};
+}
+
 constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork& work,
                             const blocking::Reads& reads, unsigned block, bool row_input, unsigned phases,
                             unsigned teams = 1) {
@@ -421,7 +451,11 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     // A multi-column panel uses eight strided PACRs per tile instead
     // of two contiguous packs. The final write is already row major.
     const Count scatter = broadcast ? 0 : times(times(reads.joined_tiles, pieces), slices);
-    const Count setup = plus(times(calls, 23), times(scatter, 10));
+    // Stream TRISCs dispatch concurrently. Approximate the longest
+    // prologue and drain at 72 scalar instructions per slice, with
+    // the extra 48 for recording REPLAY only on the first slice.
+    const Count setup = e.stream ? plus(times(calls, 72), times(reads.blocks, 48))
+                                 : plus(times(calls, 23), times(scatter, 10));
     const Count tails = cached ? 0 : broadcast ? times(reads.lhs_strips, padded - k) : lhs_words - reads.lhs / 4;
     e.scalar_ops = plus(plus(setup, zeroes), times(plus(tails, rhs_words), pieces));
     if (a.convolution >= 0) {
@@ -481,11 +515,8 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     const auto gather = cached ? 0 : rgb ? times(peak, 8 * address_cost + 2 * 8 * 147)
                                           : times(times(pixels, segments), address_cost);
     if (e.stream) {
-      // TRISC0 unpacks eight rows and issues REPLAY per strip, plus
-      // filter and address updates shared across roughly three strips.
-      // TRISC1 issues up to four phases in parallel with that work.
-      // Fewer phases leave the unpack issue floor unchanged.
-      e.replay_words = 11;
+      const auto split = stream_issue(reads, work, slices, phases);
+      e.replay_words = split.replay_words;
       // Separate controllers handle inputs, Tensix issue and results.
       // Include a startup/drain charge and overlap successive panels.
       const auto groups = round_up_div(k, group);
@@ -506,7 +537,9 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
       const auto loads = dense && group == k ? round_up_div(reuse ? reads.input_blocks : reads.blocks, workers)
                                             : times(gathers * 8, std::max<Count>(groups, op.kh));
       const auto input = plus(transfer, a.consume_words ? 0 : times(loads, address_cost));
-      const auto math = plus(issue, packing);
+      // Stream setup and normalization counts already include issue
+      // costs. The serial panel kernel's packing loop is absent.
+      const auto math = plus(split.cycles, words);
       const auto output = a.retain_words ? 0 : plus(times(visits, 8 * 180), times(round_up_div(reads.blocks, workers), 1024));
       // A worker can keep its entire interval of padded results
       // locally until all readers finish. Channel teams read the same
