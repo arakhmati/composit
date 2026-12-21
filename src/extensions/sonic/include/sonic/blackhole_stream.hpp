@@ -261,9 +261,14 @@ struct alignas(64) ConvStream : StreamLayout {
       const unsigned strips = (nr + 7) / 8;
       auto* result = sums + (s.defer_stores ? cursor : (block & 1) * rows * columns);
       cursor += strips * 8 * nc;
+      // A local filter and one SrcA group preserve K order across
+      // slices. TRISC0 can feed the complete contiguous activation
+      // group. Math and pack keep the original FP32 reduction order.
+      // A tiled input changes row layout at each depth boundary.
+      const unsigned span = Pipe == 0 && local && !s.tiled_input && nc <= 64 ? s.input_pitch : depth;
       unsigned offset = 0;
-      for (unsigned start = 0; start < k; start += depth) {
-        const unsigned tiles = Image::smaller(depth, k - start) / 16;
+      for (unsigned start = 0; start < k; start += span) {
+        const unsigned tiles = Image::smaller(span, k - start) / 16;
         if constexpr (Pipe == 0) {
           if (s.input_pitch != k && !offset) {
             activations.wait(group + 1);
@@ -281,10 +286,10 @@ struct alignas(64) ConvStream : StreamLayout {
           // A single column tile never advances Z to another panel.
           // Its complete K can exceed the eight-bit stride field.
           const auto pitch = s.tiled_input ? depth : s.unpack_pitch;
-          bh_split_unpack(lhs, filter, tiles, pitch, nc, local && nc > 16 ? k : depth, strips, start / depth);
+          bh_split_unpack(lhs, filter, tiles, pitch, nc, local && nc > 16 ? k : span, strips, start / depth);
           if (!local) consumed.publish(++seq);
-          offset += depth;
-          if (s.input_pitch != k && (offset >= s.input_pitch || start + depth >= k)) {
+          offset += span;
+          if (s.input_pitch != k && (offset >= s.input_pitch || start + span >= k)) {
             released.publish(++group);
             offset = 0;
           }

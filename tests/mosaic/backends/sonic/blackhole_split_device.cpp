@@ -40,9 +40,13 @@ extern "C" [[noreturn]] void bh_worker(unsigned role) {
     panel(48, 1, 96, 112, 80, 8, 0);
     // Reuse the interleaved MOP across both groups, then change all strides.
     panel(0, 2, 96, 128, 80, 4, 64 * 112);
-    // The narrow block uses opposite Dst halves on its two slices.
-    panel(0, 1, 32, 32, 32, 1, 64 * 112 + 32 * 128);
-    panel(16, 1, 32, 32, 32, 1, 64 * 112 + 32 * 128);
+    // A single unpack MOP feeds two math slices in opposite Dst halves.
+    if (role == 0) {
+      bh_split_unpack(lhs, rhs, 2, 32, 32, 32, 1);
+    } else {
+      panel(0, 1, 32, 32, 32, 1, 64 * 112 + 32 * 128);
+      panel(16, 1, 32, 32, 32, 1, 64 * 112 + 32 * 128);
+    }
   }
   harts::fence();
   finished[role] = 1;
