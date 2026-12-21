@@ -45,12 +45,15 @@ struct StreamLayout {
   // each activation bank can borrow the following RHS slot for two
   // halo pixels. Channel rows must end on a reduction boundary.
   static constexpr bool shift_window(unsigned channels, unsigned kh, unsigned kw,
-                                     unsigned sh, unsigned sw, unsigned ph, unsigned pw) {
-    return kh == 3 && kw == 3 && ph == 1 && pw == 1 && sh == sw &&
-           (sw == 1 || sw == 2) && ((channels == 128 && sw == 1) || channels == 256 || channels == 512);
+                                     unsigned sh, unsigned sw, unsigned ph, unsigned pw, unsigned width) {
+    // A stride-two row loads both left and center. At 128 input
+    // channels, amortize these bursts over four output tiles.
+    if (kh != 3 || kw != 3 || ph != 1 || pw != 1 || sh != sw || (sw != 1 && sw != 2)) return false;
+    if (channels == 128) return sw == 1 || width == 64;
+    return channels == 256 || channels == 512;
   }
-  static constexpr bool shift_window(unsigned channels, const auto& op) {
-    return shift_window(channels, op.kh, op.kw, op.sh, op.sw, op.ph, op.pw);
+  static constexpr bool shift_window(unsigned channels, const auto& op, unsigned width) {
+    return shift_window(channels, op.kh, op.kw, op.sh, op.sw, op.ph, op.pw, width);
   }
 
   // Deep stride-two filters can use both operand banks for one

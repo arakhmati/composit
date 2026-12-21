@@ -348,7 +348,7 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     for (int input : a.args)
       if (input < 0 || p.actions[input].address < p.local) e.stream = false;
   }
-  const bool shift = e.stream && teams > 1 && StreamLayout::shift_window(p.width(a.args[0]), op);
+  const bool shift = e.stream && teams > 1 && StreamLayout::shift_window(p.width(a.args[0]), op, geometry.columns);
   const bool staged = shift && StreamLayout::staged_filter(p.width(a.args[0]), op.sw, geometry.columns);
   const auto group = !e.stream ? 0 : shift ? p.width(a.args[0])
                                             : StreamLayout::input_pitch(geometry.rows, p.width(a.args[0]), op.kh, op.kw);
@@ -653,18 +653,21 @@ constexpr unsigned try_channel_teams(Estimate& winner, const Estimate& initial, 
   // than the few filter panels it would replace.
   if (!sustained_stream(winner.mma, workers) || !p.actions[a.args[1]].preload || workers % 10 || workers != initial.grid ||
       k % 16 || n >= 4096 || p.volumes[a.args[1]] != Count(k) * n) return 0;
-  // A 288 KiB replica can hold two panels at K=2304 or one at
-  // K=4608. Only a second panel needs the eight-bit K/16 stride.
+  // A 288 KiB replica holds four panels at K=1152, two at
+  // K=2304 or one at K=4608. The largest Z value is then
+  // 3 * (1152 / 16) + 7 = 223, inside the eight-bit field.
+  const unsigned channels = p.width(a.args[0]);
   const bool wide = k > 2048;
-  if (wide && !StreamLayout::shift_window(p.width(a.args[0]), op)) return 0;
-  const unsigned limit = (wide ? 288 : 256) * 1024;
   unsigned trials = 0;
   // Consider a single tile only for filters too deep for two.
   for (unsigned width : {128u, 64u, 32u, 16u}) {
     if (width == 16 && k <= 2304) continue;
+    const bool shift = StreamLayout::shift_window(channels, op, width);
+    if (wide && !shift) continue;
+    const unsigned limit = (shift ? 288 : 256) * 1024;
     const unsigned teams = n / width, bytes = k * width * 4;
     if (teams < 2 || teams > workers / 2 || n % width || work.strips < 4 * round_up_div(workers, teams)) continue;
-    const bool staged = wide && StreamLayout::staged_filter(p.width(a.args[0]), op.sw, width);
+    const bool staged = wide && StreamLayout::staged_filter(channels, op.sw, width);
     if (!staged && (bytes > limit || p.sram_bytes + bytes > p.capacity)) continue;
     const unsigned small = workers / teams, large_teams = workers % teams;
     const auto peak_rows = round_up_div(work.strips, small);

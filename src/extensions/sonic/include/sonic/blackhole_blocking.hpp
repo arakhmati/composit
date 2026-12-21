@@ -33,7 +33,7 @@ constexpr Block team_block(const auto& plan, int i, unsigned index, unsigned tea
   const auto channels = plan.width(plan.actions[i].args[0]);
   const auto& op = plan.kernel(i);
   b.columns = plan.width(i) / teams;
-  if (StreamLayout::shift_window(channels, op))
+  if (StreamLayout::shift_window(channels, op, b.columns))
     b.rows = std::min(b.rows, StreamLayout::window_rows(channels, op.sw, b.columns));
   return b;
 }

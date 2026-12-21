@@ -57,7 +57,7 @@ def test_rectangular_worker_bands(tmp_path):
 )
 @pytest.mark.parametrize(
     "channels, width, teams, stride",
-    [(128, 28, 4, 1), (256, 14, 8, 1), (512, 7, 32, 1), (512, 7, 16, 2), (256, 14, 8, 2)],
+    [(128, 28, 2, 1), (256, 14, 8, 1), (512, 7, 32, 1), (512, 7, 16, 2), (256, 14, 8, 2), (128, 28, 2, 2)],
 )
 def test_filter_teams_replace_local_window(tmp_path, channels, width, teams, stride):
     # The streamed 3x3 window shifts across row and image boundaries.

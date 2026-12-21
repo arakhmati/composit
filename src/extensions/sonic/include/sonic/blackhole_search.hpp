@@ -401,7 +401,8 @@ struct Search {
         const auto& image = plan.kernel(i);
         const auto block = blocking::block(a.blocking, true);
         const auto channels = plan.width(a.args[0]);
-        const auto shift = a.channel_teams > 1 && StreamLayout::shift_window(channels, image);
+        const auto shift = a.channel_teams > 1 &&
+                           StreamLayout::shift_window(channels, image, plan.width(i) / a.channel_teams);
         const auto pitch = shift ? channels * image.sw : StreamLayout::input_pitch(block.rows, channels, image.kh, image.kw);
         if (shift) out << ",\"shift_window\":true";
         if (shift && !a.replica_bytes) out << ",\"activation_slots\":1,\"staged_filter\":true";

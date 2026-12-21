@@ -25,7 +25,7 @@ struct alignas(64) ConvStream : StreamLayout {
     unsigned retain_words, consume_words;
     bool tiled_input{}, tiled_output{};
     Image::Divisors divisors{oh, ow, kw * channels};
-    bool shift = channel_teams > 1 && shift_window(channels, kh, kw, sh, sw, ph, pw);
+    bool shift = channel_teams > 1 && shift_window(channels, kh, kw, sh, sw, ph, pw, block_columns);
     bool staged = shift && staged_filter(channels, sw, block_columns);
     unsigned input_pitch = shift ? channels : StreamLayout::input_pitch(block_rows, channels, kh, kw);
     unsigned unpack_pitch = shift ? channels * sw : input_pitch;
