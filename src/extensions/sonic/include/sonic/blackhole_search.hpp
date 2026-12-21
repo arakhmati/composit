@@ -153,7 +153,7 @@ struct Candidate {
             reads.rhs *= work.k;
             for (unsigned mode = a.convolution >= 0; mode <= unsigned(policy != Policy::baseline); ++mode) {
               auto trial = initial;
-              product_cost(trial, plan, i, work, reads, b, mode != 0);
+              product_cost(trial, plan, i, work, reads, b, mode != 0, rates.fidelity_phases);
               trial.finish(t, w, chips, rates);
               // Padded final panels can make the projection DRAM bound.
               // Break a tie by removing dummy rows and scalar packing.
@@ -182,7 +182,7 @@ struct Candidate {
             work.peak = peak;
             const auto reads = blocking::reads(work.rows, work.k, work.n, work.workers, true, a.blocking, {}, height);
             auto aligned = initial;
-            product_cost(aligned, plan, i, work, reads, a.blocking, true);
+            product_cost(aligned, plan, i, work, reads, a.blocking, true, rates.fidelity_phases);
             aligned.finish(t, work.workers, chips, rates);
             if (aligned.defer_stores && aligned.estimated_cycles < winner.estimated_cycles) {
               winner = aligned;

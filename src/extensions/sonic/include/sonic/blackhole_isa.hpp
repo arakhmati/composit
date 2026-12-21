@@ -19,7 +19,7 @@ consteval word unpacr(bool lhs, word mode, bool flip = true) {
 
 consteval word mvmul(bool broadcast, bool last) {
   // Address modes 1 and 2 advance and reset TF32 fidelity respectively.
-  // Release the two input banks only on the fourth phase.
+  // Release both input banks on the last selected phase.
   const word release = last ? 3 : 0;
   const word mode = last ? 2 : 1;
   return encode(0x26, (release << 22) | (word(broadcast) << 19) | (mode << 14));
@@ -36,8 +36,11 @@ consteval word setadcxx(word mask, word count) {
 
 // Each kernel supplies BRISC control flow and memory addresses. Generate
 // the shared instruction sequences once, entirely on the host at compile time.
-consteval auto generate() {
-  std::string text;
+consteval auto generate(unsigned phases = 4) {
+  if (phases < 1 || phases > 4) __builtin_trap();
+  std::string text = ".equ SONIC_FIDELITY_PHASES, ";
+  text += char('0' + phases);
+  text += '\n';
   auto begin = [&](const char* name) {
     text += ".macro ";
     text += name;
@@ -96,16 +99,16 @@ consteval auto generate() {
     end();
   }
   // One panel step unpacks a 16x16 RHS, steps through eight 16-word
-  // LHS rows, resets both LHS Z counters and issues four MVMUL phases.
-  constexpr word row_step = 1 + 8 + 1 + 4;
+  // LHS rows, resets both LHS Z counters and issues the selected phases.
+  const word row_step = 1 + 8 + 1 + phases;
   begin("bh_record_rows");
   issue("REPLAY record and execute", encode(0x04, (row_step << 4) | 3));
   end();
   begin("bh_replay_rows");
   issue("REPLAY next K tile", encode(0x04, row_step << 4));
   end();
-  // A broadcast row only needs two unpacks and four MVMUL phases.
-  constexpr word broadcast_step = 2 + 4;
+  // A broadcast row only needs two unpacks before MVMUL.
+  const word broadcast_step = 2 + phases;
   begin("bh_record_row");
   issue("REPLAY record and execute", encode(0x04, (broadcast_step << 4) | 3));
   end();
@@ -126,8 +129,8 @@ consteval auto generate() {
     issue("SETADCXX LHS", setadcxx(2, single ? 16 : 8 * 16));
     end();
     begin(single ? "bh_mma1" : "bh_mma8");
-    for (word phase = 0; phase < 4; ++phase)
-      issue("MVMUL", mvmul(single, phase == 3));
+    for (word phase = 0; phase < phases; ++phase)
+      issue("MVMUL", mvmul(single, phase + 1 == phases));
     end();
     begin(single ? "bh_pack1" : "bh_pack8");
     issue("STALLWAIT packer for matrix unit", encode(0xa2, (4 << 15) | 16));
@@ -144,7 +147,7 @@ consteval auto generate() {
     issue("PACR one row", encode(0x41, ((row == 7 ? 3u : 0u) << 15) | (1 << 8) | 1));
   end();
 
-  // REPLAY slots [0, 14) hold one K step. Keep the strided pack
+  // REPLAY slots [0, row_step) hold one K step. Keep the strided pack
   // in the following slots so a column only needs one pack command.
   constexpr word pack_step = 1 + 8;
   begin("bh_record_pack");
@@ -211,10 +214,10 @@ consteval auto generate() {
   issue("INCADCXY increment L1 Y", encode(0x52, (2 << 21) | (1 << 9)));
   end();
 
-  // Select the trailing 1..8 entries of each phase. The first three
-  // phases keep both sources, the fourth releases them for the next K.
+  // Select the trailing 1..8 entries of each phase. Intermediate
+  // phases keep both sources. Only the final phase releases them.
   begin("bh_record_mma");
-  issue("REPLAY record four-phase panel", encode(0x04, (16 << 4) | 1));
+  issue("REPLAY record panel", encode(0x04, (16 << 4) | 1));
   for (bool last : {false, true}) {
     for (word strip = 0; strip < 7; ++strip)
       issue("MVMUL advance SrcB and Dst", encode(0x26, 0));
@@ -296,9 +299,10 @@ consteval auto generate() {
   return text;
 }
 
-inline constexpr auto assembly = [] consteval {
-  std::array<char, generate().size() + 1> result{};
-  generate().copy(result.data(), result.size() - 1);
+template <unsigned Phases>
+inline constexpr auto assembly_for = [] consteval {
+  std::array<char, generate(Phases).size() + 1> result{};
+  generate(Phases).copy(result.data(), result.size() - 1);
   return result;
 }();
 }  // namespace sonic::blackhole::isa

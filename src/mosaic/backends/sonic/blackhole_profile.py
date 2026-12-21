@@ -14,7 +14,7 @@ from mosaic.backends.sonic.blackhole_cores import CoreDevice
 
 # See bh_profile_header in blackhole_ops.inc and Profile in blackhole_v4.cpp.
 # The entry jump skips this block. Reloading the image resets it on each launch.
-_HEADER = Struct("<4s28x19Q")
+_HEADER = Struct("<4sB27x19Q")
 # RX and TX ports are one-based. In the streaming protocol both fields
 # include a command count in the upper 24 bits. The two lengths then count
 # 16-byte units. Single-packet kernels keep the original byte counts.
@@ -23,11 +23,11 @@ _ACKS = Struct("<2I")
 _PROFILE_SIZE = _HEADER.size + 2 * _LINK.size + _ACKS.size
 
 
-def _chip_counters(fields):
+def _chip_counters(fields, fidelity_phases=4):
     mma, reads, writes, *banks = fields
     return {
         "mma": mma,
-        "mvmul": 4 * mma,  # four fidelity phases per tile MMA
+        "mvmul": fidelity_phases * mma,
         "dram_reads": reads,
         "dram_writes": writes,
         "dram_read_bytes": sum(banks[:8]),
@@ -104,10 +104,12 @@ class SonicDevice(CoreDevice):
         for chip in sorted(chips):
             for core in range(self._launched[chip]):
                 data = self.read_l1(chip, 32, _PROFILE_SIZE, core)
-                magic, *fields = _HEADER.unpack_from(data)
-                if magic != b"SNC2":
+                magic, phases, *fields = _HEADER.unpack_from(data)
+                if magic != b"SNC2" or phases > 4:
                     raise RuntimeError(f"Invalid Sonic counter header on chip {chip}, core {core}")
-                counters[chip].append(_chip_counters(fields))
+
+                # Firmware predating the phase byte has zero padding and always uses four phases.
+                counters[chip].append(_chip_counters(fields, phases or 4))
                 acks = _ACKS.unpack_from(data, _PROFILE_SIZE - _ACKS.size)
                 for slot, ack_count in enumerate(acks):
                     rx, tx, payload, size = _LINK.unpack_from(data, _HEADER.size + slot * _LINK.size)

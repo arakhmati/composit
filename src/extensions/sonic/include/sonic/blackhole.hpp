@@ -85,10 +85,11 @@ struct gemm {
       const auto full = bytes / burst_bytes;
       return (bytes != 0) + (full != 0) + 5 * full + 2 * (bytes % burst_bytes != 0);
     };
-    // Boot/configuration, traversal, zero/pack and K-loop control. Each K
-    // step uses 19 bh_matmul instructions, 5 pointer/loop slots and about
-    // 14 wait cycles, including the 16 cycles already budgeted per tile.
-    const auto control = 80 + outer * (6 + prefetch(panel)) + prefetch(inner) + 21 * rows * cols + 22 * cost.mma;
+    // bh_matmul issues 15 fixed instructions and one per MVMUL phase.
+    // Keep the calibrated overhead for the pointer loop and blocking
+    // wait. Matrix execution itself is already charged in mma_cycles.
+    const auto control = 80 + outer * (6 + prefetch(panel)) + prefetch(inner) +
+                         21 * rows * cols + (18 + rates.fidelity_phases) * cost.mma;
     return plus(serialized, plus(times(command, cost.sync_events), times(control, rates.scalar_cycles)));
   }
 

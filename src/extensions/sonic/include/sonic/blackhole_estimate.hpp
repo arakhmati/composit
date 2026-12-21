@@ -238,7 +238,7 @@ constexpr bool sustained_stream(Count mma, unsigned workers) {
 // A worker keeps complete RGB rows across consecutive strips and spatial
 // bands. Its valid source rows form one continuous interval even across
 // batches. Count the halo twice only at cuts between workers.
-constexpr void stem_cost(Estimate& e, const auto& p, int i, const ProductWork& work) {
+constexpr void stem_cost(Estimate& e, const auto& p, int i, const ProductWork& work, unsigned phases) {
   const auto& a = p.actions[i];
   const auto& op = p.kernel(i);
   const auto& input = p.nodes[a.args[0]];
@@ -258,7 +258,7 @@ constexpr void stem_cost(Estimate& e, const auto& p, int i, const ProductWork& w
   e.access(p, a.args[1], workers * 147 * 64 * 4);
   for (int j = 2; j < 6; ++j) e.access(p, a.args[j], workers * 64 * 4);
   e.max_mma_per_core = peak * 40;
-  e.replay_words = 15;
+  e.replay_words = 11 + phases;
   // Every patch word is copied once from the line ring to the two
   // unpack buffers. Both operands' K tails are zeroed once per worker.
   e.scalar_ops = work.strips * 8 * 147 * 2 + workers * 13 * (64 + 8) +
@@ -268,12 +268,13 @@ constexpr void stem_cost(Estimate& e, const auto& p, int i, const ProductWork& w
 }
 
 constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork& work,
-                            const blocking::Reads& reads, unsigned block, bool row_input, unsigned teams = 1) {
+                            const blocking::Reads& reads, unsigned block, bool row_input, unsigned phases,
+                            unsigned teams = 1) {
   const auto& [image, n, k, heads, chips, rows, workers, strips, nt, kt, peak] = work;
   const auto& op = p.kernel(i);
   const auto& a = p.actions[i];
   e.mma = times(strips * nt, kt);
-  if (image && RgbStem::eligible(p, i, block, row_input, workers)) return stem_cost(e, p, i, work);
+  if (image && RgbStem::eligible(p, i, block, row_input, workers)) return stem_cost(e, p, i, work, phases);
   e.max_mma_per_core = times(peak, kt);
   const unsigned pieces = std::max(heads, chips);
   auto lhs = times(reads.lhs, pieces);
@@ -379,13 +380,13 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
   if (row_input) {
     // The two source banks overlap unpack with the previous MMA. Charge
     // the slower of matrix throughput and expanded issue (ten address
-    // and unpack words, four MVMULs and REPLAY). Setup and restoration
+    // and unpack words, selected MVMULs and REPLAY). Setup and restoration
     // still serialize once per K slice on the busiest worker. Keep a
     // conservative per-column bound for panels cut by worker boundaries.
     // A single LHS row uses MVMUL broadcast, one unpack per
     // operand, and one PACR even for adjacent column tiles.
     const bool broadcast = work.broadcast_lhs();
-    e.replay_words = broadcast ? 7 : 15;
+    e.replay_words = (broadcast ? 3 : 11) + phases;
     const Count calls = e.stream ? times(reads.blocks, slices) : times(times(peak, slices), workers * chips);
     // A multi-column panel uses eight strided PACRs per tile instead
     // of two contiguous packs. The final write is already row major.
@@ -416,7 +417,9 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
   // merges one 8x16 accumulator per depth slice for every tile.
   if (image && a.packed_rhs && !row_input && !cached && reads.lhs_strips * chips == strips * nt)
     words = std::max(words, times(peak, 8 * padded + 128 * slices));
-  const Count issue = times(e.max_mma_per_core, row_input ? 64 : 120);
+  // Direct tiles issue one instruction per phase. The row kernel
+  // dispatches a whole recorded K step with a single REPLAY.
+  const Count issue = times(e.max_mma_per_core, row_input ? 64 : 116 + phases);
   // Copying a prepacked panel only needs tail fills. Ordinary
   // panels walk the scalar packing loops, with contiguous OHWI filters.
   const Count packing = times(words, row_input && a.packed_rhs ? 5 : image ? 16 : 22);
@@ -447,9 +450,10 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     const auto gather = cached ? 0 : rgb ? times(peak, 8 * address_cost + 2 * 8 * 147)
                                           : times(times(pixels, segments), address_cost);
     if (e.stream) {
-      // Each K step unpacks eight LHS words per strip. The filter,
-      // row reset, K advance and four math replays are per panel.
-      // Approximate three strips per panel with parallel math issue.
+      // TRISC0 unpacks eight rows and issues REPLAY per strip, plus
+      // filter and address updates shared across roughly three strips.
+      // TRISC1 issues up to four phases in parallel with that work.
+      // Fewer phases leave the unpack issue floor unchanged.
       e.replay_words = 11;
       // Separate controllers handle inputs, Tensix issue and results.
       // Include a startup/drain charge and overlap successive panels.
@@ -548,7 +552,7 @@ constexpr unsigned try_rectangles(Estimate& winner, const Estimate& initial, aut
   const blocking::Reads reads{work.rows * team * work.k * 4, bands * work.n * work.k * 4,
                               work.strips * work.nt, work.strips * team, bands * work.nt, {}, work.workers};
   auto trial = initial;
-  product_cost(trial, p, i, work, reads, a.blocking, true);
+  product_cost(trial, p, i, work, reads, a.blocking, true, rates.fidelity_phases);
   trial.finish(t, work.workers, 1, rates);
   if (trial.defer_stores && !trial.replica_bytes && trial.estimated_cycles < winner.estimated_cycles) {
     winner = trial;
@@ -594,7 +598,7 @@ constexpr unsigned try_channel_teams(Estimate& winner, const Estimate& initial, 
                             work.strips * work.nt, work.strips * teams,
                             count * (width / 16), {}, count};
       auto trial = initial;
-      product_cost(trial, p, i, work, reads, b, true, teams);
+      product_cost(trial, p, i, work, reads, b, true, rates.fidelity_phases, teams);
       if (!trial.stream) continue;
       // Account for the sender's burst of page reads before the team
       // can issue any matrix work. The NoC floor charges payload bytes.
@@ -629,7 +633,7 @@ constexpr void strip_cost(Estimate& e, const auto& p, int i, unsigned index, Rat
   // The initial estimate charges the output access. A retained output
   // never reaches striped SRAM. Its input and filter transfers still do.
   if (a.retain_words) e.local_bytes = 0;
-  product_cost(e, p, i, work, reads, index, true);
+  product_cost(e, p, i, work, reads, index, true, rates.fidelity_phases);
   e.finish({}, a.workers, 1, rates);
 }
 

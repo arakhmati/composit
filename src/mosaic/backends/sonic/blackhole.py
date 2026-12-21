@@ -21,11 +21,11 @@ class _Symbol(ct.Structure):
     _fields_ = [("name", ct.c_char_p), ("value", ct.c_uint64)]
 
 
-def _plan(path, m, k, n, limit, reuse, autotune, performance_model):
+def _plan(path, m, k, n, limit, reuse, autotune, performance_model, fidelity_phases):
     source = f"""
 #include <sonic/blackhole.hpp>
 using Program = sonic::blackhole::gemm<{m}, {k}, {n}, {limit}ULL, {int(reuse)},
-                                      {int(autotune)}, {cpp_rates(performance_model)}>;
+                                      {int(autotune)}, {cpp_rates(performance_model, fidelity_phases)}>;
 extern "C" const sonic::blackhole::symbol* sonic_layout() {{ return Program::symbols; }}
 extern "C" const char* sonic_performance() {{
     static const auto report = Program::report();
@@ -41,7 +41,13 @@ extern "C" const char* sonic_performance() {{
         symbols[item.name.decode("ascii")] = item.value
     library.sonic_performance.restype = ct.c_char_p
     report = json.loads(library.sonic_performance())
-    report.update(scope="gemm", rates=rates(performance_model), autotune=autotune, links=())
+    report.update(
+        scope="gemm",
+        fidelity_phases=fidelity_phases,
+        rates=rates(performance_model, fidelity_phases),
+        autotune=autotune,
+        links=(),
+    )
     report["operations"] = tuple(report["operations"])
     report["candidates"] = tuple(report["candidates"])
     return symbols, report
@@ -59,9 +65,11 @@ def _tiles(array, left):
 
 
 class BlackholeGemm:
-    """FP32 host tensors, TF32 matrix inputs, four fidelity phases and FP32 output."""
+    """FP32 host tensors, TF32 matrix inputs, selectable fidelity phases and FP32 output."""
 
-    def __init__(self, graph, outputs, frozen, path, limit, reuse, *, autotune=False, performance_model=None):
+    def __init__(
+        self, graph, outputs, frozen, path, limit, reuse, *, autotune=False, performance_model=None, fidelity_phases=4
+    ):
         if len(outputs) != 1 or class_name(graph.nodes[outputs[0]]["operation"]) != "matmul":
             raise NotImplementedError("Blackhole requires a single matmul output")
         self.operands = tuple(node for node, _ in get_operands(graph, outputs[0]))
@@ -75,14 +83,14 @@ class BlackholeGemm:
         self.k = a[1]
         matmul.validate(a, b, self.shape)
         path.mkdir(parents=True, exist_ok=True)
-        symbols, report = _plan(path, *a, b[1], limit, reuse, autotune, performance_model)
+        symbols, report = _plan(path, *a, b[1], limit, reuse, autotune, performance_model, fidelity_phases)
         self.arena_bytes = self.required_bytes = symbols["L1_BYTES"]
         self.assembly_path = path / f"blackhole_{uuid4().hex}.S"
         include = INCLUDE_DIR / "sonic"
         self._preamble = (
             f"# Sonic Blackhole GEMM {a} @ {b}\n"
             + "".join(f".equ {name}, {value}\n" for name, value in symbols.items())
-            + instructions()
+            + instructions(fidelity_phases)
         )
         self.plan = MappingProxyType(
             {

@@ -56,7 +56,9 @@ def _output_ranges(library, i, stages, size):
         raise ValueError("Incomplete Blackhole graph output ranges")
 
 
-def _lower(graph, outputs, frozen, path, chips, reuse, fuse, limit, autotune, performance_model, rejected):
+def _lower(
+    graph, outputs, frozen, path, chips, reuse, fuse, limit, autotune, performance_model, rejected, fidelity_phases
+):
     table, _, _, inputs, weights, order = program.expressions(graph, outputs, frozen)
     source = f"""
 #include <sonic/blackhole_emit.hpp>
@@ -72,7 +74,8 @@ constexpr sonic::graph::model model(expressions, 1, {int(fuse)}, true);
 namespace {{
 using Base = sonic::blackhole::Graph<model, {chips}, {int(reuse)}, {limit}ULL>;
 struct Graph : Base {{ using Base::Base; }};
-using Search = sonic::blackhole::Search<Graph, {cpp_rates(performance_model)}, {int(autotune)}, {rejected}u>;
+using Search = sonic::blackhole::Search<Graph, {cpp_rates(performance_model, fidelity_phases)},
+                                        {int(autotune)}, {rejected}u>;
 constexpr auto& plan = Search::best.plan;
 }}
 extern "C" unsigned sonic_next_search() {{ return Search::next_search(); }}
@@ -106,7 +109,7 @@ extern "C" unsigned sonic_readers(int i) {{ return plan.actions[i].readers; }}
     library = _compile(source, path, backend="sonic")
     library.sonic_program.restype = library.sonic_method.restype = library.sonic_performance.restype = ct.c_char_p
     performance = json.loads(library.sonic_performance())
-    performance.update(scope="graph", rates=performance_model, autotune=autotune)
+    performance.update(scope="graph", fidelity_phases=fidelity_phases, rates=performance_model, autotune=autotune)
     for field in ("links", "operations", "candidates"):
         performance[field] = tuple(performance[field])
     for name in (
@@ -165,7 +168,9 @@ extern "C" unsigned sonic_readers(int i) {{ return plan.actions[i].readers; }}
     return library.sonic_program().decode(), plan, uploads, reads, library.sonic_next_search()
 
 
-def compile_program(graph, outputs, frozen, path, limit, reuse, fuse, target, *, autotune, performance_model):
+def compile_program(
+    graph, outputs, frozen, path, limit, reuse, fuse, target, *, autotune, performance_model, fidelity_phases=4
+):
     chips = {"blackhole": 1, "quietbox": 4, "galaxy": 32}[target]
     if any(graph.nodes[node]["dtypes"][0] != np.float32 for node in outputs):
         raise NotImplementedError("Blackhole graph outputs must be float32")
@@ -178,20 +183,44 @@ def compile_program(graph, outputs, frozen, path, limit, reuse, fuse, target, *,
             (shape[0] + 7) // 8 * ((shape[1] + 15) // 16) < 120 or limit < 131072
         ):
             return BlackholeGemm(
-                graph, outputs, frozen, path, limit, reuse, autotune=autotune, performance_model=performance_model
+                graph,
+                outputs,
+                frozen,
+                path,
+                limit,
+                reuse,
+                autotune=autotune,
+                performance_model=performance_model,
+                fidelity_phases=fidelity_phases,
             )
-    return BlackholeProgram(graph, outputs, frozen, path, limit, reuse, fuse, chips, autotune, performance_model)
+    return BlackholeProgram(
+        graph, outputs, frozen, path, limit, reuse, fuse, chips, autotune, performance_model, fidelity_phases
+    )
 
 
 class BlackholeProgram:
-    def __init__(self, graph, outputs, frozen, path, limit, reuse, fuse, chips, autotune, performance_model):
+    def __init__(
+        self, graph, outputs, frozen, path, limit, reuse, fuse, chips, autotune, performance_model, fidelity_phases=4
+    ):
+        self._fidelity_phases = fidelity_phases
         self._limits = _embedding_limits(graph)
         path.mkdir(parents=True, exist_ok=True)
         self.assembly_path = path / f"blackhole_{uuid4().hex}.S"
         rejected = 0
         while True:
             self._source, plan, self._bindings, self._outputs, rejected = _lower(
-                graph, outputs, frozen, path, chips, reuse, fuse, limit, autotune, performance_model, rejected
+                graph,
+                outputs,
+                frozen,
+                path,
+                chips,
+                reuse,
+                fuse,
+                limit,
+                autotune,
+                performance_model,
+                rejected,
+                fidelity_phases,
             )
             try:
                 self.firmware, self._layout = self._build(False)
@@ -219,6 +248,7 @@ class BlackholeProgram:
             path,
             src,
             profile=profile,
+            fidelity_phases=self._fidelity_phases,
             kernels=("blackhole_tile.inc", "blackhole_vector.inc", "blackhole_split.inc"),
             optimize="-Os",
         )

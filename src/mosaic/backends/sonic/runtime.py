@@ -16,6 +16,7 @@ from mosaic.backends.x86.passes.generate_and_compile import _compile
 from composit.numpy.core import Input
 from . import image, matmul, validate_graph
 from .program import generate
+from .blackhole_performance import rates, validate_fidelity
 
 
 def _capacity(value):
@@ -169,6 +170,7 @@ def compile_graph(
     target="cpu",
     autotune=False,
     performance_model=None,
+    fidelity_phases=4,
     constants=(),
     num_threads=1,
     reuse_buffers=True,
@@ -189,13 +191,15 @@ def compile_graph(
     options = (limit, *map(_capacity, arena_sizes))
     if type(autotune) is not bool:
         raise TypeError("autotune must be a bool")
+    validate_fidelity(fidelity_phases)
+    if target == "cpu" and fidelity_phases != 4:
+        raise ValueError("fidelity_phases requires a Sonic Blackhole target")
     if target == "cpu" and (autotune or performance_model is not None):
         raise ValueError("Performance tuning requires a Sonic Blackhole target")
     if target != "cpu":
         from model_zoo.deepseek_v4 import DecoderLayer
-        from .blackhole_performance import rates
 
-        performance_model = rates(performance_model)
+        performance_model = rates(performance_model, fidelity_phases)
 
         if threads != 1 or len(options) != 1:
             raise ValueError("Blackhole selects cores automatically. Only memory_limit_bytes applies")
@@ -210,6 +214,7 @@ def compile_graph(
                 memory_limit_bytes=limit,
                 autotune=autotune,
                 performance_model=performance_model,
+                fidelity_phases=fidelity_phases,
             )
     frozen = set()
     for var in constants:
@@ -233,6 +238,7 @@ def compile_graph(
             target,
             autotune=autotune,
             performance_model=performance_model,
+            fidelity_phases=fidelity_phases,
         )
     requested = set(outputs)
     graph = matmul.mark_frozen_panels(graph, frozen, requested)

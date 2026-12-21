@@ -16,6 +16,7 @@
 .macro bh_profile_header
 .ifdef SONIC_PROFILE
     .ascii "SNC2"
+    .byte SONIC_FIDELITY_PHASES
     .org 0x40
     .zero 152            # 19 uint64 counters, see blackhole_profile.py
     .zero 32             # two 16-byte link records starting at 0xd8

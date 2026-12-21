@@ -11,6 +11,7 @@ from types import MappingProxyType
 
 from extensions.sonic import INCLUDE_DIR
 from mosaic.backends.x86.passes.generate_and_compile import _compile
+from .blackhole_performance import validate_fidelity
 
 _SOURCE = INCLUDE_DIR / "sonic"
 _BOOT = """
@@ -44,13 +45,14 @@ _METADATA = struct.Struct("<24sI")
 
 
 @cache
-def instructions():
+def instructions(fidelity_phases=4):
     """Generate both single-row and tiled instruction bundles in C++26."""
+    validate_fidelity(fidelity_phases)
     with TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         library = _compile(
-            """
+            f"""
 #include <sonic/blackhole_isa.hpp>
-extern "C" const char* instructions() { return sonic::blackhole::isa::assembly.data(); }
+extern "C" const char* instructions() {{ return sonic::blackhole::isa::assembly_for<{fidelity_phases}>.data(); }}
 """,
             Path(tmp),
             backend="sonic",
@@ -89,7 +91,7 @@ def assemble(source, *, done=None):
 _FLAGS = ["-march=rv32imf", "-mabi=ilp32f", "-mno-relax"]
 
 
-def build(path, program, *, profile=False, kernels=(), optimize="-O3", defines=()):
+def build(path, program, *, profile=False, kernels=(), optimize="-O3", defines=(), fidelity_phases=4):
     """Lower a freestanding C++26 program and its Tensix kernels into a single assembly file."""
     prefix = "riscv64-linux-gnu-"
     compiler = shutil.which(prefix + "g++-14") or shutil.which(prefix + "g++")
@@ -130,6 +132,8 @@ def build(path, program, *, profile=False, kernels=(), optimize="-O3", defines=(
     source = result.stdout
     if profile:
         source += "\n.equ SONIC_PROFILE, 1\n"
-    assembly = source + instructions() + _BOOT + "".join((_SOURCE / name).read_text() for name in kernels)
+    assembly = (
+        source + instructions(fidelity_phases) + _BOOT + "".join((_SOURCE / name).read_text() for name in kernels)
+    )
     path.write_text(assembly)
     return assemble(assembly)

@@ -10,6 +10,7 @@ struct Rates {
   unsigned ethernet_bytes_per_cycle = 20;  // Per directed link.
   unsigned sync_cycles = 32, ack_cycles = 128;
   unsigned firmware_percent = 100;  // Zero restores bandwidth/issue scoring.
+  unsigned fidelity_phases = 4;  // MVMULs per tile. mma_cycles already covers the whole tile.
 };
 
 using Count = unsigned long long;

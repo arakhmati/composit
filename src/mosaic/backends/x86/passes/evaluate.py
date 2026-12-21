@@ -55,6 +55,7 @@ def compile(
     target="cpu",
     autotune=False,
     performance_model=None,
+    fidelity_phases=4,
     memory_limit_bytes=None,
     arena_sizes=(),
 ):
@@ -67,8 +68,11 @@ def compile(
     Choose backend="sonic" to lower supported FP32 graphs to Sonic C++ templates.
     Sonic supports simulated Blackhole devices via target="blackhole", "quietbox" or "galaxy".
     Set autotune=True to search Blackhole schedules at compile time. Supply
-    performance_model to override individual cost model rates.
+    performance_model to override individual cost model rates. Set fidelity_phases
+    to 1–4 to select Blackhole matrix precision. Four phases are the default.
     """
+    if backend != "sonic" and (type(fidelity_phases) is not int or fidelity_phases != 4):
+        raise ValueError("fidelity_phases requires a Sonic Blackhole target")
     if backend != "sonic" and (autotune is not False or performance_model is not None):
         raise ValueError("Performance tuning requires a Sonic Blackhole target")
     if backend != "sonic" and target != "cpu":
@@ -83,6 +87,7 @@ def compile(
             target=target,
             autotune=autotune,
             performance_model=performance_model,
+            fidelity_phases=fidelity_phases,
             reuse_buffers=reuse_buffers,
             fuse_kernels=fuse_kernels,
             num_threads=num_threads,
@@ -197,15 +202,18 @@ def evaluate(
     target="cpu",
     autotune=False,
     performance_model=None,
+    fidelity_phases=4,
     memory_limit_bytes=None,
     arena_sizes=(),
 ):
     """Run a native graph with current inputs. Use compile to freeze inputs."""
     scheme = pmap({var: tuple(levels) for var, levels in (input_var_to_scheme or {}).items()})
+    if type(fidelity_phases) is not int:
+        raise TypeError("fidelity_phases must be an integer")
     if performance_model is not None:
         from mosaic.backends.sonic.blackhole_performance import rates
 
-        performance_model = pmap(rates(performance_model))
+        performance_model = pmap(rates(performance_model, fidelity_phases))
     if type(autotune) is not bool:
         raise TypeError("autotune must be a bool")
     run = _cached_compile(
@@ -219,6 +227,7 @@ def evaluate(
         target=target,
         autotune=autotune,
         performance_model=performance_model,
+        fidelity_phases=fidelity_phases,
         memory_limit_bytes=memory_limit_bytes,
         arena_sizes=tuple(arena_sizes),
     )

@@ -149,6 +149,48 @@ when it has fewer than 120 output tiles or a memory budget below 128 KiB.
 This path shares the instruction generator and assembler and needs only
 RISC-V binutils on the cross-compilation side.
 
+### Matrix fidelity
+
+Pass `fidelity_phases=1`, `2`, `3` or `4` to `mosaic.compile` or
+`mosaic.evaluate` for Sonic on Blackhole, QuietBox or Galaxy. Four is the
+default. The setting applies to every matrix instruction in the program,
+including convolutions and decoder projections.
+
+```python
+run = mosaic.compile(
+    x @ w, backend="sonic", target="blackhole",
+    output_path="build/three-phase", fidelity_phases=3,
+)
+print(run.plan["performance"]["fidelity_phases"])
+```
+
+One Tensix matrix unit accumulates an 8×16 by 16×16 tile into 128 FP32
+values. Each `MVMUL` contributes one part of all 2,048 products.
+The [matrix unit](https://github.com/tenstorrent/tt-isa-documentation/blob/83f27dc43260e51753bfe8e69b7e61997218fe3c/TensixTile/TensixCoprocessor/MatrixUnit.md)
+splits each significand into high and low parts. Sonic puts the left
+operand in SrcB and the right operand in SrcA. Selecting a row below
+includes every row above it.
+
+| Phases | Additional product | Sum for 64 identical terms |
+| ---: | --- | ---: |
+| 1 | left high × right high | 64 |
+| 2 | left high × right low | 66 |
+| 3 | left low × right high | 66.5 |
+| 4 | left low × right low | 66.515625 |
+
+The example uses `left = 1 + 1/128` and `right = 1 + 1/32`. Three phases
+drop only the low × low term. Check model outputs on representative inputs
+before reducing fidelity. Errors can accumulate across layers.
+
+The C++26 instruction generator specializes the REPLAY lengths and
+releases both operand banks on the last requested phase. Tensor storage,
+TF32 unpacking, FP32 accumulation and the vector path stay unchanged.
+Fewer phases can save time when matrix issue or destination dependencies
+limit throughput. Unpacking or data movement can still dominate.
+The autotuner respects the requested fidelity at every candidate. An
+explicit `performance_model={"mma_cycles": ...}` overrides the assumed
+cycles for the entire tile without changing its arithmetic.
+
 ### Work distribution and memory
 
 The planner assigns operations remaining after fusion to consecutive
@@ -409,7 +451,7 @@ The planner can reduce data movement and divide work across cores in several way
   plain RHS.
   It sets both operand addresses once per depth slice. The first
   16-wide depth tile records ten unpack and address instructions and
-  four MVMUL precision phases. Each subsequent tile replays that
+  the selected MVMUL precision phases. Each subsequent tile replays that
   sequence. Alternating source banks lets unpacking proceed while
   the previous matrix operation finishes. Adjacent output columns
   reuse the recorded sequence, LHS base and packer configuration
@@ -538,10 +580,10 @@ The planner can reduce data movement and divide work across cores in several way
   Each 128-word depth slice runs one call per TRISC for the entire block.
   Up to eight strips reuse a single filter unpack at each depth step.
   The unpacker puts all active rows in one SrcB bank. The matrix pipe
-  runs each of the four TF32 fidelity phases across every eight-row
+  runs each selected TF32 fidelity phase across every eight-row
   strip before revisiting a destination. With six or more strips this
   hides the [five-cycle Blackhole destination hazard](https://github.com/tenstorrent/tt-isa-documentation/blob/83f27dc43260e51753bfe8e69b7e61997218fe3c/TensixTile/TensixCoprocessor/Dst.md#blackhole).
-  Each accumulator still receives all four phases in order. The final
+  Each accumulator receives the selected phases in order. The final
   instruction releases both source banks. Short panels replay a suffix
   of the same instruction sequence.
   One semaphore exchange hands all the rows of a 16-column panel to the
@@ -782,7 +824,7 @@ maximum cumulative wire traffic over those directions.
 
 | Optional rate override | Default | Unit |
 | --- | ---: | --- |
-| `mma_cycles` | 16 | cycles per 8×16×16 tile MMA |
+| `mma_cycles` | 4 × `fidelity_phases` (16 by default) | estimated cycles per 8×16×16 tile MMA |
 | `scalar_cycles` | 1 | cycles per scalar work unit |
 | `dram_bytes_per_cycle` | 48 | bytes per bank per cycle |
 | `noc_bytes_per_cycle` | 32 | bytes per endpoint per cycle |
@@ -1020,8 +1062,8 @@ produce a single `graph` phase. V4 emits three phases per batch.
   `scheduled_cores` and `available_cores` give the phase counts. `chips`
   aggregates counters by physical chip ID.
 * `mma` counts 8×16 by 16×16 tile multiply-accumulates including padded
-  tiles. Each issues four TF32 fidelity phases with FP32 accumulation,
-  so `mvmul` is four times `mma`. A V4 projection contributes
+  tiles. The profiler reads the phase count from the firmware header
+  and reports `mvmul = fidelity_phases × mma`. A V4 projection contributes
   `(K/16) × (N/16)` tile MMAs for a batch of one to eight rows.
 * DRAM requests and bytes count device transfers, with byte totals per
   bank. They include KV cache and compressor traffic. Host uploads,

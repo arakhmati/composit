@@ -9,35 +9,40 @@ import pytest
 
 import composit as cnp
 import mosaic
+from mosaic.backends.sonic.blackhole_compiler import instructions
 
 
-def test_blackhole_generated_tile_instructions(tmp_path):
-    a = cnp.asarray(np.zeros((8, 16), dtype=np.float32))
-    b = cnp.asarray(np.eye(16, dtype=np.float32))
-    program = mosaic.compile(a @ b, backend="sonic", target="blackhole", output_path=tmp_path)
-    assembly = program.assembly_path.read_text()
+@pytest.mark.parametrize("phases", [1, 2, 3, 4])
+def test_blackhole_generated_tile_instructions(phases):
+    assembly = instructions(phases)
+    assert f".equ SONIC_FIDELITY_PHASES, {phases}\n" in assembly
 
     def words(name):
         body = assembly.split(f".macro {name}\n", 1)[1].split(".endm", 1)[0]
         return [int(word, 16) for word in re.findall(r"\.ttinsn (0x[0-9a-f]+)", body)]
 
     # Tile and panel kernels use different unpack address modes. The
-    # matrix unit releases both source banks only on the fourth phase.
+    # matrix unit releases both source banks only on the last phase.
     assert words("bh_unpack_tile") == [0x420000C1, 0x428000C1]
     assert words("bh_unpack_panel") == [0x420080C1, 0x428200C1]
     assert words("bh_unpack_rows") == [0x420080C1] + [0x42888081] * 7 + [0x428200C1, 0x54400005]
-    # REPLAY captures the ten unpack/address instructions and four MVMUL phases.
-    assert words("bh_record_rows") == [0x040000E3]
-    assert words("bh_replay_rows") == [0x040000E0]
-    assert words("bh_mma8") == [0x26004000] * 3 + [0x26C08000]
-    assert words("bh_mma1") == [0x26084000] * 3 + [0x26C88000]
+    # Each REPLAY captures its own unpack/address sequence and all MVMUL phases.
+    row_step = 10 + phases
+    broadcast_step = 2 + phases
+    assert words("bh_record_rows") == [0x04000003 | (row_step << 4)]
+    assert words("bh_replay_rows") == [0x04000000 | (row_step << 4)]
+    assert words("bh_record_row") == [0x04000003 | (broadcast_step << 4)]
+    assert words("bh_replay_row") == [0x04000000 | (broadcast_step << 4)]
+    assert words("bh_mma8") == [0x26004000] * (phases - 1) + [0x26C08000]
+    assert words("bh_mma1") == [0x26084000] * (phases - 1) + [0x26C88000]
     assert words("bh_pack8") == [0xA2020010, 0x41008000, 0x41010001]
     assert words("bh_pack1") == [0xA2020010, 0x41010101]
     assert words("bh_pack_rows") == [0xA2020010] + [0x41000101] * 7 + [0x41018101]
-    # The nine pack commands start at slot 14, preserving the K loop.
+    # The nine pack commands start after the K loop, preserving it.
     # Each new column waits for pack and reuses the same eight LHS rows.
-    assert words("bh_record_pack") == [0x04038093]
-    assert words("bh_replay_pack") == [0x04038090]
+    pack = 0x04000090 | (row_step << 14)
+    assert words("bh_record_pack") == [pack | 3]
+    assert words("bh_replay_pack") == [pack]
     assert words("bh_panel_stride") == [0xB2284820]
     assert words("bh_panel_next") == [0xA2200008, 0x50440000]
     assert words("bh_panel_end") == [0x50980000, 0xB2280820]
@@ -62,7 +67,7 @@ def test_blackhole_generated_tile_instructions(tmp_path):
         0xB21E8800,
         0x3700000F,
     ]
-    assert words("bh_record_pack_strip") == [0x04000081] + [0x41000101] * 8 + [0x04038091]
+    assert words("bh_record_pack_strip") == [0x04000081] + [0x41000101] * 8 + [pack | 1]
     assert words("bh_replay_pack_strip") == [0x04000080]
 
 

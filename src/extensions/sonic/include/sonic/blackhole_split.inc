@@ -107,9 +107,9 @@ bh_split_math:
     bh_zero
     mv a3, a0
 .Lmath_k:
+    .rept SONIC_FIDELITY_PHASES - 1
     sw t5, 0(t4)
-    sw t5, 0(t4)
-    sw t5, 0(t4)
+    .endr
     sw t6, 0(t4)
     addi a3, a3, -1
     bnez a3, .Lmath_k

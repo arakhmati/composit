@@ -15,8 +15,17 @@ _DEFAULTS = dict(
 )
 
 
-def rates(overrides=None):
+def validate_fidelity(fidelity_phases):
+    if type(fidelity_phases) is not int:
+        raise TypeError("fidelity_phases must be an integer")
+    if not 1 <= fidelity_phases <= 4:
+        raise ValueError("fidelity_phases must be in [1, 4]")
+
+
+def rates(overrides=None, fidelity_phases=4):
+    validate_fidelity(fidelity_phases)
     result = _DEFAULTS.copy()
+    result["mma_cycles"] = _DEFAULTS["mma_cycles"] * fidelity_phases // 4
     if overrides is None:
         return result
     if not isinstance(overrides, Mapping):
@@ -31,5 +40,6 @@ def rates(overrides=None):
     return result
 
 
-def cpp_rates(overrides):
-    return "sonic::blackhole::Rates{" + ",".join(f"{v}u" for v in rates(overrides).values()) + "}"
+def cpp_rates(overrides, fidelity_phases=4):
+    values = (*rates(overrides, fidelity_phases).values(), fidelity_phases)
+    return "sonic::blackhole::Rates{" + ",".join(f"{v}u" for v in values) + "}"

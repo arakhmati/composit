@@ -80,14 +80,15 @@ def _projection(layout, name):
     )
 
 
-def _build(path, *, profile=False, galaxy=False, autotune=False, performance_model=None):
-    defines = ["SONIC_TUNE=" + str(int(autotune)), "SONIC_RATES=" + cpp_rates(performance_model)]
+def _build(path, *, profile=False, galaxy=False, autotune=False, performance_model=None, fidelity_phases=4):
+    defines = ["SONIC_TUNE=" + str(int(autotune)), "SONIC_RATES=" + cpp_rates(performance_model, fidelity_phases)]
     if galaxy:
         defines.append("SONIC_GALAXY")
     firmware, layout = build(
         path,
         _SOURCE / "blackhole_v4.cpp",
         profile=profile,
+        fidelity_phases=fidelity_phases,
         defines=defines,
         kernels=("blackhole_matvec.inc", "blackhole_tile.inc"),
     )
@@ -96,7 +97,8 @@ def _build(path, *, profile=False, galaxy=False, autotune=False, performance_mod
     plan["performance"] = dict(
         scope="v4_projections",
         autotune=autotune,
-        rates=rates(performance_model),
+        fidelity_phases=fidelity_phases,
+        rates=rates(performance_model, fidelity_phases),
         projections={name: _projection(layout, name) for name in names},
     )
     return firmware, MappingProxyType(plan)
@@ -283,14 +285,26 @@ class DecoderBlock:
     """
 
     def __init__(
-        self, output_path, *, target="blackhole", memory_limit_bytes=None, autotune=False, performance_model=None
+        self,
+        output_path,
+        *,
+        target="blackhole",
+        memory_limit_bytes=None,
+        autotune=False,
+        performance_model=None,
+        fidelity_phases=4,
     ):
         if target not in ("blackhole", "quietbox", "galaxy"):
             raise ValueError("Expected a Blackhole topology")
         if type(autotune) is not bool:
             raise TypeError("autotune must be a bool")
         self._galaxy = target == "galaxy"
-        self._options = dict(galaxy=self._galaxy, autotune=autotune, performance_model=rates(performance_model))
+        self._options = dict(
+            galaxy=self._galaxy,
+            autotune=autotune,
+            performance_model=rates(performance_model, fidelity_phases),
+            fidelity_phases=fidelity_phases,
+        )
         directory = Path(output_path)
         directory.mkdir(parents=True, exist_ok=True)
         self.assembly_path = directory / f"v4_pro_{uuid4().hex}.S"
