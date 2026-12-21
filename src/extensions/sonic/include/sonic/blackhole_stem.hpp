@@ -35,8 +35,15 @@ struct RgbStem {
 
   // Each worker retains complete convolution rows until its neighbors
   // have read their pooling halos. Fuse only private, adjacent results on
-  // a full grid, with one to seven complete rows per worker per wave.
-  static constexpr unsigned stem_width = 112, pooled_rows = 7;
+  // a full grid, with one or more complete rows per worker per wave.
+  static constexpr unsigned stem_width = 112;
+#ifdef SONIC_BFP8_FOLDED
+  // The folded scratch overlays ConvStream. A full pair of image
+  // tiles can use the same private bank and one set of pool halos.
+  static constexpr unsigned pooled_rows = (16 * stem_width + 119) / 120;
+#else
+  static constexpr unsigned pooled_rows = 7;
+#endif
 #ifdef SONIC_BF16_INPUT
   static constexpr unsigned planar_sample_bytes = 2;
 #else

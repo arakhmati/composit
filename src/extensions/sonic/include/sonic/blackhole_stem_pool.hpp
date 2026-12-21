@@ -41,20 +41,47 @@ asm(R"(
 // either signed zero to +0. SFPSWAP therefore orders every decoded
 // value correctly, including +NaN above +Inf, without a lane mask.
 // Use two registers per 64-channel pixel to interleave the two halves.
+// A stride-two window shares its last column with the next window.
+// Reduce that column into LRegs 4/5 and save the pair before SFPSWAP
+// replaces it with the smaller values. LRegs 0/1 carry the left column.
 asm(R"(
 .macro bh_pool_bfp8_strip format
     .ttinsn 0x8a00300a
+    .ttinsn ((\format << 16) | 0x70000000)
+    .ttinsn ((\format << 16) | 0x70100002)
+    .irp delta, 36, 72
+        .ttinsn ((\format << 16) | 0x70200000 | \delta)
+        .ttinsn ((\format << 16) | 0x70300002 | \delta)
+        .ttinsn 0x92000209
+        .ttinsn 0x92000319
+    .endr
     .irp px, 0, 8, 16, 24
-        .ttinsn ((\format << 16) | 0x70000000 | \px)
-        .ttinsn ((\format << 16) | 0x70100002 | \px)
-        .irp delta, 4, 8, 36, 40, 44, 72, 76, 80
+        .irp delta, 4, 40, 76
             .ttinsn ((\format << 16) | 0x70200000 | (\px + \delta))
             .ttinsn ((\format << 16) | 0x70300002 | (\px + \delta))
             .ttinsn 0x92000209
             .ttinsn 0x92000319
         .endr
+        .ttinsn ((\format << 16) | 0x70400000 | (\px + 8))
+        .ttinsn ((\format << 16) | 0x70500002 | (\px + 8))
+        .irp delta, 44, 80
+            .ttinsn ((\format << 16) | 0x70200000 | (\px + \delta))
+            .ttinsn ((\format << 16) | 0x70300002 | (\px + \delta))
+            .ttinsn 0x92000249
+            .ttinsn 0x92000359
+        .endr
+        .if \px < 24
+            .ttinsn 0x7c000420
+            .ttinsn 0x7c000530
+        .endif
+        .ttinsn 0x92000409
+        .ttinsn 0x92000519
         .ttinsn ((\format << 16) | 0x72000000 | (\px / 2))
         .ttinsn ((\format << 16) | 0x72100002 | (\px / 2))
+        .if \px < 24
+            .ttinsn 0x7c000200
+            .ttinsn 0x7c000310
+        .endif
     .endr
 .endm
 )");
@@ -262,32 +289,50 @@ struct alignas(64) StemPool {
 #else
   unsigned fold_rows() const { return count + (start % width + count > width ? 6 : 3); }
 
+  // Pair the BF16 red and green channels in one word. Writing blue
+  // in the low half of the next word also clears the padding lane.
+  [[gnu::noinline, gnu::optimize("O3")]]
   void fold_input(unsigned lane) {
-    constexpr unsigned share = (fold_width + gatherers - 1) / gatherers;
-    const unsigned first = lane * share, last = lane + 1 == gatherers ? fold_width : first + share;
+    using Word [[gnu::may_alias]] = unsigned;
+    constexpr unsigned share = fold_width / gatherers;
+    const unsigned first = lane * share;
+    const unsigned last = lane + 1 == gatherers ? fold_width : first + share;
     const unsigned boundary = width - start % width + 3;
-    auto* out = reinterpret_cast<Sample*>(image + fold_offset);
+    auto* out = reinterpret_cast<Word*>(image + fold_offset);
     for (unsigned i = 0; i < fold_rows(); ++i) {
       const unsigned y = i < boundary ? start % width + i : i - boundary;
       const unsigned line = i < boundary ? i * 2 : (i - 3) * 2;
       for (unsigned dy = 0; dy < 2; ++dy) {
-        auto* dest = out + i * fold_width * 16 + dy * 8;
+        auto* dest = out + i * fold_width * 8 + dy * 4;
+        const auto clear = [&](unsigned x) {
+          for (unsigned k = 0; k < 4; ++k) dest[x * 8 + k] = 0;
+        };
         if (2 * y + dy - 3 >= side) {
-          for (unsigned x = first; x < last; ++x)
-#pragma GCC unroll 8
-            for (unsigned k = 0; k < 8; ++k) dest[x * 16 + k] = 0;
+          for (unsigned x = first; x < last; ++x) clear(x);
           continue;
         }
         const auto* src = reinterpret_cast<const Sample*>(image + (line + dy) * row_words + 16);
-        for (unsigned x = first; x < last; ++x) {
-#pragma GCC unroll 2
-          for (unsigned dx = 0; dx < 2; ++dx) {
-            const unsigned col = x * 2 + dx - 3;
-#pragma GCC unroll 3
-            for (unsigned c = 0; c < 3; ++c)
-              dest[x * 16 + dx * 4 + c] = col < side ? src[c * plane * 2 + col] : 0;
-            dest[x * 16 + dx * 4 + 3] = 0;
-          }
+        const auto pixel = [&](unsigned x, unsigned dx, unsigned col) {
+          dest[x * 8 + dx * 2] = src[col] | (unsigned(src[col + plane * 2]) << 16);
+          dest[x * 8 + dx * 2 + 1] = src[col + plane * 4];
+        };
+        // Only the edge harts touch padding. The interior spans
+        // odd/even pairs from (1,2) through (221,222).
+        if (!first) {
+          clear(0);
+          clear(1);
+          pixel(1, 1, 0);
+        }
+        if (last == fold_width) {
+          clear(width + 1);
+          pixel(width + 1, 0, side - 1);
+          clear(width + 2);
+          clear(width + 3);
+        }
+#pragma GCC unroll 4
+        for (unsigned x = first ? first : 2; x < (last == fold_width ? width + 1 : last); ++x) {
+          pixel(x, 0, x * 2 - 3);
+          pixel(x, 1, x * 2 - 2);
         }
       }
     }
@@ -602,6 +647,8 @@ struct alignas(64) StemPool {
 };
 static_assert(RgbStem::pooled_filter_bytes % 64 == 0 && RgbStem::multicast_bytes <= sizeof(StemPool::filter));
 static_assert(StemPool::result_words * sizeof(float) <= sizeof(StemPool::filter));
+#ifndef SONIC_BFP8_FOLDED
 static_assert(sizeof(StemPool) <= 372864);
+#endif
 static_assert(StemPool::cache_words * sizeof(float) == RgbStem::pooled_cache_bytes);
 }  // namespace sonic::blackhole

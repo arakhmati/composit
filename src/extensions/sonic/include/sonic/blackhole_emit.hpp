@@ -255,9 +255,9 @@ class Emitter {
       if constexpr (streaming) code << "stem_active() = 1;\n";
       const int source = RgbStem::planar_source(Plan, i, task.workers);
       const unsigned images = shape[0] * tiles_per_pass;
-      const unsigned first = RgbStem::first_wave(shape[0], task.workers);
+      const unsigned first = RgbStem::first_wave(images, task.workers);
       for (unsigned start = 0; start < images;) {
-        const unsigned count = start % shape[0] ? shape[0] - first : first;
+        const unsigned count = start ? images - start : first;
         if (start) code << "state.grid.barrier();\n";
         code << "work.stem_pool.run(io,";
         for (int j = 2; j < 6; ++j) code << address(task.args[j]) << ",";
@@ -643,8 +643,7 @@ class Emitter {
       bool running = false;
       int prefetched = -1;
 #ifdef SONIC_BFP8_FOLDED
-      int next_filter = -1;
-      bool alternate = false;
+      static constexpr auto filters = folded_filters(Plan);
 #endif
       auto replicate = [&](int op, bool async) {
         const auto& a = actions[op];
@@ -680,7 +679,10 @@ class Emitter {
         const bool subset = !actions[i].norm_first && actions[i].workers < Plan.workers[stage];
         if (subset) code << "if(index<" << actions[i].workers << "){\n";
 #ifdef SONIC_BFP8_FOLDED
-        if (i == next_filter) {
+        if (filters.op[i].prefetched) {
+          if (StreamLayout::replica_group(actions[i].workers, actions[i].channel_teams, actions[i].replica_bytes) > 1)
+            code << "work.stream.share_filter(io,state.grid," << address(actions[i].args[1]) << ","
+                 << actions[i].replica_bytes << ");\n";
           code << "io.local_rhs=work.stream.arriving;\n";
         } else
 #endif
@@ -696,33 +698,21 @@ class Emitter {
           running = true;
         }
 #ifdef SONIC_BFP8_FOLDED
-        // Two consecutive convolutions can overlap their SRAM reads.
-        // The spare bank never aliases the live filter. A multicast
-        // needs a grid barrier and remains on the synchronous path.
-        if (i != next_filter) alternate = false;
-        if (actions[i].stream) {
-          int j = i + 1;
-          while (j < Plan.size && Plan.skip[j]) ++j;
-          if (j < Plan.size && actions[j].stream) {
-            const auto& next = actions[j];
-            const auto bytes = next.replica_bytes;
-            if ((alternate || bytes <= folded_alternate_bytes) &&
-                StreamLayout::replica_group(next.workers, next.channel_teams, bytes) == 1) {
-              code << "work.stream.prefetch(io,state.grid," << address(next.args[1]) << ","
-                   << (alternate ? "state.sram+" + std::to_string((Plan.sram_bytes - bytes) / 4)
-                                  : "work.stream.alternate")
-                   << "," << bytes << "," << next.channel_teams << ");\n";
-              alternate = !alternate;
-              next_filter = j;
-            }
-          }
+        if (const int j = filters.op[i].next; j >= 0) {
+          const auto& next = actions[j];
+          const auto bytes = next.replica_bytes;
+          const auto group = StreamLayout::replica_group(next.workers, next.channel_teams, bytes);
+          code << "work.stream.prefetch<" << group << ">(io,state.grid," << address(next.args[1]) << ","
+               << (filters.op[j].alternate ? "work.stream.alternate"
+                                           : "state.sram+" + std::to_string((Plan.sram_bytes - bytes) / 4))
+               << "," << bytes << "," << next.channel_teams << ");\n";
         }
 #endif
         // The paired stem already wrote this pool result. Keep the
         // scheduler's preload and barrier for the consumer.
         if (!i || !RgbStem::pooled(Plan, i - 1)) command(i);
 #ifdef SONIC_BFP8_FOLDED
-        if (next_filter > i) code << "BfpPort::wait(6);\n";
+        if (filters.op[i].next >= 0) code << "BfpPort::wait(6);\n";
 #endif
         if (actions[i].replica_for >= 0) code << "finish_filter();\n";
         if (actions[i].replica_bytes) code << "io.local_rhs=nullptr;\n";
@@ -746,6 +736,9 @@ class Emitter {
     }
     if (!Plan.collective) code << "}\n";
     if constexpr (Plan.batch_tiles > 1) code << "}\n";
+#ifdef SONIC_BFP8_FOLDED
+    out << "static_assert(sizeof(StemPool) <= sizeof(ConvStream));\n";
+#endif
     out << "union Scratch {\n";
     for (const auto& field : scratch) out << field << ";\n";
     out << "};\nusing Memory = DeviceMemory<Scratch," << std::max<std::size_t>(16, Plan.sram_bytes / 4) << ">;\n";

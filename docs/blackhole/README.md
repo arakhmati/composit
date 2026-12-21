@@ -306,11 +306,16 @@ their existing schedules.
   in FP32 before quantization. Each 2×2 RGB patch becomes 16 channels
   with a zero in the fourth lane of each pixel. The equivalent 4×4 filter
   covers the padded 7×7 stem. The packer rounds patches and convolution
-  results to BFP8_B. Max pooling produces BF16.
+  results to BFP8_B. At batch 16 the stem uses a single wave, with
+  at most 15 complete rows per worker. Its scratch fits inside the space
+  reserved for subsequent convolutions. Stride-two max pooling reuses
+  the shared column between windows and produces BF16.
 * The matrix unit accumulates into BF16 Dst. The 1×1 kernels run both
-  HiFi2 phases on each 16-channel face before advancing. Spatial kernels
-  process two faces per phase. Of the 53 convolutions, 30 pack the signed
-  result as BFP8_B before bias and 23 accumulate BF16 partials in L1.
+  HiFi2 phases on each 16-channel face before advancing. The 3×3 kernels at
+  128 and 256 input channels use the same order. The narrowest and
+  deepest 3×3 kernels visit two faces per phase. Of the 53 convolutions,
+  30 pack the signed result as BFP8_B before bias and 23 accumulate
+  BF16 partials in L1.
   The first 56×56 spatial convolution and the later ones at that same
   resolution differ here. The deepest spatial filters consume all nine
   taps for each 64-channel group.
@@ -329,9 +334,16 @@ their existing schedules.
   cores per worker sample disjoint chunks directly from packed BFP8_B
   data, preserving each selected pixel’s exponent and mantissas and
   keeping the main branch input intact. Filter prefetches use a second
-  buffer with a separate completion counter.
+  bank with a separate completion counter. For grouped reads, each
+  worker fetches a disjoint piece of the next filter, waits on ID 6,
+  then joins the producer barrier. Workers read their peers’ pieces
+  on ID 12 and wait before unpack. The compiled plan records the
+  consumer in `prefetch_filter_for`.
 * The 7×7 average uses LoFi with BF16 coefficients. The classifier uses
-  HiFi2 with BF16 weights, bias and partials. The device writes 32,000
+  HiFi2 with BF16 weights, bias and partials. The mean tiles occupy
+  stripes in the workers’ existing transfer buffers. Each of 63 workers
+  holds one weight panel for both eight-image groups and issues all
+  eight output rows before waiting. The device writes 32,000
   bytes of BF16 output per batch. Widening the final logits preserves
   their BFP8_B values.
 
@@ -354,8 +366,9 @@ and bias. The team keeps both blocks' filters in SRAM.
 
 Use the reported `mvmul` field for the matrix instruction count.
 Multiplying every `mma` by two would double count the LoFi average.
-Compiler cycle and NoC estimates still approximate the cost of the fused
-kernels. Use simulator counters for comparisons.
+The [warm timing model](calibration.md) reports `warm_estimated_cycles`
+for this schedule separately from the generic launch estimate. Compare
+both with simulator counters and [hardware references](validation.md).
 Matching dtypes does not guarantee bitwise equality across host math
 libraries or model versions.
 
@@ -384,13 +397,12 @@ check. Use the full ImageNet validation split for an accuracy claim.
 
 On all 32 TTNN demo validation images (IDs 40000–40031, in ascending
 order), Sonic and TTNN v0.84.0 both got the same 27 top-1 and 32 top-5
-labels right. Mean per-image correlation with FP32 was 0.993734 for
-Sonic and 0.993692 for TTNN. Sonic was slightly higher on the first
-batch and slightly lower on the second. This used the torchvision
-ImageNet-1K V1 checkpoint `resnet50-0676ba61.pth`, two batches of 16
-and the same normalized images. The earlier paired reduction at
-`ee3b6c3` reproduced all 32,000 TTNN logits bit for bit on this x86
-host. The faster 1×1 kernels reproduced 12,061 exactly.
+labels right. Mean per-image correlation with FP32 was 0.993735 for
+Sonic and 0.993692 for TTNN. This used the torchvision ImageNet-1K V1
+checkpoint `resnet50-0676ba61.pth`, two batches of 16 and the same
+normalized images. The earlier paired reduction at `ee3b6c3` reproduced
+all 32,000 TTNN logits bit for bit on this x86 host. The current schedule
+changes BF16 rounding order and reproduced 12,310 exactly.
 
 The following warm forward counts came from a cycle-approximate simulator
 for one Blackhole with 120 workers. The throughput column assumes 1 GHz.
@@ -401,23 +413,27 @@ for one Blackhole with 120 workers. The throughput column assumes 1 GHz.
 | Sonic `bfp8_b_folded` at `ee3b6c3` | 3,950,071 | 4,051 | 65,267,456 | 1,977,630,608 |
 | Sonic `bfp8_b_folded` at `1e79cfd` | 3,066,137 | 5,218 | 65,267,456 | 1,946,506,688 |
 | Sonic `bfp8_b_folded` at `b8b7657` | 2,522,797 | 6,342 | 65,267,456 | 1,454,413,544 |
-| Sonic `bfp8_b_folded` with wider channel groups | 2,430,428 | 6,583 | 65,267,456 | 1,463,546,832 |
+| Sonic `bfp8_b_folded` at `1d74a4e` | 2,430,428 | 6,583 | 65,267,456 | 1,463,546,832 |
+| Sonic `bfp8_b_folded` with grouped prefetch | 2,280,767 | 7,015 | 65,267,456 | 1,445,302,184 |
 | TTNN v0.84.0 | 2,740,751 | 5,838 | 67,504,128 | 2,103,156,664 |
 
-Compared with `b8b7657`, wider channel groups and staggered reads
-raised throughput by 3.8%. This puts Sonic 12.8% ahead of TTNN in this
-simulation. The number of grid barriers fell from 147 to 142. Larger
-filter copies increased total NoC traffic by 0.6%. All 32,000 Sonic
-logits were unchanged.
+Compared with `1d74a4e`, throughput rose 6.6%. The original v4 timing
+profile puts Sonic 20.2% ahead of TTNN. The number of grid barriers fell
+from 142 to 117. Total NoC traffic fell by 1.2%. The classifier alone
+saved 4,130,768 bytes by reusing its weight panels. The compiler reserved
+1,559,296 bytes of L1 per worker including the firmware, leaving
+13,568 bytes. These are simulator results. See the
+[timing cross-checks](validation.md) for the effect of different timing
+assumptions on the comparison.
 
 The following times sum the intervals between grid barriers for a batch
 of 16. Residual intervals include prefetching the next filter.
 
-| Layers | `ee3b6c3` | `1e79cfd` | `b8b7657` | Wider groups |
-| --- | ---: | ---: | ---: | ---: |
-| 36 pointwise convolutions | 2,322.9 µs | 1,479.5 µs | 1,175.7 µs | 1,095.0 µs |
-| 16 spatial convolutions | 1,214.2 µs | 1,173.6 µs | 999.8 µs | 968.7 µs |
-| 16 residuals | 158.6 µs | 158.6 µs | 106.5 µs | 126.0 µs |
+| Layers | `ee3b6c3` | `1e79cfd` | `b8b7657` | `1d74a4e` | Grouped prefetch |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 36 pointwise convolutions | 2,322.9 µs | 1,479.5 µs | 1,175.7 µs | 1,095.0 µs | 1,090.5 µs |
+| 16 spatial convolutions | 1,214.2 µs | 1,173.6 µs | 999.8 µs | 968.7 µs | 876.0 µs |
+| 16 residuals | 158.6 µs | 158.6 µs | 106.5 µs | 126.0 µs | 127.0 µs |
 
 These estimates exclude compilation and host transfers. Sonic retains
 29,089,856 bytes of folded parameters in L1, reads 4,816,896 bytes of

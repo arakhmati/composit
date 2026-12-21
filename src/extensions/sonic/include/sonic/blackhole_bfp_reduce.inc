@@ -14,9 +14,9 @@
 1:
 .endm
 
-# Shared by the live-Dst and L1-partial reduction loops. Folded 3x3
-# visits both faces of a K=32 tile before advancing the phase. The
-# pointwise and generic paths complete all phases on each K=16 face.
+# Shared by the live-Dst and L1-partial loops. The paired path visits
+# both faces of a K=32 tile before advancing the phase. The single-face
+# path completes all phases on each K=16 face.
 .set BH_REDUCE_STEP, 1
 .ifdef SONIC_BFP8_FOLDED
 .if SONIC_FIDELITY_PHASES == 2

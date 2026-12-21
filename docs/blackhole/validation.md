@@ -53,6 +53,95 @@ changed image order and count the remaining weight reads on every forward.
   requires a deadlock-free routing pattern. Confirm these conditions
   before timing a faster barrier.
 
+## Checking the simulator against Tenstorrent data
+
+Tenstorrent [distinguishes four environments][umd-sim]. TTSim is the
+public functional reference. Tenstorrent also describes craq-sim, VCS
+RTL simulation and ZeBu emulation. [TT-NPE][npe] estimates on-chip
+network performance. It does not time a complete Tensix program.
+
+The original v4 observer is the reference for the [warm compiler
+calibration](calibration.md). We also replayed benchmarks using a second
+profile with [Blackhole network parameters][npe-bh], separate endpoint
+service on each NoC, and format-dependent pack and unpack times. Nominal
+data times for a 32×32 tile are 16 cycles for BF16 unpack, 8 for BFP8_B
+unpack and 16 for 16-bit Dst reads during pack. [TT's isolated unpack
+measurements][unpack-perf] give 16 and 8.9 cycles without BFP8_B address
+updates. Including address updates brought BFP8_B to 15.4 cycles. The
+observer charges executed setup instructions separately. It still
+approximates contention, transfer dependencies and controller polling.
+
+### One GEMM shape on P300
+
+[TT's hardware sweep B][p300] reports the mean firmware span across
+eight iterations at 1.35 GHz. The simulated TTNN v0.84.0 operation used
+2048×2048 inputs, an 8×8 multicast grid, 8×8 output tiles per worker,
+four K tiles per block and 2×2 output subblocks. Both inputs and the
+output use the indicated dtype. We assumed DRAM placement, non-transposed
+multicast, 16-bit Dst, no packer L1 accumulation and approximation off.
+TT did not publish every kernel option. We observed one synchronized
+warm operation with slow dispatch, excluding uploads and output readback.
+
+| HiFi2 matmul | Hardware cycles | Original v4 | Error | Revised profile | Error |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BF16 | 268,028 | 411,787 | +53.6% | 365,541 | +36.4% |
+| BFP8_B | 217,953 | 342,144 | +57.0% | 322,382 | +47.9% |
+
+Each warm execution issued 8,388,608 MVMULs, exactly 131,072 on each
+of 64 workers. Both profiles agreed on the input and output DRAM
+volumes and exceeded 0.998 correlation with PyTorch. The revised profile
+reduced mean absolute percentage error from 55.3% to 42.1%. Counting
+only the last matrix operation would miss the final transfers and
+controller waits.
+
+A one-point correction illustrates the risk of extrapolating. Multiplying
+the BFP8_B estimate by the measured-to-simulated ratio for BF16 leaves
++2.2% error on v4 and +8.5% on the revised profile. The correction
+depends on both shape and format. All ResNet timings use raw estimates.
+
+### LoFi ResNet-50 on one Blackhole
+
+The [TT-Metal v0.84.0 device targets][resnet-ci] use BFP8_B with LoFi
+and report device kernel samples per second. We replayed the pretrained
+TTNN graph with the same precision at two batch sizes. We used the same
+1.35 GHz assumption for both profiles and kept the forward boundary
+fixed, from the first device operation to synchronization after the last.
+Neither profile includes compilation, input upload or output download.
+
+| Batch | Target images/s | Original v4 images/s | Time error | Revised images/s | Time error |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 11,864 | 9,625 | +23.3% | 12,329 | -3.8% |
+| 32 | 14,958 | 10,422 | +43.5% | 14,080 | +6.2% |
+
+Time error compares predicted batch time to batch size divided by target
+throughput. If we scaled the revised estimate to match batch 16 exactly,
+the batch-32 time error would be +10.4%. The targets cover device kernel
+time while the simulator includes controller activity across the whole
+forward. These checks cannot establish hardware accuracy for a different
+fidelity or for Sonic firmware.
+
+### Sensitivity of the HiFi2 comparison
+
+On the same batch of 16, changing the observer to the revised profile gave
+1,859,123 warm cycles for Sonic and 2,281,678 for TTNN v0.84.0. At the
+1 GHz conversion used for the [original comparison](README.md#comparing-accuracy)
+these correspond to 8,606 and 7,012 images/s.
+
+To isolate the effect of the scheduler, we replayed the previous Sonic
+firmware (`1d74a4e`) with the revised observer. It took 2,004,710 cycles.
+Sonic throughput rose 7.8% under the revised profile and 6.6% under v4.
+Changing profiles preserved each implementation's logits, MVMUL counts
+and DRAM and NoC traffic. Neither timing profile has been verified on
+a board running the compiled Sonic program.
+
+[resnet-ci]: https://github.com/tenstorrent/tt-metal/blob/c40b7c5b1500895aee617f38621179d2c3d513e4/models/demos/vision/classification/resnet50/blackhole/tests/test_perf_device_resnet50.py#L17-L22
+
+[umd-sim]: https://github.com/tenstorrent/tt-umd/issues/3643
+[npe]: https://github.com/tenstorrent/tt-npe
+[npe-bh]: https://github.com/tenstorrent/tt-npe/blob/df6b7e744f9bced39d713d6c758c051f11c09a65/tt_npe/cpp/include/device_models/blackhole.hpp#L408-L490
+[unpack-perf]: https://github.com/tenstorrent/tt-metal/issues/58712
+[p300]: https://github.com/tenstorrent/tt-metal/issues/57806
+
 ## Independent checks on hardware
 
 Time a warmed launch from the first controller entry through the last

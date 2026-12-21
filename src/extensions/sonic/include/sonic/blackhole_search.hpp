@@ -6,6 +6,10 @@
 #include "blackhole_layout.hpp"
 #include "blackhole_batch_cost.hpp"
 #include "blackhole_precision.hpp"
+#ifdef SONIC_BFP8_FOLDED
+#include "blackhole_bfp_validate.hpp"
+#include "blackhole_folded_cost.hpp"
+#endif
 
 namespace sonic::blackhole {
 
@@ -417,6 +421,16 @@ struct Search {
     return result;
   }();
 
+#ifdef SONIC_BFP8_FOLDED
+  static constexpr auto filters = folded_filters(scheduled);
+  static constexpr bool calibrated = folded_cost::calibrated(rates, scheduled.batch_tiles, Plan::cores) &&
+                                     valid_folded_plan(scheduled);
+  static constexpr auto warm = [] consteval {
+    if constexpr (calibrated) return folded_cost::predict(scheduled, best.operations);
+    else return folded_cost::Prediction<Plan::size>{};
+  }();
+#endif
+
   static consteval unsigned next_search() {
     for (const auto* c : options)
       if (c && c != &best && feasible(*c)) return Rejected | bit(best);
@@ -428,6 +442,8 @@ struct Search {
     out << "{";
     write_cost(out, best.total);
 #ifdef SONIC_BFP8_FOLDED
+    if constexpr (calibrated)
+      out << ",\"warm_calibration\":\"folded_b16_sim_v4\",\"warm_estimated_cycles\":" << warm.total;
     out << ",\"batch_tiles_per_pass\":" << folded_tiles_per_pass(scheduled.batch_tiles)
         << ",\"mvmul\":" << 2 * best.total.mma - best.operations[Plan::size - 3].mma;
 #endif
@@ -522,6 +538,8 @@ struct Search {
       if (a.tiled_output) out << ",\"output_tile\":[8,128]";
 #ifdef SONIC_BFP8_FOLDED
       constexpr int last = Plan::size - 1;
+      if (filters.op[i].next >= 0) out << ",\"prefetch_filter_for\":" << filters.op[i].next;
+      if constexpr (calibrated) out << ",\"warm_estimated_cycles\":" << warm.operations[i];
       const bool stem = RgbStem::selected(plan, i);
       const bool pool = plan.nodes[i].kind == Op::pool;
       const bool bf16_src = stem || (a.stream && plan.nodes[a.args[0]].kind == Op::pool);
@@ -538,6 +556,8 @@ struct Search {
 #ifdef SONIC_BFP8_FOLDED
         const auto& image = plan.kernel(i);
         const auto partial = bfp_partial_tiles(plan, i);
+        const auto group = StreamLayout::replica_group(a.workers, a.channel_teams, a.replica_bytes);
+        const auto tags = !filters.op[i].prefetched ? "[]" : group > 1 ? "[6,12]" : "[6]";
         const auto readers = bfp_readers(image.kh, plan.width(a.args[0]));
         const unsigned width = plan.width(i) / a.channel_teams;
         const unsigned columns = plan.actions[a.args[1]].bfp_columns;
@@ -545,9 +565,10 @@ struct Search {
             << ",\"spatial_waves\":" << folded_waves(image.dim(0) * folded_tiles_per_pass(plan.batch_tiles),
                    image.kh, image.sh, plan.width(a.args[0]), width, a.channel_teams)
             << ",\"activation_readers\":" << readers
-            << ",\"reduction_step\":" << (image.kh == 1 ? 16 : 32)
+            << ",\"reduction_step\":" << bfp_reduction_step(image.kh, plan.width(a.args[0]), partial)
             << ",\"noc_transaction_ids\":{\"activation\":" << (readers == 2 ? "[1,3,7,9]" : "[1,3]")
-            << ",\"filter\":[6],\"bias\":[10],\"output\":[4,5]"
+            << ",\"filter\":" << tags
+            << ",\"bias\":[10],\"output\":[4,5]"
             << (image.kh == 3 ? ",\"halo\":[11]}" : "}")
             << ",\"partial_format\":\"" << (partial ? "bf16" : "bfp8_b") << "\""
             << ",\"partial_channels\":" << (partial ? partial * 16 : plan.width(a.args[0]) * image.kh * image.kw)

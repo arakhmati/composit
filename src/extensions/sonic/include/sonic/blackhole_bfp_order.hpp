@@ -33,12 +33,50 @@ constexpr unsigned folded_strip_step(unsigned rows, unsigned kh, unsigned stride
 // The folded emitter and its compile-time layout checks agree on the
 // full Blackhole worker grid. Separate readers own disjoint panels.
 inline constexpr unsigned folded_workers = 120;
+// Number of 144-byte mean tiles served by one classifier SRAM owner.
+inline constexpr unsigned folded_mean_stripe = 8;
 constexpr unsigned bfp_readers(unsigned kh, unsigned channels) {
   return kh == 1 && channels >= 256 ? 2 : 1;
 }
 
+// A single MOP retires both HiFi2 phases of one 16-channel face.
+// Pair faces at the narrowest width and for the grouped unpack.
+constexpr unsigned bfp_reduction_step(unsigned kh, unsigned channels, unsigned partial_tiles) {
+  return kh == 1 || (partial_tiles && channels >= 128 && channels <= 256) ? 16 : 32;
+}
+
 // Also overlap a full 3x3x512 filter for a 32-column team.
 inline constexpr unsigned folded_alternate_bytes = 9 * 512 * 32 / 16 * 17;
+
+// A prefetch can overlap one operation. The producer's grid barrier
+// makes every worker's seed visible before peers read it. The normal
+// filter slot is reusable only when the live filter is in the spare
+// bank. A residual with a dedicated replica already owns the next slot.
+struct FoldedFilter {
+  int next{-1};
+  bool prefetched{}, alternate{};
+};
+
+template <class Plan>
+consteval auto folded_filters(const Plan& plan) {
+  struct Schedule { FoldedFilter op[Plan::size]{}; } schedule;
+  int prev = -1;
+  for (int i = 0; i < Plan::size; ++i) {
+    if (plan.skip[i]) continue;
+    const int from = prev;
+    prev = i;
+    const auto& consumer = plan.actions[i];
+    if (from < 0 || !consumer.stream) continue;
+    const auto& producer = plan.actions[from];
+    if (!producer.stream && !(producer.local_residual && producer.replica_for < 0)) continue;
+    const bool spare = !schedule.op[from].alternate;
+    if ((spare && consumer.replica_bytes > folded_alternate_bytes) || !plan.barrier_after(from)) continue;
+    schedule.op[from].next = i;
+    schedule.op[i].prefetched = true;
+    schedule.op[i].alternate = spare;
+  }
+  return schedule;
+}
 
 // Match TTNN ResNet-50 partial storage boundaries. A single K
 // block packs the signed BFP8_B result before bias. Multiple blocks

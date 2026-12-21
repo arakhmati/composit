@@ -105,13 +105,15 @@ def test_folded_resnet50(tmp_path):
     assert perf["dram_write_bytes"] == 32000
     ops = perf["operations"]
     assert sum(op["mvmul"] for op in ops) == perf["mvmul"]
+    assert perf["warm_calibration"] == "folded_b16_sim_v4"
+    assert 0 < perf["warm_estimated_cycles"] == sum(op["warm_estimated_cycles"] for op in ops)
     convs = [o for o in ops if o.get("conv_norm")]
     assert len(convs) == 53
     assert all(o["weight_format"] == o["bias_format"] == o["output_format"] == "bfp8_b" for o in convs)
     assert all(o["accumulator_format"] == "bf16" and o["fidelity_phases"] == 2 for o in convs)
     assert Counter(o["partial_format"] for o in convs) == {"bf16": 23, "bfp8_b": 30}
     assert Counter(o["input_format"] for o in convs) == {"bf16": 3, "bfp8_b": 50}
-    assert Counter(o["reduction_step"] for o in convs[1:]) == {16: 36, 32: 16}
+    assert Counter(o["reduction_step"] for o in convs[1:]) == {16: 46, 32: 6}
     assert Counter(o["spatial_waves"] for o in convs[1:]) == {1: 44, 2: 8}
     # In the 14x14 stage each contraction reads one 128-column filter
     # per team. Each expansion shares inputs between two such blocks.
@@ -125,8 +127,22 @@ def test_folded_resnet50(tmp_path):
     # Half-stripe cuts keep the 28x28 projection to 28 strips per worker.
     assert projections[((64, 128, 512), 2, 144, 7168)] == 1
     assert {o["activation_readers"] for o in convs[1:]} == {1, 2}
+    # The first filter uses a synchronous grid barrier after pooling.
+    # Subsequent convolutions reuse the preceding producer's barrier.
+    prefetches = {op["prefetch_filter_for"] for op in ops if "prefetch_filter_for" in op}
+    assert prefetches == {op["index"] for op in convs[2:]}
+    for producer, consumer in zip(ops, ops[1:]):
+        if "prefetch_filter_for" in producer:
+            assert producer["prefetch_filter_for"] == consumer["index"]
+    assert Counter(tuple(op["noc_transaction_ids"]["filter"]) for op in convs[1:]) == {
+        (): 11,
+        (6,): 25,
+        (6, 12): 16,
+    }
     for op in convs[1:]:
         ids = op["noc_transaction_ids"]
+        if 12 in ids["filter"]:
+            assert op["filter_replica_group"] == 10 and op["index"] in prefetches
         if op["reduction_step"] == 32:
             assert ids["halo"] == [11]
         assert len(ids["activation"]) == 2 * op["activation_readers"]

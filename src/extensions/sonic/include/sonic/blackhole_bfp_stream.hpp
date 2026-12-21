@@ -79,7 +79,7 @@ struct alignas(64) ConvStream {
   bool reuse_halo;
   alignas(64) float partial[64 * 128 / 2];
   alignas(64) float alternate[folded_alternate_bytes / 4];
-  const float* arriving;
+  float* arriving;
   const Geometry* shape;
   const DeviceIO* device;
   const float* filter;
@@ -185,10 +185,9 @@ struct alignas(64) ConvStream {
     blocks([&](unsigned b, unsigned start, unsigned strips, unsigned col, unsigned nc, unsigned pitch) {
       if constexpr (Math) {
         if (!b) fetched[0].wait(1);
-        // A single tap can retire both HiFi2 phases of a face with one
-        // MOP. Keep paired faces for the nine-tap reduction order.
-        if (taps == 1 && s.partial_tiles) bh_partial_math_k16(tiles, nc, strips, slice, s.partial_tiles, partial);
-        else if (taps == 1) bh_bfp_reduce_math_k16(tiles, nc, strips, slice);
+        const bool single = bfp_reduction_step(s.kh, s.channels, s.partial_tiles) == 16;
+        if (single && s.partial_tiles) bh_partial_math_k16(tiles * taps, nc, strips, slice, s.partial_tiles, partial);
+        else if (single) bh_bfp_reduce_math_k16(tiles * taps, nc, strips, slice);
         else if (s.partial_tiles) bh_partial_math(tiles * taps, nc, strips, slice, s.partial_tiles, partial);
         else bh_bfp_reduce_math(tiles * taps, nc, strips, slice);
         DeviceIO::mma(tiles * taps * strips * (nc / 16));
@@ -203,6 +202,7 @@ struct alignas(64) ConvStream {
             BfpPort::wait(read_id(slot, lane));
           }
         }
+        if (!b && s.channel_teams == 1) BfpPort::wait(12);
         if (taps == 9) {
           // The deepest 3x3 filter groups all nine taps for each
           // 64-channel slice. No im2col copy or extra NoC pass.
@@ -228,11 +228,22 @@ struct alignas(64) ConvStream {
     });
   }
 
-  template <class IO>
+  template <unsigned Group, class IO>
   void prefetch(IO& io, grid::Grid& grid, unsigned source, float* dst, unsigned bytes, unsigned teams) {
     auto* noc = BfpPort::registers();
     noc[6] = 6u << 10;
-    arriving = replicate_filter<1, true>(io, grid, source, dst, bytes, teams);
+    arriving = dst;
+    replicate_filter<Group, true>(io, grid, source, dst, bytes, teams);
+    noc[6] = 0;
+  }
+
+  // Collect the pieces of a single-team filter from the other nine
+  // workers. Their fragments became visible at the previous barrier.
+  template <class IO>
+  void share_filter(IO& io, grid::Grid& grid, unsigned source, unsigned bytes) {
+    auto* noc = BfpPort::registers();
+    noc[6] = 12u << 10;
+    replicate_filter<10, true, true>(io, grid, source, arriving, bytes);
     noc[6] = 0;
   }
 
