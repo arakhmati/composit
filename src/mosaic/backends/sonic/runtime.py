@@ -171,6 +171,7 @@ def compile_graph(
     autotune=False,
     performance_model=None,
     fidelity_phases=4,
+    precision="fp32",
     constants=(),
     num_threads=1,
     reuse_buffers=True,
@@ -192,6 +193,10 @@ def compile_graph(
     if type(autotune) is not bool:
         raise TypeError("autotune must be a bool")
     validate_fidelity(fidelity_phases)
+    if precision not in ("fp32", "bfp8_b_weights", "bfp8_b"):
+        raise ValueError("precision must be 'fp32', 'bfp8_b_weights' or 'bfp8_b'")
+    if precision != "fp32" and (target != "blackhole" or not autotune or not fuse_kernels):
+        raise ValueError("Reduced precision requires a fused, autotuned single Blackhole graph")
     if target == "cpu" and fidelity_phases != 4:
         raise ValueError("fidelity_phases requires a Sonic Blackhole target")
     if target == "cpu" and (autotune or performance_model is not None):
@@ -204,6 +209,8 @@ def compile_graph(
         if threads != 1 or len(options) != 1:
             raise ValueError("Blackhole selects cores automatically. Only memory_limit_bytes applies")
         if any(isinstance(var, DecoderLayer) for var in output_vars):
+            if precision != "fp32":
+                raise ValueError("Reduced precision requires a convolution graph")
             if len(output_vars) != 1 or constants or input_var_to_scheme or not reuse_buffers or not fuse_kernels:
                 raise ValueError("V4 requires a standalone fused decoder. Bind its weights with session()")
             from .blackhole_v4 import DecoderBlock
@@ -239,6 +246,7 @@ def compile_graph(
             autotune=autotune,
             performance_model=performance_model,
             fidelity_phases=fidelity_phases,
+            precision=precision,
         )
     requested = set(outputs)
     graph = matmul.mark_frozen_panels(graph, frozen, requested)

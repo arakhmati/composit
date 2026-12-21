@@ -1,6 +1,9 @@
 #pragma once
 
 #include "blackhole_epilogue.hpp"
+#ifdef SONIC_BFP8_ACTIVATIONS
+#include "blackhole_bfp_act.hpp"
+#endif
 #include "blackhole_harts.hpp"
 #include "blackhole_image.hpp"
 #include "blackhole_io.hpp"
@@ -24,6 +27,9 @@ struct alignas(64) ConvStream : StreamLayout {
     unsigned defer_stores, cut_strips, channel_teams;  // Zero cut_strips selects a rectangular partition.
     unsigned retain_words, consume_words;
     bool tiled_input{}, tiled_output{}, sampled_input{}, replicated{};
+#ifdef SONIC_BFP8_WEIGHTS
+    unsigned bfp_depth{};  // K extent of one packed panel group.
+#endif
     Image::Divisors divisors{oh, ow, kw * channels};
     bool shift = (channel_teams > 1 || (replicated && channels == 64)) &&
                  shift_window(channels, kh, kw, sh, sw, ph, pw, oc / channel_teams);
@@ -371,7 +377,11 @@ struct alignas(64) ConvStream : StreamLayout {
       // slices. TRISC0 can feed the complete contiguous activation
       // group. Math and pack keep the original FP32 reduction order.
       // A tiled input changes row layout at each depth boundary.
+#ifdef SONIC_BFP8_WEIGHTS
+      const unsigned span = Pipe == 0 ? s.bfp_depth : depth;
+#else
       const unsigned span = Pipe == 0 && local && !s.tiled_input && nc <= 64 ? s.input_pitch : depth;
+#endif
       unsigned offset = 0;
       for (unsigned start = 0, slice = 0; start < k; start += span, ++slice) {
         const unsigned tiles = Image::smaller(span, k - start) / 16;
@@ -384,7 +394,13 @@ struct alignas(64) ConvStream : StreamLayout {
             filters.wait(seq + 1);
             Port::wait(rhs_id(seq));
           }
-          const float* filter = local ? local + (col - first_col) * k + start * 16 : filter_slot(seq);
+#ifdef SONIC_BFP8_WEIGHTS
+          // Each group of 64 FP32 words occupies 17 packed words.
+          const unsigned filter_offset = ((col - first_col) * k + start * nc) / 64 * 17;
+#else
+          const unsigned filter_offset = (col - first_col) * k + start * 16;
+#endif
+          const float* filter = local ? local + filter_offset : filter_slot(seq);
           // A retained row spans the complete pointwise reduction and
           // never uses an activation signal or a gather transaction.
           const float* lhs = s.consume_words ? sums + (output_tiles * 128 - s.consume_words) + (row - first_row) * k
@@ -396,7 +412,11 @@ struct alignas(64) ConvStream : StreamLayout {
           // A zero high half selects ordinary dense rows.
           const auto x = s.halo || s.strided_halo ? row % s.ow : 0;
           const auto layout = s.halo || s.strided_halo ? pitch | (x << 16) | (s.ow << 24) : pitch;
+#ifdef SONIC_BFP8_WEIGHTS
+          bh_split_unpack_bfp8(lhs + x * s.unpack_pitch, filter, tiles, layout, nc, tiles * 16, strips, slice);
+#else
           bh_split_unpack(lhs + x * s.unpack_pitch, filter, tiles, layout, nc, local && nc > 16 ? k : span, strips, slice);
+#endif
           if (!local) consumed.publish(++seq);
           offset += span;
           if (s.input_pitch != k && (offset >= s.input_pitch || start + span >= k)) {
@@ -417,7 +437,14 @@ struct alignas(64) ConvStream : StreamLayout {
         computed.wait(block);
         packed.wait(block);
         const float* params = local ? parameters() + (col - first_col) : norm[(block - 1) & 1];
+#ifdef SONIC_BFP8_ACTIVATIONS
+        // The next gather still reads 32-bit rows. Pack the final values
+        // from Dst once, then expand the rounded groups in place.
+        bh_conv_epilogue_bfp8(result, params, nc, s.relu, strips, local ? team_channels : nc);
+        bh_expand_bfp8(result, result, strips * (nc / 16));
+#else
         bh_conv_epilogue(result, params, nc, s.relu, strips, local ? team_channels : nc);
+#endif
         normalized.publish(block);
       } else {
         (Pipe == 1 ? computed : packed).publish(block);
@@ -547,8 +574,12 @@ struct alignas(64) ConvStream : StreamLayout {
             ConvEpilogue{norm[block & 1]}.load(port, job.mean, job.inverse, job.gain, job.bias, col, nc);
           auto* rhs = filter_slot(seq);
           const unsigned count = Image::smaller(depth, k - start);
+#ifdef SONIC_BFP8_WEIGHTS
+          port.read(job.weight + (col * k + start * nc) / 16 * 17, rhs, count * nc / 16 * 17);
+#else
           for (unsigned j = 0; j < nc; j += 16)
             port.read(job.weight + ((col + j) * k + start * 16) * 4, rhs + j * depth, count * 64);
+#endif
           filters.publish(++seq);
           if (start == 0) store_previous();
         }

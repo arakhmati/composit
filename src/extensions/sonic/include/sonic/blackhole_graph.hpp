@@ -31,6 +31,9 @@ struct Action {
   int load_before{-1}, prefetch_at{-1};
   bool pinned{};
   unsigned prefetch_id{};  // Zero keeps the blocking transfer at first use.
+  // Zero storage_bytes keeps the graph's original element representation.
+  // BFP8_B has a grouped exponent header, BF16 has no header.
+  unsigned storage_bytes{}, bfp_columns{}, bfp_depth{}, bfp_group_tiles{};
   unsigned blocking{};  // Index into the product kernel block shapes.
   bool packed_rhs{}, row_input{}, broadcast_lhs{}, stream{};
   bool defer_stores{}, tiled_input{}, tiled_output{};
@@ -328,9 +331,13 @@ struct Graph {
       return source_slice(use, rank);
     return {0, static_cast<unsigned>(volumes[i] * 4)};
   }
+  constexpr std::size_t input_bytes(int i) const {
+    return actions[i].storage_bytes ? actions[i].storage_bytes : volumes[i] * 4;
+  }
   constexpr unsigned input_begin(int i, unsigned rank) const { return input_slice(i, rank).begin; }
   constexpr unsigned input_end(int i, unsigned rank) const {
-    return input_slice(i, rank).end * (i == Batch::layout.input ? batch_tiles : 1);
+    const auto end = actions[i].storage_bytes ? actions[i].storage_bytes : input_slice(i, rank).end;
+    return end * (i == Batch::layout.input ? batch_tiles : 1);
   }
   constexpr unsigned output_end(int i, unsigned rank) const {
     const int src = root(i);

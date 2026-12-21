@@ -1,4 +1,4 @@
-"""Verify Blackhole's width-sensitive panel counts and normalized FP32 stores."""
+"""Verify Blackhole's width-sensitive panel counts and normalized FP32 and BFP8_B stores."""
 
 import os
 import shutil
@@ -51,12 +51,28 @@ int main() {
     subprocess.run([binary], check=True)
 
 
+def _pack_activations(values):
+    # PACK rounds ties away from zero. Each 8x16 chunk has one
+    # exponent per row and eight zero padding bytes before its codes.
+    rows = values.reshape(-1, 8, 16)
+    peak = np.max(np.abs(rows), axis=-1)
+    exponent = np.frexp(peak)[1]
+    step = np.exp2(exponent - 7)
+    magnitude = np.minimum(np.floor(np.abs(rows) / step[..., None] + 0.5), 127).astype(np.uint8)
+    magnitude[(rows < 0) & (magnitude != 0)] |= 128
+    packed = np.zeros((len(rows), 144), dtype=np.uint8)
+    packed[:, :8] = np.where(peak == 0, 0, exponent + 126)
+    packed[:, 16:] = magnitude.reshape(-1, 128)
+    return packed.ravel()
+
+
 @pytest.mark.skipif(
     not os.getenv("TT_METAL_SIMULATOR")
     or not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),
     reason="requires Blackhole TTSim and a RISC-V C++26 compiler",
 )
-def test_normalization_changes_panel_width_in_place(tmp_path):
+@pytest.mark.parametrize("bfp8", [False, True], ids=["fp32", "bfp8_b"])
+def test_normalization_changes_panel_width_in_place(tmp_path, bfp8):
     from mosaic.backends.sonic import blackhole_compiler, ttsim
 
     rng = np.random.default_rng(563)
@@ -68,19 +84,37 @@ def test_normalization_changes_panel_width_in_place(tmp_path):
     first = 0
     # Short final groups, a full stem row and a switch back to the
     # generic broadcast path. Leave the final part of the buffer untouched.
-    for width, strips, relu in ((32, 5, True), (64, 14, True), (128, 1, False), (80, 7, False)):
+    for width, strips, relu, compress in (
+        (32, 5, True, bfp8),
+        (64, 14, True, bfp8),
+        (128, 1, False, bfp8),
+        (80, 7, False, bfp8),
+        (16, 1, False, bfp8),
+        (48, 1, True, bfp8),
+        (96, 1, False, bfp8),
+        (112, 1, True, bfp8),
+        (16, 1, True, False),  # Check FP32 restoration after a compressed panel.
+    ):
         end = first + width * strips * 8
         data[first] = -0.0
         mean, inverse, gain, bias = params[:, :width]
         result = (data[first:end].reshape(-1, width) - mean) * inverse * gain + bias
         if relu:
             result = np.where(result < 0, np.float32(0), result)
-        expected[first:end] = result.ravel()
-        calls.append(f"  bh_conv_epilogue(sums + {first}, params, {width}, {int(relu)}, {strips}, 160);")
+        if compress:
+            kernel = "bh_conv_epilogue_bfp8"
+            packed = _pack_activations(result)
+            # The rest of the original FP32 input must remain untouched.
+            expected[first:end].view(np.uint8)[: packed.size] = packed
+        else:
+            kernel = "bh_conv_epilogue"
+            expected[first:end] = result.ravel()
+        calls.append(f"  {kernel}(sums + {first}, params, {width}, {int(relu)}, {strips}, 160);")
         first = end
 
     source = tmp_path / "epilogue.cpp"
-    source.write_text("""
+    activation = 'asm(".equ SONIC_BFP8_ACTIVATIONS, 1");\n' if bfp8 else ""
+    source.write_text(activation + """
 #include "blackhole_epilogue.hpp"
 #include "blackhole_noc.hpp"
 asm(".equ SONIC_VECTOR, 1");

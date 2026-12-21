@@ -56,6 +56,7 @@ def compile(
     autotune=False,
     performance_model=None,
     fidelity_phases=4,
+    precision="fp32",
     memory_limit_bytes=None,
     arena_sizes=(),
 ):
@@ -70,7 +71,12 @@ def compile(
     Set autotune=True to search Blackhole schedules at compile time. Supply
     performance_model to override individual cost model rates. Set fidelity_phases
     to 1–4 to select Blackhole matrix precision. Four phases are the default.
+    For fused, autotuned single-Blackhole convolution graphs, set precision to
+    "bfp8_b_weights" for compact filters or "bfp8_b" to also round activations.
+    Both accept FP32 inputs. Inspect run.plan["precision_inputs"] for physical formats.
     """
+    if backend != "sonic" and precision != "fp32":
+        raise ValueError("Reduced precision requires a Sonic Blackhole target")
     if backend != "sonic" and (type(fidelity_phases) is not int or fidelity_phases != 4):
         raise ValueError("fidelity_phases requires a Sonic Blackhole target")
     if backend != "sonic" and (autotune is not False or performance_model is not None):
@@ -88,6 +94,7 @@ def compile(
             autotune=autotune,
             performance_model=performance_model,
             fidelity_phases=fidelity_phases,
+            precision=precision,
             reuse_buffers=reuse_buffers,
             fuse_kernels=fuse_kernels,
             num_threads=num_threads,
@@ -203,6 +210,7 @@ def evaluate(
     autotune=False,
     performance_model=None,
     fidelity_phases=4,
+    precision="fp32",
     memory_limit_bytes=None,
     arena_sizes=(),
 ):
@@ -228,6 +236,7 @@ def evaluate(
         autotune=autotune,
         performance_model=performance_model,
         fidelity_phases=fidelity_phases,
+        precision=precision,
         memory_limit_bytes=memory_limit_bytes,
         arena_sizes=tuple(arena_sizes),
     )

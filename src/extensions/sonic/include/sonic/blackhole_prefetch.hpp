@@ -26,7 +26,7 @@ consteval auto pin_inputs(Plan p) {
     else candidates[count++] = i;
   }
   std::sort(candidates.begin(), candidates.begin() + count, [&](int a, int b) {
-    return p.volumes[a] != p.volumes[b] ? p.volumes[a] < p.volumes[b] : a < b;
+    return p.input_bytes(a) != p.input_bytes(b) ? p.input_bytes(a) < p.input_bytes(b) : a < b;
   });
   const auto workers = p.workers[0];
   auto high = (p.sram_bytes - tail) * workers;
@@ -36,7 +36,7 @@ consteval auto pin_inputs(Plan p) {
     // Preserve the parity of each page for the packed two-port upload.
     const auto align = p.packed_input[i] ? 2 * Plan::stripe : 64u;
     const auto start = high + ((a.address - high) & (align - 1));
-    const auto end = start + arena::detail::align(p.volumes[i] * 4);
+    const auto end = start + arena::detail::align(p.input_bytes(i));
     if (end > ((Plan::capacity - tail) / Plan::stripe * Plan::stripe) * workers) continue;
     a.address = Plan::local + start;
     a.pinned = true;
@@ -93,7 +93,7 @@ consteval auto prefetch_plan(Plan plan, std::size_t arena = 0) {
     if (!a.preload && a.address >= Plan::local && plan.slots[i].bytes) {
       resident[count++] = {a.address, unsigned(a.address + plan.slots[i].bytes), int(plan.slots[i].last_use), i};
     } else if (a.preload && a.load_before < 0) {
-      resident[count++] = {a.address, unsigned(a.address + plan.volumes[i] * 4), Plan::size, 0};
+      resident[count++] = {a.address, unsigned(a.address + plan.input_bytes(i)), Plan::size, 0};
     }
     // Never cross a deferred barrier or split a fused stem and pool.
     if (boundary[i]) ready = i;
@@ -123,7 +123,7 @@ consteval auto prefetch_plan(Plan plan, std::size_t arena = 0) {
       while (j < count && ids[j - first] != id) ++j;
       if (j != count) continue;
       ids[j - first] = id;
-      resident[count++] = {a.address, unsigned(a.address + plan.volumes[id] * 4), op, 0};
+      resident[count++] = {a.address, unsigned(a.address + plan.input_bytes(id)), op, 0};
     }
     for (unsigned j = first; j < count; ++j) {
       const int id = ids[j - first];

@@ -1,6 +1,10 @@
 #pragma once
 
 #include "blackhole_online.hpp"
+#ifdef SONIC_BFP8_ACTIVATIONS
+#include "blackhole_bfp_act.hpp"
+#include "blackhole_bfp_pack.hpp"
+#endif
 #include "blackhole_vector.hpp"
 #include "graph_op.hpp"
 
@@ -145,6 +149,14 @@ struct Elementwise {
       return io.arena + io.page_group((address - IO::sram_base) / IO::sram_stripe) * words;
     };
     if (count) bh_residual_local(local(a), local(b), local(out), count);
+#ifdef SONIC_BFP8_ACTIVATIONS
+    // Residuals are local and start at a stripe boundary. Never write
+    // into the following allocation when the last stripe is partial.
+    if (count && count % 128 == 0) {
+      bh_compress_bfp8(local(out), local(out), count / 128);
+      bh_expand_bfp8(local(out), local(out), count / 128);
+    }
+#endif
   }
 
   // Address both operands in whole 64-float SFPU groups. For a
@@ -318,6 +330,12 @@ struct Elementwise {
         for (unsigned c = 0; c < Tile; ++c) sums[c] += scratch[c];
       }
       for (unsigned c = 0; c < Tile; ++c) sums[c] *= factor;
+#ifdef SONIC_BFP8_ACTIVATIONS
+      if constexpr (Tile == 128) {
+        bh_compress_bfp8(sums, sums, 1);
+        bh_expand_bfp8(sums, sums, 1);
+      }
+#endif
       io.write(out + pos * 4, sums, Tile * 4);
     }
   }

@@ -128,6 +128,23 @@ struct Estimate : Cost {
     score(rates, replay_words * rates.scalar_cycles, plus(loop_cycles - overlap, plus(control, queue)));
   }
 
+  // Single-chip transfers may shrink after scheduling. Recompute the
+  // bandwidth limits from the updated bank counters without charging
+  // scalar work or synchronization a second time.
+  constexpr void rescore_transfers(unsigned workers, Rates rates) {
+    busiest_bank_bytes = 0;
+    busiest_noc_bytes = round_up_div(noc_bytes, workers);
+    for (unsigned b = 0; b < 8; ++b) {
+      const auto bytes = reads[b] + writes[b];
+      busiest_bank_bytes = std::max(busiest_bank_bytes, bytes);
+      busiest_noc_bytes = std::max({busiest_noc_bytes, port1[b], bytes - port1[b]});
+    }
+    dram_cycles = round_up_div(busiest_bank_bytes, rates.dram_bytes_per_cycle);
+    noc_cycles = round_up_div(busiest_noc_bytes, rates.noc_bytes_per_cycle);
+    const auto work = std::max({compute_cycles, dram_cycles, noc_cycles});
+    estimated_cycles = plus(work, plus(sync_cycles, firmware_cycles));
+  }
+
   constexpr void accumulate(const Estimate& op) {
     for (unsigned b = 0; b < 8; ++b) {
       reads[b] = plus(reads[b], op.reads[b]);
@@ -258,16 +275,17 @@ constexpr void stem_cost(Estimate& e, const auto& p, int i, const ProductWork& w
     e.local_bytes -= bytes - bytes / workers;
     const unsigned images = op.dim(0), first = RgbStem::first_wave(images, workers);
     const int src = RgbStem::planar_source(p, i, workers);
-    if (src >= 0) e.access(p, src, p.volumes[src] * 4);
+    constexpr Count sample_bytes = RgbStem::planar_sample_bytes;
+    if (src >= 0) e.access(p, src, p.volumes[src] * sample_bytes);
     for (unsigned start = 0; start < images;) {
       const unsigned count = start ? images - start : first;
       const unsigned rows = count * oh;
-      // The two gather harts share 57 loads and 147 stores for each
+      // The two gather harts share 57 source samples and 147 stores for each
       // group of seven horizontal patches in a kernel row.
       constexpr Count expand = 57 + 147;
       if (src >= 0) {
         // Each wave starts on port zero even after an odd image count.
-        const Count plane = h * w * sizeof(float);
+        const Count plane = h * w * sample_bytes;
         for (unsigned c = 1; c < count * 3; c += 2) {
           const auto begin = p.actions[src].address + (3 * start + c) * plane;
           for (unsigned b = 0; b < 8; ++b)
@@ -276,18 +294,21 @@ constexpr void stem_cost(Estimate& e, const auto& p, int i, const ProductWork& w
         Count rebuilds = count;
         for (unsigned j = 1; j < workers; ++j)
           if (RgbStem::range(rows, j, workers).first % oh) {
-            e.local_bytes += 5 * w * 12;
+            e.local_bytes += 5 * w * 3 * sample_bytes;
             ++rebuilds;
           }
         // Build seven rows at each new image or worker, two otherwise.
         const Count groups = (rows * 2 + rebuilds * 5) * (ow / 7);
-        e.scalar_ops += (groups * expand + (rows - workers) * ow * (RgbStem::pooled_pitch - 147)) / 2;
+        // Packed BF16 uses ten word loads per plane and one shift or
+        // mask for each of the 57 distinct samples.
+        constexpr Count unfold = expand + (sample_bytes == 2 ? 3 * 10 : 0);
+        e.scalar_ops += (groups * unfold + (rows - workers) * ow * (RgbStem::pooled_pitch - 147)) / 2;
       } else {
         e.scalar_ops += rows * ow * expand / 2;
         e.local_bytes += (2 * rows + 5 * (workers - 1)) * w * 12;
       }
       const auto senders = round_up_div(workers, 10);
-      e.local_bytes += senders * (147 + 4) * 64 * sizeof(float);
+      e.local_bytes += senders * (RgbStem::pooled_load_bytes + 4 * RgbStem::channels * sizeof(float));
       e.local_bytes += (workers - senders) * RgbStem::multicast_bytes;
       // The first wave already has its ordinary stem and pool barriers.
       e.sync_events += (start ? 3 : 1) * firmware::barrier_events(workers);

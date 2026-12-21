@@ -1,5 +1,8 @@
 #pragma once
 
+#ifdef SONIC_BFP8_ACTIVATIONS
+#include "blackhole_bfp_act.hpp"
+#endif
 #include "blackhole_harts.hpp"
 #include "blackhole_io.hpp"
 #include "blackhole_split.hpp"
@@ -31,10 +34,22 @@ struct alignas(64) StemPool {
   static constexpr unsigned panel_words = pixels * pitch;
   static constexpr unsigned extra = (step * (rows - 1) + 15) & ~15u;
   alignas(64) float image[cache_words + 2 * panel_words];
-  alignas(64) float filter[4 * pitch * 16], params[4 * channels];
+  // Broadcast one contiguous filter and four FP32 vectors. After
+  // their last use this allocation holds two FP32 pool output rows.
+  static constexpr unsigned operand_words = RgbStem::multicast_bytes / sizeof(float);
+  static constexpr unsigned result_words = 2 * pixels * channels;
+  alignas(64) float filter[operand_words > result_words ? operand_words : result_words];
+  float* params() { return filter + RgbStem::pooled_filter_bytes / sizeof(float); }
   alignas(64) float sums[rows][stride];
   static constexpr unsigned side = RgbStem::max_width;
-  static constexpr unsigned plane = (lines + 1) * side + 32;
+  // Direct NCHW input stays in its original format during both DRAM
+  // and neighbor transfers. Keep all DMA offsets in 32-bit words.
+  static constexpr unsigned sample_bytes = RgbStem::planar_sample_bytes;
+  static constexpr unsigned packing = sizeof(float) / sample_bytes;
+  static constexpr unsigned row_bytes = side * sample_bytes;
+  static constexpr unsigned row_words = row_bytes / sizeof(float);
+  static constexpr unsigned plane = (lines + 1) * row_words + 32;
+  static_assert(row_bytes % 64 == 0 && plane % 16 == 0);
   static_assert(3 * plane + 2 * extra <= cache_words);
   static_assert(step % 4 == 2 && pitch % 4 == 0);
   unsigned start, count;
@@ -71,16 +86,26 @@ struct alignas(64) StemPool {
     }
   }
 
+  // Expand packed little-endian BF16 at the first FP32 consumer.
+  // Adjacent samples share an aligned word. A shift or mask preserves
+  // all input bits without FP arithmetic, including the left halo.
+  static float planar_sample(const float* source, int offset) {
+    if constexpr (packing == 1) return source[offset];
+    const auto pair = __builtin_bit_cast(unsigned, source[offset >> 1]);
+    return __builtin_bit_cast(float, (offset & 1) ? pair & 0xffff0000u : pair << 16);
+  }
+
   // Assemble the same [ky, kx, RGB] reduction order from three planes.
   // Consecutive patches overlap by five columns, exactly as in NHWC.
   [[gnu::noinline, gnu::optimize("O3")]]
   static void expand_planes(float* __restrict out, const float* __restrict source) {
+#pragma GCC unroll 3
+    for (unsigned channel = 0; channel < 3; ++channel)
 #pragma GCC unroll 7
-    for (unsigned j = 0; j < 7; ++j) {
-#pragma GCC unroll 21
-      for (unsigned c = 0; c < 21; ++c)
-        out[j * pitch + c] = source[(c % 3) * plane + j * 2 + c / 3];
-    }
+      for (unsigned j = 0; j < 7; ++j)
+#pragma GCC unroll 7
+        for (unsigned c = 0; c < 7; ++c)
+          out[j * pitch + 3 * c + channel] = planar_sample(source + channel * plane, int(j * 2 + c) - 3);
   }
 
   // BRISC and NCRISC each fill half of a 56-pixel panel while the
@@ -98,10 +123,10 @@ struct alignas(64) StemPool {
       for (unsigned dy = begin; dy < 7; ++dy) {
         const unsigned line = 2 * y + dy - 3 < RgbStem::max_width ? 2 * row + dy : lines;
         if constexpr (Planar) {
-          const auto* source = image + line * side + 16 - 3 + 2 * x;
+          const auto* source = image + line * row_words + 16 + 2 * x / packing;
           auto* dest = data + dy * 21;
           for (unsigned j = 0; j < pixels / 2; j += 7)
-            expand_planes(dest + j * pitch, source + j * 2);
+            expand_planes(dest + j * pitch, source + j * 2 / packing);
           // The planes have contiguous rows. Remove the previous/next
           // row's pixels from the two leftmost and one rightmost patch.
           if (x == 0) {
@@ -145,7 +170,11 @@ struct alignas(64) StemPool {
           auto* data = panel_input(p, r);
           // Stream the entire contiguous 10-tile K. Keep the same
           // FP32 rounding boundary in math and pack after tile eight.
+#ifdef SONIC_BFP8_WEIGHTS
+          bh_split_unpack_bfp8(data, filter, 10, pitch, channels, pitch, strips, p);
+#else
           bh_split_unpack(data, filter, 10, pitch, channels, pitch, strips, p);
+#endif
           released.publish(panel + 1);
         } else if constexpr (Role == 1) {
           bh_split_math(8, channels, strips, 2 * p);
@@ -160,7 +189,18 @@ struct alignas(64) StemPool {
       if constexpr (Role == 0) {
         math.wait(r + 1);
         packed.wait(r + 1);
-        bh_conv_epilogue(out, params, channels, true, 2 * strips, channels);
+#ifdef SONIC_BFP8_ACTIVATIONS
+        // Pooling compares pixels whose groups of 16 channels can
+        // have different shared exponents. Round each group before
+        // selecting the maximum. One in-place pass over a complete
+        // row also covers the halo supplied to neighboring workers.
+        constexpr unsigned chunks = width * channels / 128;
+        static_assert(width * channels % 128 == 0);
+        bh_conv_epilogue_bfp8(out, params(), channels, true, 2 * strips, channels);
+        bh_expand_bfp8(out, out, chunks);
+#else
+        bh_conv_epilogue(out, params(), channels, true, 2 * strips, channels);
+#endif
         norm.publish(r + 1);
       } else {
         (Role == 1 ? math : packed).publish(r + 1);
@@ -226,9 +266,9 @@ struct alignas(64) StemPool {
           const unsigned left = side - row % side;
           const unsigned n = end_row - row < left ? end_row - row : left;
           const unsigned channel = row / side * 3 + c;
-          const unsigned offset = (channel * side + row % side) * side;
-          DeviceIO::dram<false>(source + 4 * offset, dest + (row - 2 * first + 3) * side,
-              n * side * 4, channel & 1, noc::max_transfer,
+          const unsigned offset = (channel * side + row % side) * row_bytes;
+          DeviceIO::dram<false>(source + offset, dest + (row - 2 * first + 3) * row_words,
+              n * row_bytes, channel & 1, noc::max_transfer,
               [&](unsigned target, unsigned address, float* ptr, unsigned size) {
                 cmd[0] = address;
                 cmd[2] = target;
@@ -241,11 +281,11 @@ struct alignas(64) StemPool {
         }
         // Guard the overreads of the three edge patches, including
         // those on the all-zero padding row. Halos arrive afterward.
-        auto* first_pixel = dest + (first % width ? 0 : 3) * side;
-        auto* past = dest + (2 * count + 3 + (end % width ? 2 : 0)) * side;
+        auto* first_pixel = dest + (first % width ? 0 : 3) * row_words;
+        auto* past = dest + (2 * count + 3 + (end % width ? 2 : 0)) * row_words;
         for (int j = 0; j < 3; ++j) first_pixel[-1 - j] = past[j] = 0;
 #pragma GCC unroll 16
-        for (unsigned j = 0; j < side + 6; ++j) dest[lines * side + j - 3] = 0;
+        for (unsigned j = 0; j < row_words + 6; ++j) dest[lines * row_words + j - 3] = 0;
       }
     } else {
       for (unsigned i = 0; i < 2 * count + 5; ++i) {
@@ -264,16 +304,20 @@ struct alignas(64) StemPool {
     // padded K pitch, then broadcast all four and the vectors at once.
     const bool sender = index % 10 == 0;
     if (sender) {
+#ifdef SONIC_BFP8_WEIGHTS
+      port.read(weight, filter, RgbStem::pooled_load_bytes);
+#else
       for (unsigned j = 0; j < 4; ++j) {
         float* rhs = filter + j * pitch * 16;
         port.read(weight + j * 147 * 64, rhs, 147 * 64);
 #pragma GCC unroll 16
         for (unsigned i = 147 * 16; i < pitch * 16; ++i) rhs[i] = 0;
       }
-      port.read(mean, params, channels * 4);
-      port.read(inverse, params + channels, channels * 4);
-      port.read(gain, params + 2 * channels, channels * 4);
-      port.read(bias, params + 3 * channels, channels * 4);
+#endif
+      port.read(mean, params(), channels * 4);
+      port.read(inverse, params() + channels, channels * 4);
+      port.read(gain, params() + 2 * channels, channels * 4);
+      port.read(bias, params() + 3 * channels, channels * 4);
     }
     port.select(0);
     for (unsigned slot = 0; slot < 2; ++slot) {
@@ -299,11 +343,11 @@ struct alignas(64) StemPool {
         if (first % width) {
           const auto previous = split(index - 1);
           noc::transfer<false>(grid::tile(index - 1), reinterpret_cast<__UINTPTR_TYPE__>(dest),
-              reinterpret_cast<__UINTPTR_TYPE__>(dest + 2 * (previous.last - previous.first) * side), 3 * side * 4);
+              reinterpret_cast<__UINTPTR_TYPE__>(dest + 2 * (previous.last - previous.first) * row_words), 3 * row_bytes);
         }
         if (end % width) {
-          noc::transfer<false>(grid::tile(index + 1), reinterpret_cast<__UINTPTR_TYPE__>(dest + (2 * count + 3) * side),
-              reinterpret_cast<__UINTPTR_TYPE__>(dest + 3 * side), 2 * side * 4);
+          noc::transfer<false>(grid::tile(index + 1), reinterpret_cast<__UINTPTR_TYPE__>(dest + (2 * count + 3) * row_words),
+              reinterpret_cast<__UINTPTR_TYPE__>(dest + 3 * row_words), 2 * row_bytes);
         }
       }
     }
@@ -345,8 +389,7 @@ struct alignas(64) StemPool {
     port.select(0);
   }
 };
-static_assert(__builtin_offsetof(StemPool, params) == __builtin_offsetof(StemPool, filter) + sizeof(StemPool::filter));
-static_assert(sizeof(StemPool::filter) + sizeof(StemPool::params) == RgbStem::multicast_bytes);
+static_assert(RgbStem::pooled_filter_bytes % 64 == 0 && RgbStem::multicast_bytes <= sizeof(StemPool::filter));
 static_assert(2 * StemPool::pixels * StemPool::channels * sizeof(float) <= sizeof(StemPool::filter));
 static_assert(sizeof(StemPool) <= 372864);
 static_assert(StemPool::cache_words * sizeof(float) == RgbStem::pooled_cache_bytes);

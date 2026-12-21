@@ -275,9 +275,33 @@ bh_residual_local:
 # a0 = sums, a1 = four packed parameter vectors, a2 = nc (16..128),
 # a3 = ReLU, a4 = strips, a5 = parameter pitch in words. Reserve 64 Dst
 # rows each for sums, means, prepared inverses, gains and biases.
+.ifdef SONIC_BFP8_ACTIVATIONS
+.global bh_conv_epilogue_bfp8
+.type bh_conv_epilogue_bfp8, @function
+bh_conv_epilogue_bfp8:
+    # Choose a different store sequence after the same SFPU operations.
+    la a6, .Lepilogue_compressed
+    j .Lepilogue_start
+.size bh_conv_epilogue_bfp8, .-bh_conv_epilogue_bfp8
+.endif
+
+.macro bh_epilogue_target dest
+    la t5, \dest
+.ifdef SONIC_BFP8_ACTIVATIONS
+    beqz a6, 1f
+    mv a7, t5               # Return to the usual narrow or wide continuation
+    mv t5, a6               # Reuse the same two-PACR-per-chunk suffix offset
+1:
+.endif
+.endm
+
 .global bh_conv_epilogue
 .type bh_conv_epilogue, @function
 bh_conv_epilogue:
+.ifdef SONIC_BFP8_ACTIVATIONS
+    li a6, 0
+.Lepilogue_start:
+.endif
     li t0, 0xffef0000
     li t1, 0xffe00000
     bh_cfg 73, 0x33         # Context 0 broadcasts parameters, 1 streams sums
@@ -296,9 +320,20 @@ bh_conv_epilogue:
     addi a0, a0, -1
     sw a0, 308(t0)
     sw a0, 276(t0)
+.ifdef SONIC_BFP8_ACTIVATIONS
+    beqz a6, 1f
+    bh_cfg 15, 144          # L1 stride = one BFP8_B chunk
+    bh_cfg 68, 0x10000      # One 16-byte exponent section per chunk
+    bh_cfg 70, 0x61
+    .ttinsn 0xb2274004      # PACR mode 2 advances Dst Y and L1 Z
+    .ttinsn 0xb2284020      # Mode 3 resets Dst Y at the end of a group
+    j .Lepilogue_params
+1:
+.endif
     slli t3, a2, 5
     sw t3, 60(t0)           # L1 pack Z stride = 8*nc floats
     .ttinsn 0xb2274020      # SETC16 PACR mode 2 resets Dst Y and advances L1 Z
+.Lepilogue_params:
     srli t3, a1, 4
     addi t3, t3, -1
     sw t3, 304(t0)
@@ -325,7 +360,7 @@ bh_conv_epilogue:
         j .Lsums
     .endr
 .Lsums:
-    la t5, .Lpacked
+    bh_epilogue_target .Lpacked
     sub t5, t5, t6
     beqz a3, .Lplain
     la a5, .Lfirst_relu
@@ -372,9 +407,12 @@ bh_conv_epilogue:
     bh_cfg 84, 0x00401040   # Dst sums at row 0, parameters at 256
     slli t3, a2, 21
     sw t3, 224(t0)          # Dst Y stride = 8*nc floats
+.ifdef SONIC_BFP8_ACTIVATIONS
+    bnez a6, 1f             # Compressed output keeps the 144-byte stride
+.endif
     slli t3, a2, 7
     sw t3, 60(t0)           # Advance the output by four strips
-    .ttinsn 0xb21f0010      # SETC16 address mode 3 steps 16 Dst rows
+1:  .ttinsn 0xb21f0010      # SETC16 address mode 3 steps 16 Dst rows
     .irp width, 32, 64, 128
         .if \width != 128
             li t3, \width
@@ -413,7 +451,7 @@ bh_conv_epilogue:
     mul t3, a2, t3
     srli t3, t3, 3          # One replay per 256 words per lane group
     slli t4, t3, 2
-    la t5, .Lwide_packed
+    bh_epilogue_target .Lwide_packed
     sub t5, t5, t4
 
     # Record while executing group zero on the first pass. This is
@@ -468,6 +506,13 @@ bh_conv_epilogue:
     bh_wait 8
     .ttinsn 0x54800004      # SETADCZW reset pack L1 Z
     .ttinsn 0xb2270020      # SETC16 restore PACR mode 2
+.ifdef SONIC_BFP8_ACTIVATIONS
+    beqz a6, 1f
+    .ttinsn 0xb2280820      # Restore PACR mode 3
+    sw zero, 272(t0)
+    bh_cfg 70, 1
+1:
+.endif
     sw zero, 60(t0)
     .ttinsn 0xb2290000      # SETC16 restore unpack context 0
     .ttinsn 0x51200002      # SETADCXY reset L1 Y
@@ -481,6 +526,18 @@ bh_conv_epilogue:
     bh_vector_restore
     ret
 .size bh_conv_epilogue, .-bh_conv_epilogue
+
+.ifdef SONIC_BFP8_ACTIVATIONS
+    # Up to four 8x128 strips. The last chunk also resets Dst Y.
+    .rept 31
+        .ttinsn 0x41008000
+        .ttinsn 0x41010001
+    .endr
+    .ttinsn 0x41008000
+    .ttinsn 0x41018001
+.Lepilogue_compressed:
+    jr a7
+.endif
 .endif
 .endif
 

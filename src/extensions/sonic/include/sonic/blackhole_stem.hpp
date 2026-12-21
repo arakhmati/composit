@@ -37,9 +37,23 @@ struct RgbStem {
   // have read their pooling halos. Fuse only private, adjacent results on
   // a full grid, with one to seven complete rows per worker per wave.
   static constexpr unsigned stem_width = 112, pooled_rows = 7;
+#ifdef SONIC_BF16_INPUT
+  static constexpr unsigned planar_sample_bytes = 2;
+#else
+  static constexpr unsigned planar_sample_bytes = sizeof(float);
+#endif
   static constexpr unsigned lines = 2 * (pooled_rows - 1) + 7;
   static constexpr unsigned pooled_pitch = 160;
-  static constexpr unsigned multicast_bytes = (pooled_pitch + 4) * channels * sizeof(float);
+#ifdef SONIC_BFP8_WEIGHTS
+  // The four panels share an exponent prefix. Both exponents and
+  // sign/magnitude rows include the thirteen zero-padded K entries.
+  static constexpr unsigned pooled_filter_bytes = pooled_pitch * (channels / 16) * 17;
+  static constexpr unsigned pooled_load_bytes = pooled_filter_bytes;
+#else
+  static constexpr unsigned pooled_filter_bytes = pooled_pitch * channels * sizeof(float);
+  static constexpr unsigned pooled_load_bytes = 147 * channels * sizeof(float);
+#endif
+  static constexpr unsigned multicast_bytes = pooled_filter_bytes + 4 * channels * sizeof(float);
   static constexpr unsigned pooled_cache_bytes = (lines + 1) * row_words * sizeof(float);
   // Split only at image boundaries. Two balanced waves let the RGB
   // stem keep its small private scratch even for an uneven batch. The

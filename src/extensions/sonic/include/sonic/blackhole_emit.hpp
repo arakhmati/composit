@@ -111,7 +111,7 @@ class Emitter {
     auto base = std::to_string(a.address) + "u";
     if constexpr (Plan.batch_tiles > 1)
       if (root == Plan.batch_input || root == Plan.size - 1)
-        return "(" + base + "+batch_index*" + std::to_string(Plan.volumes[root] * 4) + "u)";
+        return "(" + base + "+batch_index*" + std::to_string(Plan.input_bytes(root)) + "u)";
     if (a.band_bytes) return "(" + base + "-state.stage*" + std::to_string(a.band_bytes) + "u)";
     return base;
   }
@@ -182,7 +182,8 @@ class Emitter {
         return;
       }
     } else {
-      code << product(i) << ".run(io," << lhs << "," << rhs << "," << out << ","
+      const auto method = actions[k].storage_bytes ? ".run_bf16(io," : ".run(io,";
+      code << product(i) << method << lhs << "," << rhs << "," << out << ","
            << rows << "," << depth << "," << width;
     }
     // Partition independent heads first, then split the tiles of a head
@@ -223,6 +224,11 @@ class Emitter {
     }
     // Streams and local residuals bypass the scalar read cache.
     if (!task.stream && !task.local_residual) code << "io.invalidate();\n";
+    if (node.kind == Op::add && second >= 0 && actions[second].storage_bytes && nodes[second].rank() == 1) {
+      code << "classifier_output(io,work.element.scratch," << a << "," << b << "," << out
+           << "," << shape.front() << "," << shape.back() << ",index," << task.workers << ");\n";
+      return;
+    }
     if (RgbStem::pooled(Plan, i)) {
       scratch.insert("StemPool stem_pool");
       if constexpr (streaming) code << "stem_active() = 1;\n";
@@ -233,7 +239,7 @@ class Emitter {
         if (start) code << "state.grid.barrier();\n";
         code << "work.stem_pool.run(io,";
         for (int j = 2; j < 6; ++j) code << address(task.args[j]) << ",";
-        code << (source < 0 ? a : address(source)) << "+" << start * Plan.volumes[task.args[0]] / images * 4
+        code << (source < 0 ? a : address(source)) << "+" << start * Plan.volumes[task.args[0]] / images * (source < 0 ? 4 : RgbStem::planar_sample_bytes)
              << "u," << b << "," << address(i + 1) << "+" << start * Plan.volumes[i+1] / images * 4
              << "u," << count << ",index," << task.workers << ",state.grid);\n";
         start += count;
@@ -273,7 +279,11 @@ class Emitter {
       for (auto d : {node.kh, node.kw, node.sh, node.sw, node.ph, node.pw}) code << "," << d;
       code << "," << block.rows << "," << block.columns << "," << (task.defer_stores || task.retain_words)
            << "," << task.cut_strips << "," << task.channel_teams << "," << task.retain_words << "," << task.consume_words
-           << "," << task.tiled_input << "," << task.tiled_output << "," << bool(task.sampled_bytes) << "," << bool(task.replica_bytes) << "};\n"
+           << "," << task.tiled_input << "," << task.tiled_output << "," << bool(task.sampled_bytes) << "," << bool(task.replica_bytes);
+#ifdef SONIC_BFP8_WEIGHTS
+      code << "," << actions[second].bfp_depth;
+#endif
+      code << "};\n"
            << "work.stream.run(io,convolution_" << i << ",index," << task.workers << ",state.grid);\n";
       return;
     }
@@ -426,7 +436,7 @@ class Emitter {
         if (slice) code << "+in[state.stage].begin";
         code << "," << a.preload - 1 << "u";
         if (slice) code << "+in[state.stage].begin,in[state.stage].end-in[state.stage].begin";
-        else code << "," << Plan.volumes[src] * 4 << "u";
+        else code << "," << Plan.input_bytes(src) << "u";
         if (Plan.packed_input[src]) code << ",true";
         code << ");\nstate.grid.barrier();\n";
       } else {
@@ -453,8 +463,15 @@ class Emitter {
  public:
   std::string generate(unsigned chips) {
     std::ostringstream out;
+#ifdef SONIC_BFP8_ACTIVATIONS
+    out << "asm(\".equ SONIC_BFP8_ACTIVATIONS, 1\");\n"
+           "#include \"blackhole_bfp_output.hpp\"\n";
+#endif
     out << "#include \"blackhole_device.hpp\"\n";
     if constexpr (stem_pool) out << "#include \"blackhole_stem_pool.hpp\"\n";
+#ifdef SONIC_BFP8_WEIGHTS
+    out << "asm(\".equ SONIC_BFP8_WEIGHTS, 1\");\n";
+#endif
     if constexpr (streaming) out << "#include \"blackhole_stream.hpp\"\n";
     for (int i = 0; i < Plan.size; ++i)
       if (!Plan.skip[i] && RgbStem::selected(Plan, i)) {
@@ -476,7 +493,7 @@ class Emitter {
              "#include \"blackhole_group_norm.hpp\"\n";
     if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.local_residual; }))
       out << "asm(\".equ SONIC_RESIDUAL_LOCAL, 1\");\n";
-    if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.sfpu; }))
+    if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.sfpu || (a.storage_bytes && !a.bfp_columns); }))
       out << "asm(\".equ SONIC_VECTOR, 1\");\n";
     for (int i = 0; i < Plan.size; ++i) {
       if (!Plan.skip[i] && Plan.pool_strip(i)) {
@@ -521,7 +538,7 @@ class Emitter {
       for (int i = 0; i < Plan.size; ++i) {
         const auto& a = actions[i];
         if (!a.pinned) continue;
-        code << "io.preload(" << a.address << "u," << a.preload - 1 << "u," << Plan.volumes[i] * 4
+        code << "io.preload(" << a.address << "u," << a.preload - 1 << "u," << Plan.input_bytes(i)
              << (Plan.packed_input[i] ? ",true" : "") << ");\n";
       }
       code << "state.grid.barrier();\n";
@@ -541,7 +558,7 @@ class Emitter {
         const auto& a = actions[i];
         if (!a.preload || a.load_before != -1) continue;
         code << "if((" << a.readers << "u>>state.stage)&1u) io.preload(" << a.address
-             << "u," << a.preload-1 << "u," << Plan.volumes[i]*4 << "u"
+             << "u," << a.preload-1 << "u," << Plan.input_bytes(i) << "u"
              << (Plan.packed_input[i] ? ",true" : "") << ");\n";
         barrier = true;
       }
@@ -570,7 +587,7 @@ class Emitter {
           const auto& a = actions[i];
           if (!a.preload || a.pinned || !(a.readers & (1u << stage))) continue;
           if ((a.prefetch_id ? a.prefetch_at : a.load_before) != op) continue;
-          code << "io.preload(" << a.address << "u," << a.preload - 1 << "u," << Plan.volumes[i] * 4;
+          code << "io.preload(" << a.address << "u," << a.preload - 1 << "u," << Plan.input_bytes(i);
           if (a.prefetch_id) code << (Plan.packed_input[i] ? ",true," : ",false,") << a.prefetch_id;
           else if (Plan.packed_input[i]) code << ",true";
           code << ");\n";
@@ -585,7 +602,7 @@ class Emitter {
         const auto& a = actions[op];
         const auto bytes = a.replica_bytes;
         code << "io.local_rhs=replicate_filter<"
-             << StreamLayout::replica_group(a.workers, a.channel_teams, bytes)
+             << (async ? 1 : StreamLayout::replica_group(a.workers, a.channel_teams, bytes))
              << (async ? ",true" : "") << ">(io,state.grid," << address(a.args[1])
              << ",state.sram+" << (Plan.sram_bytes - bytes) / 4 << "," << bytes << "," << a.channel_teams << ");\n";
       };

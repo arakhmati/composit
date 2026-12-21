@@ -20,6 +20,13 @@ extern "C" void bh_split_init();
 // starting column for REPLAY. Dense layouts leave these bits zero.
 extern "C" void bh_split_unpack(const float* lhs, const float* rhs, unsigned tiles, unsigned pitch,
                                 unsigned columns, unsigned depth, unsigned strips = 1, unsigned slice = 0);
+// SONIC_BFP8_WEIGHTS keeps the LHS and math/pack interface unchanged.
+// Each 16-byte-aligned RHS slice holds groups of up to four panels.
+// For P panels, store P * depth shared exponents followed by P * depth
+// rows of 16 sign/magnitude bytes, both ordered by panel then K.
+// Depth is the physical K extent of each panel in elements.
+extern "C" void bh_split_unpack_bfp8(const float* lhs, const void* rhs, unsigned tiles, unsigned pitch,
+                                     unsigned columns, unsigned depth, unsigned strips = 1, unsigned slice = 0);
 extern "C" void bh_split_math(unsigned tiles, unsigned columns, unsigned strips = 1, unsigned slice = 0);
 extern "C" void bh_split_pack(float* out, unsigned accumulate, unsigned columns, unsigned strips = 1, unsigned slice = 0);
 

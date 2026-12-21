@@ -243,6 +243,71 @@ The autotuner respects the requested fidelity at every candidate. An
 explicit `performance_model={"mma_cycles": ...}` overrides the assumed
 cycles for the entire tile without changing its arithmetic.
 
+### ResNet inference precision
+
+On a single Blackhole, the fused autotuner can select native BFP8_B
+convolution filters. Choose the storage policy independently of matrix
+fidelity. All three policies accept FP32 arrays and return FP32 arrays.
+
+| `precision` | Direct RGB input | Streamed filters and pooled RGB filter | Activation boundaries | Packed row classifier |
+| --- | --- | --- | --- | --- |
+| `"fp32"` (default) | FP32 | FP32 | FP32 | FP32 |
+| `"bfp8_b_weights"` | BF16 | BFP8_B | FP32 | FP32 |
+| `"bfp8_b"` | BF16 | BFP8_B | BFP8_B | BF16 weights and bias, BFP8_B logits |
+
+For example, compile the channels-last ResNet-50 graph with a planar
+NCHW image input, a final linear classifier and frozen parameters.
+
+```python
+run = mosaic.compile(
+    logits, constants=parameters.values(), backend="sonic",
+    target="blackhole", autotune=True, fidelity_phases=2,
+    precision="bfp8_b", output_path="build/resnet50-bfp8",
+)
+print(run.plan["precision_inputs"])
+print(run.plan["performance"]["forward_dram_read_bytes"])
+```
+
+The C++ planner selects the layout after it knows the consumer's block
+width and reduction depth. Each group of 16 filter values shares one
+exponent. An aligned 16×16 face therefore takes 272 bytes. Frozen filters
+are packed once. Mutable uploads are packed again on each call. SRAM
+replication, persistent inputs and the per-bank DRAM counts use physical
+sizes. The initial placement still reserves conservative FP32 slots.
+`precision_inputs` lists every reduced input with its expression index,
+format, byte count and grouping. Other inputs keep their original encoding.
+A graph with no eligible convolution raises an error.
+
+For ResNet-50 at batch 16, the full mode rounds each streamed convolution
+after normalization and optional ReLU, including the RGB stem before max
+pooling. It rounds local residuals, the global mean and the classifier
+output in groups of 16 channels. The hardware packer writes BFP8_B in
+worker scratch. Consumers that use FP32 rows expand the rounded values
+before transfer. This preserves the numerical boundary while still
+incurring wide SRAM traffic. Accumulation and normalization stay FP32.
+The compile-time cost estimate accounts for smaller preloads and replicas.
+It does not separately price every activation conversion. These arithmetic
+and layout choices can give different logits from TTNN.
+
+#### Comparing accuracy
+
+Use the same checkpoint, preprocessing, labels and image order for all
+three inference paths. Save each set of logits as a finite N×1000 NumPy
+array and the ground truth as N zero-based class indices. Undo any
+runtime batch permutation first. Each flag accepts multiple files, in
+matching batch order.
+
+```sh
+python -m tests.mosaic.backends.sonic.compare_imagenet \
+  --sonic sonic.npy --ttnn ttnn.npy --reference torch.npy --labels labels.npy
+```
+
+The command fails if Sonic falls below TTNN in top-1 accuracy, top-5
+accuracy or mean per-image Pearson correlation against the FP32 reference.
+It also reports paired wins and losses and top-1 agreement with FP32.
+Ties favor the lowest class index. A small paired sample is a regression
+check. Use the full ImageNet validation split for an accuracy claim.
+
 ### Work distribution and memory
 
 The planner assigns operations remaining after fusion to consecutive

@@ -16,17 +16,19 @@ struct alignas(64) BlockedProduct {
 
   static constexpr unsigned smaller(unsigned a, unsigned b) { return a < b ? a : b; }
 
-  template <bool Transposed, class IO>
+  template <bool Transposed, bool BF16 = false, class IO>
   void load_rhs(IO& io, unsigned b, unsigned k, unsigned n, unsigned col, unsigned nc,
                 unsigned start, unsigned count, unsigned padded) {
     const unsigned width = (nc + 15) / 16 * 16;
     if constexpr (PackedRHS) {
       // Uploaded [N/16, K, 16] panels already match the unpacker.
       // Only the last K slice may need local zero padding.
+      constexpr unsigned bytes = BF16 ? 2 : 4;
+      constexpr unsigned words = 16 * bytes / sizeof(float);
       for (unsigned j = 0; j < nc; j += 16) {
         auto* dest = rhs[j / 16];
-        io.read(b + ((col + j) * k + start * 16) * 4, dest, count * 16 * 4);
-        for (unsigned d = count * 16; d < padded * 16; ++d) dest[d] = 0;
+        io.read(b + ((col + j) * k + start * 16) * bytes, dest, count * 16 * bytes);
+        for (unsigned d = count * words; d < padded * words; ++d) dest[d] = 0;
       }
     } else if constexpr (Transposed) {
       // Each OHWI filter is one contiguous row of the transposed RHS.
@@ -88,11 +90,12 @@ struct alignas(64) BlockedProduct {
     }
   }
 
-  template <bool Transposed, unsigned WindowPitch = 0, bool Broadcast = false, class IO, class LoadRow,
+  template <bool Transposed, unsigned WindowPitch = 0, bool Broadcast = false, bool BF16 = false, class IO, class LoadRow,
             class Finish = decltype(nullptr)>
   void multiply(IO& io, const LoadRow& load_row, unsigned b, unsigned c, unsigned m, unsigned k, unsigned n,
                 unsigned index, unsigned cores, const Finish& finish = nullptr) {
     constexpr bool epilogue = !__is_same(Finish, decltype(nullptr));
+    static_assert(!BF16 || (PackedRHS && RowInput && !Transposed && !Broadcast));
     static_assert(!epilogue || (Transposed && RowInput));
     static_assert(!RowInput || (WindowPitch ? WindowPitch : Depth) <= 4080);
     static_assert(!Broadcast || (RowInput && !Transposed && !WindowPitch));
@@ -106,7 +109,7 @@ struct alignas(64) BlockedProduct {
         const float* local = nullptr;
         if constexpr (Transposed && PackedRHS && RowInput && requires { io.local_rhs; })
           local = io.local_rhs;
-        if (!local) load_rhs<Transposed>(io, b, k, n, col, nc, start, count, tiles * 16);
+        if (!local) load_rhs<Transposed, BF16>(io, b, k, n, col, nc, start, count, tiles * 16);
         for (unsigned r = 0; r < nr; r += 8) {
           const float* panel = lhs;
           const unsigned lanes = smaller(8, nr - r);
@@ -132,8 +135,11 @@ struct alignas(64) BlockedProduct {
           if constexpr (RowInput && !Broadcast) {
             // One setup and drain for the whole 8-row strip. A replicated
             // filter can be unpacked in place using its original K stride.
+            // A BF16 panel occupies the first half of its FP32 buffer.
+            // The unpacker's inter-panel stride counts input elements.
+            constexpr unsigned rhs_depth = BF16 ? 2 * Depth : Depth;
             bh_tile_panel(panel, local ? local + col * k + start * 16 : rhs[0], sums + r * stride,
-                          tiles, WindowPitch ? WindowPitch : Depth, start != 0, out_pitch, local ? k : Depth);
+                          tiles, WindowPitch ? WindowPitch : Depth, start != 0, out_pitch, local ? k : rhs_depth);
             io.mma(tiles * (out_pitch / 16));
           } else
 #endif
@@ -180,15 +186,30 @@ template <unsigned Rows, unsigned Columns, bool PackedRHS = false, bool RowInput
 struct ProductBlock : BlockedProduct<Rows, Columns, 256, PackedRHS, RowInput> {
   static_assert(sizeof(BlockedProduct<Rows, Columns, 256, PackedRHS, RowInput>) <= 148 * 1024);
 
-  template <class IO>
+  template <bool BF16 = false, class IO>
   void run(IO& io, unsigned a, unsigned b, unsigned c, unsigned m, unsigned k, unsigned n,
            unsigned index = 0, unsigned cores = 1) {
     auto load = [&](unsigned row, unsigned start, unsigned count, unsigned, float* dest) {
       io.read(a + (row * k + start) * 4, dest, count * 4);
       return dest;
     };
-    this->template multiply<false, 0, Broadcast>(io, load, b, c, m, k, n, index, cores);
+    this->template multiply<false, 0, Broadcast, BF16>(io, load, b, c, m, k, n, index, cores);
   }
+
+#ifdef __riscv
+  // Keep BF16 classifier weights compact all the way from SRAM to SrcA.
+  template <class IO>
+  void run_bf16(IO& io, unsigned a, unsigned b, unsigned c, unsigned m, unsigned k, unsigned n,
+                unsigned index = 0, unsigned cores = 1) {
+    auto* cfg = reinterpret_cast<volatile unsigned*>(0xffef0000);
+    cfg[64] = 0x00100015;
+    cfg[72] = 5;
+    run<true>(io, a, b, c, m, k, n, index, cores);
+    // bh_tile_panel drained the final pack and released both sources.
+    cfg[64] = 0x00100010;
+    cfg[72] = 4;
+  }
+#endif
 };
 
 using Product = ProductBlock<128, 32>;

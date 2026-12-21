@@ -65,7 +65,7 @@ consteval void batch_cost(Plan& plan, Estimate* operations, Rates rates) {
     if (!pinned.actions[i].pinned) continue;
     changed[plan.first_reader[i]] = true;
     auto& op = operations[plan.first_reader[i]];
-    const Count bytes = plan.volumes[i] * 4;
+    const Count bytes = plan.input_bytes(i);
     Estimate once;
     once.dram(false, a.preload - 1, bytes, bytes);
     if (plan.packed_input[i]) once.packed_ports(a.preload - 1, a.address, bytes, 1);
@@ -86,25 +86,14 @@ consteval void batch_cost(Plan& plan, Estimate* operations, Rates rates) {
       plan.fits = false;
       return;
     }
-    plane = plan.volumes[input] * 4 / plan.nodes[input].dim(0) / 3;
+    plane = plan.input_bytes(input) / plan.nodes[input].dim(0) / 3;
   }
   changed[reader] = changed[output] = true;
-  batch_range(operations[reader], plan.actions[input].address, plan.volumes[input] * 4, tiles, false, plane);
+  batch_range(operations[reader], plan.actions[input].address, plan.input_bytes(input), tiles, false, plane);
   batch_range(operations[output], plan.actions[output].address, plan.volumes[output] * 4, tiles, true);
   for (int i = 0; i < Plan::size; ++i) {
     if (!changed[i]) continue;
-    auto& op = operations[i];
-    op.busiest_bank_bytes = 0;
-    op.busiest_noc_bytes = round_up_div(op.noc_bytes, plan.actions[i].workers);
-    for (unsigned b = 0; b < 8; ++b) {
-      const auto bytes = op.reads[b] + op.writes[b];
-      op.busiest_bank_bytes = std::max(op.busiest_bank_bytes, bytes);
-      op.busiest_noc_bytes = std::max({op.busiest_noc_bytes, op.port1[b], bytes - op.port1[b]});
-    }
-    op.dram_cycles = round_up_div(op.busiest_bank_bytes, rates.dram_bytes_per_cycle);
-    op.noc_cycles = round_up_div(op.busiest_noc_bytes, rates.noc_bytes_per_cycle);
-    const auto work = std::max({op.compute_cycles, op.dram_cycles, op.noc_cycles});
-    op.estimated_cycles = plus(work, plus(op.sync_cycles, op.firmware_cycles));
+    operations[i].rescore_transfers(plan.actions[i].workers, rates);
   }
 }
 }  // namespace sonic::blackhole

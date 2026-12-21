@@ -55,6 +55,26 @@ bh_split_init:
 1:  sub \panels, \panels, t6
 .endm
 
+.ifdef SONIC_BFP8_WEIGHTS
+# X = 256 elements per face, Y = depth / 16, Z = panels in this group.
+# The unpacker skips X*Y*Z/16 exponent bytes to locate the mantissas.
+.macro bh_bfp8_group panels
+    li t3, 4
+    bgeu \panels, t3, 1f
+    mv t3, \panels
+1:  slli t3, t3, 16
+    sub t3, t3, a5
+    sw t3, 260(t0)
+.endm
+
+.global bh_split_unpack_bfp8
+.type bh_split_unpack_bfp8, @function
+bh_split_unpack_bfp8:
+    srli a5, a5, 4
+    neg a5, a5               # Negative K tile count selects grouped BFP8_B
+.size bh_split_unpack_bfp8, .-bh_split_unpack_bfp8
+.endif
+
 # TRISC0 owns both unpackers. The hardware alternates the two banks
 # of each source. Each RHS group serves all strips at the same K.
 .global bh_split_unpack
@@ -79,12 +99,24 @@ bh_split_unpack:
     slli t3, a3, 16          # Low half is the row pitch in FP32 words
     srli t3, t3, 20
     sw t3, 452(t0)
+.ifdef SONIC_BFP8_WEIGHTS
+    bgez a5, .Lfp32_rhs
+    bh_cfg 57, 256           # SrcA Z stride in bytes of unpack output format
+    bh_cfg 86, 0x01000100
+    bh_cfg 64, 0x00100016    # BFP8_B with shared exponents
+    bh_cfg 72, 6             # Matching output format, inferred by MVMUL
+    srli t4, a4, 4
+    bh_bfp8_group t4
+    j .Lrhs_ready
+.Lfp32_rhs:
+.endif
     bh_cfg 57, 1024
     bh_cfg 86, 0x01000100
     srli t3, a5, 4
     li t4, 4 << 16           # Four RHS panels per W step
     or t3, t3, t4
     sw t3, 260(t0)
+.Lrhs_ready:
     bh_operands a0, a1
     srli a4, a4, 4
     sw a2, 0(t2)             # K trip count may shrink on the last slice
@@ -168,6 +200,9 @@ bh_split_unpack:
     sw t3, 16(t2)
     # Start at 14 - width + column. A full REPLAY crosses one
     # horizontal seam regardless of the starting column.
+.ifdef SONIC_BFP8_WEIGHTS
+    mv a0, a5                # The width borrows the RHS format selector
+.endif
     srli a5, a3, 8
     andi a3, a3, 255
     li t3, 14
@@ -190,12 +225,31 @@ bh_split_unpack:
     add t3, t3, a3
     sw t3, 28(t2)
     sw t3, 32(t2)
+.ifdef SONIC_BFP8_WEIGHTS
+    mv a5, a0
+.endif
     li a4, 0
 .Lrun_unpack:
     bh_run_mop
     bh_reset_unpack_y
     beqz a4, .Lunpacked
+.ifdef SONIC_BFP8_WEIGHTS
+    bgez a5, .Lstep_w
+    # A new exponent prefix requires a new base. Drain the previous
+    # reads before reprogramming the unpacker and keep W at zero.
+    bh_wait 6, 1
+    li t3, 4 * 272
+    mul t3, t3, a5
+    sub a1, a1, t3
+    srli t3, a1, 4
+    addi t3, t3, -1
+    sw t3, 304(t0)
+    bh_bfp8_group a4
+    j .Lnext_group
+.Lstep_w:
+.endif
     bh_next_rhs_group
+.Lnext_group:
     bltu a4, t6, .Lunpack_group
     sub a4, a4, t6
     j .Lrun_unpack           # Reuse the MOP for another full group
@@ -203,6 +257,12 @@ bh_split_unpack:
     bh_reset_rhs_group
     bh_wait 6, 1             # Both unpackers have finished reading L1
     bh_lhs8
+.ifdef SONIC_BFP8_WEIGHTS
+    bgez a5, .Lrestore_rhs
+    bh_cfg 64, 0x00100010
+    bh_cfg 72, 4
+.Lrestore_rhs:
+.endif
     bh_cfg 57, 0
     bh_cfg 65, 0x00010010
     bh_cfg 86, 0x00100010

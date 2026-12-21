@@ -57,6 +57,13 @@ def _output_ranges(library, i, stages, size):
         raise ValueError("Incomplete Blackhole graph output ranges")
 
 
+def _precision_defines(precision):
+    if precision == "fp32":
+        return ()
+    flags = ("SONIC_BF16_INPUT", "SONIC_BFP8_WEIGHTS")
+    return flags + (("SONIC_BFP8_ACTIVATIONS", "SONIC_BF16_FC") if precision == "bfp8_b" else ())
+
+
 def _lower(
     graph,
     outputs,
@@ -70,11 +77,14 @@ def _lower(
     performance_model,
     rejected,
     fidelity_phases,
+    precision,
     *,
     resident=False,
 ):
     table, _, _, inputs, weights, order = program.expressions(graph, outputs, frozen)
+    defines = "\n".join(f"#define {flag} 1" for flag in _precision_defines(precision))
     source = f"""
+{defines}
 #include <sonic/blackhole_emit.hpp>
 #include <sonic/blackhole_search.hpp>
 using sonic::graph::Op;
@@ -117,6 +127,10 @@ extern "C" unsigned sonic_address(int i) {{
     const auto& action = plan.actions[i];
     return action.preload ? action.preload - 1 : action.address;
 }}
+extern "C" unsigned sonic_storage_bytes(int i) {{ return plan.actions[i].storage_bytes; }}
+extern "C" unsigned sonic_bfp_columns(int i) {{ return plan.actions[i].bfp_columns; }}
+extern "C" unsigned sonic_bfp_group(int i) {{ return plan.actions[i].bfp_group_tiles; }}
+extern "C" unsigned sonic_bfp_depth(int i) {{ return plan.actions[i].bfp_depth; }}
 extern "C" unsigned sonic_packed_input(int i) {{ return plan.packed_input[i]; }}
 extern "C" unsigned sonic_readers(int i) {{ return plan.actions[i].readers; }}
 """
@@ -127,6 +141,10 @@ extern "C" unsigned sonic_readers(int i) {{ return plan.actions[i].readers; }}
     for field in ("links", "operations", "candidates"):
         performance[field] = tuple(performance[field])
     for name in (
+        "storage_bytes",
+        "bfp_columns",
+        "bfp_depth",
+        "bfp_group",
         "stages",
         "dram_bytes",
         "stage",
@@ -165,32 +183,72 @@ extern "C" unsigned sonic_readers(int i) {{ return plan.actions[i].readers; }}
     def size(node):
         return 4 * prod(graph.nodes[node]["shapes"][0])
 
+    formats = []
     uploads = {}
     for node in inputs + weights:
         i = position[node]
         packed = i in plan["packed_inputs"]
         shape = graph.nodes[node]["shapes"][0]
         upload_size = size(node)
-        if packed and len(shape) == 2:
+        if library.sonic_storage_bytes(i):
+            columns, depth = library.sonic_bfp_columns(i), library.sonic_bfp_depth(i)
+            group = library.sonic_bfp_group(i)
+            packed = (columns, depth, group) if columns else "bf16"
+            upload_size = library.sonic_input_end(i, 0)
+            formats.append(
+                dict(
+                    index=i,
+                    format="bfp8_b" if columns else "bf16",
+                    storage_bytes=upload_size,
+                    columns=columns,
+                    depth=depth,
+                    group_tiles=group,
+                )
+            )
+        elif packed and len(shape) == 2:
             upload_size += 4 * shape[0] * (-shape[1] % 16)
         uploads[node] = (
             library.sonic_address(i),
             _input_ranges(library, i, plan["stages"], upload_size),
             packed,
         )
+    if precision != "fp32" and not any(f["columns"] for f in formats):
+        raise NotImplementedError("Reduced precision requires a pooled RGB stem or streamed convolutions")
+    plan.update(precision=precision, precision_inputs=tuple(formats))
     reads = [span for node in outputs for span in _output_ranges(library, position[node], plan["stages"], size(node))]
     return library.sonic_program().decode(), plan, uploads, reads, library.sonic_next_search()
 
 
 def compile_program(
-    graph, outputs, frozen, path, limit, reuse, fuse, target, *, autotune, performance_model, fidelity_phases=4
+    graph,
+    outputs,
+    frozen,
+    path,
+    limit,
+    reuse,
+    fuse,
+    target,
+    *,
+    autotune,
+    performance_model,
+    fidelity_phases=4,
+    precision="fp32",
 ):
     chips = {"blackhole": 1, "quietbox": 4, "galaxy": 32}[target]
+    if precision != "fp32" and not any(
+        class_name(data["operation"]) == "convolution" for _, data in graph.nodes(data=True)
+    ):
+        raise NotImplementedError("Reduced precision requires a convolution graph")
     if any(graph.nodes[node]["dtypes"][0] != np.float32 for node in outputs):
         raise NotImplementedError("Blackhole graph outputs must be float32")
     # Keep the panel scheduler and the 4 KiB boot image for a standalone
     # rank-two GEMM. Larger graphs use the same emitted Tensix primitives.
-    if chips == 1 and len(outputs) == 1 and class_name(graph.nodes[outputs[0]]["operation"]) == "matmul":
+    if (
+        precision == "fp32"
+        and chips == 1
+        and len(outputs) == 1
+        and class_name(graph.nodes[outputs[0]]["operation"]) == "matmul"
+    ):
         args = [graph.nodes[node] for node, _ in get_operands(graph, outputs[0])]
         shape = graph.nodes[outputs[0]]["shapes"][0]
         if all(isinstance(data["operation"], Input) and len(data["shapes"][0]) == 2 for data in args) and (
@@ -208,7 +266,7 @@ def compile_program(
                 fidelity_phases=fidelity_phases,
             )
     return BlackholeProgram(
-        graph, outputs, frozen, path, limit, reuse, fuse, chips, autotune, performance_model, fidelity_phases
+        graph, outputs, frozen, path, limit, reuse, fuse, chips, autotune, performance_model, fidelity_phases, precision
     )
 
 
@@ -226,6 +284,7 @@ class BlackholeProgram:
         autotune,
         performance_model,
         fidelity_phases=4,
+        precision="fp32",
         *,
         resident=False,
         snapshots=None,
@@ -242,7 +301,9 @@ class BlackholeProgram:
             autotune,
             performance_model,
             fidelity_phases,
+            precision,
         )
+        self._precision = precision
         self._fidelity_phases = fidelity_phases
         self._limits = _embedding_limits(graph)
         path.mkdir(parents=True, exist_ok=True)
@@ -262,6 +323,7 @@ class BlackholeProgram:
                 performance_model,
                 rejected,
                 fidelity_phases,
+                precision,
                 resident=resident,
             )
             try:
@@ -314,7 +376,9 @@ class BlackholeProgram:
             src,
             profile=profile,
             fidelity_phases=self._fidelity_phases,
-            kernels=("blackhole_tile.inc", "blackhole_vector.inc", "blackhole_split.inc"),
+            defines=_precision_defines(self._precision),
+            kernels=("blackhole_tile.inc", "blackhole_vector.inc", "blackhole_split.inc")
+            + (("blackhole_bfp_pack.inc", "blackhole_bfp_act.inc") if self._precision == "bfp8_b" else ()),
             optimize=optimize,
         )
 
@@ -342,7 +406,17 @@ class BlackholeProgram:
             return value.astype("<u4", order="C")
         # C++ selects the upload layout. One physical panel holds all K
         # rows of 16 output channels. Frozen inputs are converted only once.
-        if self._bindings[node][2]:
+        packing = self._bindings[node][2]
+        if packing:
+            from . import blackhole_bfp as bfp
+
+            if isinstance(packing, tuple):
+                columns, depth, group = packing
+                if group:
+                    return bfp.pack_bfp8_b(value, group_tiles=group)
+                return bfp.pack_stream_filter(value, columns, depth)
+            if packing == "bf16" and value.ndim != 2:
+                return bfp.pack_bf16(value)
             if value.ndim == 4:  # OHWI filter
                 value = value.reshape(value.shape[0], -1).T
             k, n = value.shape
@@ -352,8 +426,11 @@ class BlackholeProgram:
                 panels = np.zeros(((n + 15) // 16, k, 16), dtype="<f4")
                 panels[:-1] = value[:, : n // 16 * 16].reshape(k, n // 16, 16).transpose(1, 0, 2)
                 panels[-1, :, : n % 16] = value[:, n // 16 * 16 :]
-                return panels
-            value = value.reshape(k, n // 16, 16).transpose(1, 0, 2)
+                value = panels
+            else:
+                value = value.reshape(k, n // 16, 16).transpose(1, 0, 2)
+            if packing == "bf16":
+                return bfp.pack_bf16(value)
         return np.ascontiguousarray(value, dtype="<f4")
 
     def _uploads(self, *, frozen=None):
@@ -363,7 +440,7 @@ class BlackholeProgram:
             value = self._frozen[key] if key in self._frozen else self._value(key)
             for (begin, end), readers in ranges.items():
                 # _value guarantees contiguous storage, so partial uploads are views.
-                part = value if end - begin == value.nbytes else value.reshape(-1)[begin // 4 : end // 4]
+                part = value if end - begin == value.nbytes else value.view(np.uint8).reshape(-1)[begin:end]
                 yield address + begin, readers, part
 
     def _output_buffers(self, out):

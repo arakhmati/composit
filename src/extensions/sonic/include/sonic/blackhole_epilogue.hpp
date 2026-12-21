@@ -7,6 +7,11 @@ namespace sonic::blackhole {
 extern "C" void bh_conv_epilogue(float* sums, const float* params, unsigned nc, bool relu, unsigned h,
                                   unsigned parameter_pitch);
 
+// Identical normalization and optional ReLU, packed directly from Dst
+// into the first h * (nc / 16) contiguous BFP8_B chunks of sums.
+extern "C" void bh_conv_epilogue_bfp8(float* sums, const float* params, unsigned nc, bool relu, unsigned h,
+                                       unsigned parameter_pitch);
+
 struct ConvEpilogue {
   // Store a panel in scratch, or all channels in a free RHS bank
   // when the filter has its own local replica.

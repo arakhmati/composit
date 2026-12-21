@@ -5,6 +5,7 @@
 #include "blackhole_prefetch.hpp"
 #include "blackhole_layout.hpp"
 #include "blackhole_batch_cost.hpp"
+#include "blackhole_precision.hpp"
 
 namespace sonic::blackhole {
 
@@ -304,6 +305,10 @@ struct Candidate {
       }
     }
     // All replicas share one tail reservation. A barrier separates uses.
+#ifdef SONIC_BFP8_WEIGHTS
+    replica_bytes = compact_filters(plan, operations, rates);
+    if (!plan.fits) return;
+#endif
     plan.sram_bytes += replica_bytes;
     if constexpr (Plan::Batch::layout.count > 1) {
       if (plan.batch_tiles > 1) batch_cost(plan, operations, rates);
@@ -395,7 +400,7 @@ struct Search {
   static constexpr Count shared_inputs = [] consteval {
     Count bytes = 0;
     for (int i = 0; i < Plan::size; ++i)
-      if (scheduled.actions[i].pinned) bytes += scheduled.volumes[i] * 4;
+      if (scheduled.actions[i].pinned) bytes += scheduled.input_bytes(i);
     return bytes;
   }();
   static constexpr Count pinned = Resident ? shared_inputs : 0;
@@ -471,7 +476,7 @@ struct Search {
       comma = true;
       out << "{\"input\":" << i << ",\"issue_before\":" << a.prefetch_at
           << ",\"consume_at\":" << a.load_before << ",\"transaction_id\":" << a.prefetch_id
-          << ",\"bytes\":" << plan.volumes[i] * 4 << ",\"sram_offset\":" << a.address - plan.local
+          << ",\"bytes\":" << plan.input_bytes(i) << ",\"sram_offset\":" << a.address - plan.local
           << ",\"original_offset\":" << best.plan.actions[i].address - plan.local << "}";
     }
     out << "],\"persistent_inputs\":[";
@@ -481,7 +486,7 @@ struct Search {
       if (!Resident || !a.pinned) continue;
       if (comma) out << ",";
       comma = true;
-      out << "{\"input\":" << i << ",\"bytes\":" << plan.volumes[i] * 4
+      out << "{\"input\":" << i << ",\"bytes\":" << plan.input_bytes(i)
           << ",\"sram_offset\":" << a.address - plan.local << "}";
     }
     out << "],\"forward_issue_roofline\":";
@@ -599,7 +604,7 @@ struct Search {
                 << (RgbStem::stem_width + 1) * RgbStem::channels * sizeof(float);
           out << ",\"rgb_stem\":true,\"patch_cache_bytes\":" << (pooled ? RgbStem::pooled_cache_bytes : sizeof(RgbStem::ring))
               << ",\"resident_norm_bytes\":" << sizeof(RgbStem::params)
-              << ",\"resident_filter_bytes\":" << sizeof(RgbStem::filter) + sizeof(RgbStem::last);
+              << ",\"resident_filter_bytes\":" << (pooled ? RgbStem::pooled_filter_bytes : sizeof(RgbStem::filter) + sizeof(RgbStem::last));
         } else if (kind == Op::convolution)
           out << ",\"patch_cache_bytes\":" << blocking::patch_strips(plan, i) * (a.row_input ? 10 : 8)
               * blocking::patch_channels(plan, i, a.blocking, a.row_input) * 4;
