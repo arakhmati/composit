@@ -429,8 +429,8 @@ The planner can reduce data movement and divide work across cores in several way
   just the shard and waits for exactly the recipients in its segment.
   A single worker in a segment reads its own copy directly. All workers
   enter the same barrier before using the filters. No reduction is needed.
-  The tuner considers these partitions when the original schedule reaches
-  1,024 tile MMAs on its busiest worker and the largest team can assign
+  The tuner considers these partitions when the operation averages
+  at least 1,024 tile MMAs per worker and the largest team can assign
   at least four strips per worker. It accounts for the cost of reading
   activations once per team, the peak load and the extra synchronization.
   For both multicast schedules, `filter_replica_bytes` gives the
@@ -652,6 +652,11 @@ or runtime profiling step is required.
   input, compute and output work, then adds startup and drain costs.
   With deferred stores only the inputs and compute can overlap.
   The estimate adds a grid barrier and the output cost in full.
+  For sustained streams (at least 1,024 tile MMAs per worker on average),
+  the model also charges for issuing staged filter requests. It counts
+  one command per 4 KiB of each 16-column panel, rounding up, and four
+  normalization reads per block. A private filter avoids those repeated
+  requests. This threshold is a tuning heuristic.
   Count multicast traffic
   once per destination when comparing delivered NoC bytes.
 * When each chip receives a single eight-row strip of a matrix, its

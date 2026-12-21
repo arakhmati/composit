@@ -228,6 +228,12 @@ constexpr ProductWork product_work(const auto& p, int i, unsigned workers) {
   return {image, n, k, heads, chips, rows, workers, strips, nt, kt, peak};
 }
 
+// Use the mean work on the grid. An uneven cut can give one worker
+// a long tail without creating sustained pressure at the SRAM owners.
+constexpr bool sustained_stream(Count mma, unsigned workers) {
+  return mma >= Count(workers) * 1024;
+}
+
 constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork& work,
                             const blocking::Reads& reads, unsigned block, bool row_input, unsigned teams = 1) {
   const auto& [image, n, k, heads, chips, rows, workers, strips, nt, kt, peak] = work;
@@ -436,6 +442,15 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
       const auto extra = plus(plus(input, math), output) - longest;
       const auto panels = times(slices, round_up_div(reads.blocks, workers));
       e.loop_cycles = plus(plus(4000, longest), round_up_div(extra, panels));
+      if (!e.replica_bytes && e.defer_stores && sustained_stream(e.mma, workers)) {
+        // BRISC stages every 16-column filter panel through the same
+        // port that will issue the deferred stores. A depth slice can
+        // span two SRAM pages. Even aligned bursts need a command per
+        // page, plus four normalization reads for each output block.
+        const auto pages = round_up_div(64ull * k, p.stripe);
+        const auto requests = plus(times(reads.rhs_panels, pages), times(reads.blocks, 4));
+        e.loop_cycles = plus(e.loop_cycles, times(round_up_div(requests, workers), 180));
+      }
       return;
     }
     e.loop_cycles = plus(e.loop_cycles, gather);
@@ -473,7 +488,7 @@ constexpr unsigned try_channel_teams(Estimate& winner, const Estimate& initial, 
   const unsigned workers = work.workers, k = work.k, n = work.n;
   // Below this issue volume a fresh per-team multicast costs more
   // than the few filter panels it would replace.
-  if (winner.max_mma_per_core < 1024 || !p.actions[a.args[1]].preload || workers % 10 || workers != initial.grid ||
+  if (!sustained_stream(winner.mma, workers) || !p.actions[a.args[1]].preload || workers % 10 || workers != initial.grid ||
       k % 16 || k > 2048 || n >= 4096 || p.volumes[a.args[1]] != Count(k) * n) return 0;
   unsigned trials = 0;
   // A single 16-column tile offers no reuse of input rows across

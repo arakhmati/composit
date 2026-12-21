@@ -145,7 +145,8 @@ def test_streamed_store_budget(tmp_path, batch, channels):
         assert op["max_mma_per_core"] == ((8 * 98 * 31 // cut + 129) // 130) * cut * 16 <= 208 * 16
 
 
-def test_streamed_channel_teams(tmp_path):
+@pytest.mark.parametrize("pixels", [1031, 1567])
+def test_streamed_channel_teams(tmp_path, pixels):
     # The team boundaries cross physical ten-worker columns. Distinct
     # integer parameters make a wrong filter or normalization offset
     # visible without introducing an FP32 tolerance.
@@ -154,7 +155,7 @@ def test_streamed_channel_teams(tmp_path):
     def values(*shape):
         return rng.integers(-2, 3, size=shape).astype(np.float32)
 
-    pixels, depth, columns = 1567, 1024, 256
+    depth, columns = 1024, 256
     data, filters = values(1, 1, pixels, depth), values(columns, 1, 1, depth)
     x = cnp.nn.convolution(cnp.asarray(data), cnp.asarray(filters), channels_last=True)
     mean, gain, bias, extra = (values(columns) for _ in range(4))
@@ -162,6 +163,13 @@ def test_streamed_channel_teams(tmp_path):
     y = batch_norm(x, *map(cnp.asarray, (mean, variance, gain, bias))) + cnp.asarray(extra)
     run = mosaic.compile(y, output_path=tmp_path, backend="sonic", target="galaxy", autotune=True)
     (op,) = (o for o in run.plan["performance"]["operations"] if o.get("conv_norm"))
+    if pixels == 1031:
+        # 129 padded strips over 130 workers. The busiest worker reaches
+        # the threshold, but average traffic does not justify a multicast.
+        assert op["mma"] < op["workers"] * 1024
+        assert op["max_mma_per_core"] >= 1024
+        assert "channel_teams" not in op
+        return
     teams = op["channel_teams"]
     width = columns // teams
     assert teams > 1 and op["workers"] == 130
