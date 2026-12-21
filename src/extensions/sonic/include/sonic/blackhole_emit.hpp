@@ -541,6 +541,15 @@ class Emitter {
       };
       bool pending = (!Plan.collective && preload(-1)) || receive;
       bool running = false;
+      int prefetched = -1;
+      auto replicate = [&](int op, bool async) {
+        const auto& a = actions[op];
+        const auto bytes = a.replica_bytes;
+        code << "io.local_rhs=replicate_filter<"
+             << StreamLayout::replica_group(a.workers, a.channel_teams, bytes)
+             << (async ? ",true" : "") << ">(io,state.grid," << address(a.args[1])
+             << ",state.sram+" << (Plan.sram_bytes - bytes) / 4 << "," << bytes << "," << a.channel_teams << ");\n";
+      };
       for (int i = 0; i < Plan.size; ++i) {
         if (Plan.skip[i] || actions[i].stage != stage) continue;
         // BRISC can only push Tensix instructions when the matching
@@ -561,11 +570,12 @@ class Emitter {
         pending = false;
         const bool subset = !actions[i].norm_first && actions[i].workers < Plan.workers[stage];
         if (subset) code << "if(index<" << actions[i].workers << "){\n";
-        if (const auto bytes = actions[i].replica_bytes)
-          code << "io.local_rhs=replicate_filter<"
-               << StreamLayout::replica_group(actions[i].workers, actions[i].channel_teams, bytes)
-               << ">(io,state.grid," << address(actions[i].args[1])
-               << ",state.sram+" << (Plan.sram_bytes - bytes) / 4 << "," << bytes << "," << actions[i].channel_teams << ");\n";
+        if (actions[i].replica_for >= 0) {
+          prefetched = actions[i].replica_for;
+          replicate(prefetched, true);
+        } else if (actions[i].replica_bytes && i != prefetched) {
+          replicate(i, false);
+        }
         if (actions[i].stream && !running) {
           if constexpr (stem_pool) code << "stem_active() = 0;\n";
           code << "bh_split_init();\nwork.stream.launch();\n";
@@ -574,6 +584,7 @@ class Emitter {
         // The paired stem already wrote this pool result. Keep the
         // scheduler's preload and barrier for the consumer.
         if (!i || !RgbStem::pooled(Plan, i - 1)) command(i);
+        if (actions[i].replica_for >= 0) code << "finish_filter();\n";
         if (actions[i].replica_bytes) code << "io.local_rhs=nullptr;\n";
         if (subset) code << "}\n";
         if (Plan.workers[stage] > 1 && Plan.barrier_after(i) && !RgbStem::pooled(Plan, i)) code << "state.grid.barrier();\n";

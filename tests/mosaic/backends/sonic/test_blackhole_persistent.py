@@ -89,3 +89,46 @@ def test_local_residual_preload_barrier(tmp_path):
         for actual in (run(), run(profile_path=profile)):
             np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
         assert json.loads(profile.read_text())["totals"]["mma"] == run.plan["performance"]["mma"]
+
+
+def test_residual_prefetches_pinned_filter(tmp_path):
+    rng = np.random.default_rng(34)
+    frozen = []
+
+    def constant(data):
+        weight = cnp.asarray(data)
+        frozen.append(weight)
+        return weight
+
+    def project(x, width, channels):
+        def vector(value):
+            return constant(np.full(channels, value, dtype=np.float32))
+
+        weight = rng.integers(-1, 2, (channels, 1, 1, width)).astype(np.float32)
+        y = cnp.nn.convolution(x, constant(weight), channels_last=True)
+        return batch_norm(y, vector(0), vector(1 - 1e-5), vector(1), vector(0))
+
+    # Both branches end on a whole round of 120 SRAM pages. The
+    # projection consumes the residual immediately after its barrier.
+    data = rng.integers(-1, 2, (8, 12, 20, 256)).astype(np.float32)
+    x = cnp.asarray(data)
+    hidden = cnp.nn.relu(project(x, 256, 1024) + project(x, 256, 1024))
+    y = project(hidden, 1024, 256)
+    run = mosaic.compile(y + y, backend="sonic", target="blackhole", output_path=tmp_path, autotune=True, constants=frozen)
+    assert not any("prefetch_filter_for" in op for op in run.plan["performance"]["operations"])
+    resident = run._resident
+    operations = resident.plan["performance"]["operations"]
+    (i,) = (i for i, op in enumerate(operations) if "prefetch_filter_for" in op)
+    assert operations[i]["local_residual"]
+    assert operations[i]["prefetch_filter_for"] == operations[i + 1]["index"]
+    assert operations[i + 1]["filter_replica_group"] == 1
+    source = resident.assembly_path.with_suffix(".cpp").read_text()
+    _, region = source.split("replicate_filter<1,true>")
+    assert region.index("residual_local(") < region.index("finish_filter();") < region.index("state.grid.barrier();")
+    assert "replicate_filter" not in region
+    if os.getenv("TT_METAL_SIMULATOR"):
+        expected = run()
+        with run.session() as forward:
+            np.testing.assert_array_equal(forward().view(np.uint32), expected.view(np.uint32))
+            data.fill(0)
+            np.testing.assert_array_equal(forward(), np.zeros_like(expected))

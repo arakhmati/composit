@@ -39,6 +39,7 @@ struct Action {
   bool layer_norm{}, channel_chain{}, residual_relu{}, local_residual{}, sfpu{};
   unsigned band_bytes{};  // Rank-relative SRAM origin for distributed intermediates.
   unsigned channel_teams{1};
+  int replica_for{-1};  // A local residual can start the next private filter transfer.
   unsigned replica_bytes{};  // Packed filter replicated in the private arena tail.
   unsigned preload{};  // DRAM source for a shared SRAM input, plus one.
 };

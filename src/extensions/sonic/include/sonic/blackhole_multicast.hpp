@@ -5,9 +5,17 @@
 
 namespace sonic::blackhole {
 
+// Direct replica reads use ID zero on NoC0. Drain them before the
+// grid barrier or any other user of that command buffer.
+inline void finish_filter() {
+  auto* const noc = reinterpret_cast<volatile unsigned*>(0xffb20000);
+  while (noc[0x240 / 4] & 255) {}
+  asm volatile("" ::: "memory");
+}
+
 // A page belongs to exactly one worker. Rotate the first page to avoid
 // directing every worker at the same SRAM endpoint on the first command.
-template <unsigned Group = 1, class IO>
+template <unsigned Group = 1, bool Async = false, class IO>
 [[gnu::noinline]] const float* replicate_filter(IO& io, grid::Grid& grid, unsigned source,
                                                float* replica, unsigned bytes, unsigned teams = 1) {
   const ChannelTeam team(grid.index, grid.count, teams);
@@ -39,8 +47,8 @@ template <unsigned Group = 1, class IO>
     while (noc[16]) {}
     if (++i == pages) i = 0;
   }
-  while (noc[0x240 / 4] & 255) {}
-  asm volatile("" ::: "memory");
+  static_assert(!Async || Group == 1);
+  if constexpr (!Async) finish_filter();
   if constexpr (Group > 1) {
     grid.barrier();
     const unsigned dest = reinterpret_cast<__UINTPTR_TYPE__>(replica);

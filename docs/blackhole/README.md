@@ -561,6 +561,14 @@ The planner can reduce data movement and divide work across cores in several way
   finishes. Full replicas require at least two filter reads per worker
   on average. The planner also checks whether splitting a full-depth
   panel cuts total activation and filter traffic.
+* In a resident graph, `prefetch_filter_for` on a local residual gives the
+  index of the following convolution. Its frozen filter already lives in
+  distributed L1. The compiler starts copying it into each worker's private
+  filter buffer before the residual add and ReLU. The preceding barrier
+  releases that buffer, and the residual uses separate activation pages.
+  Each worker drains its direct reads before the next grid barrier.
+  Multi-worker replica exchanges and unpinned filters keep their original
+  schedule. The transfer still counts toward the convolution's NoC bytes.
 * A replicated 1×1 convolution that reduces the channel count to 128
   can assign all channels of each eight-pixel strip to one worker.
   When `whole_strips` is set, the worker groups up to four of those

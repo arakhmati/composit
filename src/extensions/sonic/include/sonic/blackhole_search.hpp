@@ -465,6 +465,7 @@ struct Search {
           << ",\"bias_tiles\":" << (a.bias_columns ? "true" : "false");
       if (a.bias_columns) out << ",\"bias_columns\":" << a.bias_columns;
       if (plan.pool_strip(i)) out << ",\"pool_strip_pixels\":4";
+      if (a.replica_for >= 0) out << ",\"prefetch_filter_for\":" << a.replica_for;
       if (a.tiled_output) out << ",\"output_tile\":[8,128]";
       if (a.stream) {
         if (a.sampled_bytes) out << ",\"sampled_input_bytes\":" << a.sampled_bytes;

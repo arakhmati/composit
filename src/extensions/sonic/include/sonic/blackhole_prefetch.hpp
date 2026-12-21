@@ -2,6 +2,7 @@
 
 #include "blackhole_graph.hpp"
 #include "blackhole_stem.hpp"
+#include "blackhole_stream_layout.hpp"
 
 namespace sonic::blackhole {
 
@@ -66,6 +67,22 @@ consteval auto prefetch_plan(Plan plan, std::size_t arena = 0) {
   bool released = true;
   for (int i = 0; i < Plan::size; ++i) {
     if (plan.skip[i]) continue;
+    // The shared arena tail is free after the preceding grid barrier.
+    // A local residual only touches its own activation pages and Dst.
+    // Start the next direct replica here if its source is already pinned
+    // and every worker can retire its reads before the residual barrier.
+    auto& a = plan.actions[i];
+    if (released && a.local_residual && a.workers == plan.workers[0] && plan.barrier_after(i)) {
+      int j = i + 1;
+      while (j < Plan::size && plan.skip[j]) ++j;
+      if (j < Plan::size) {
+        const auto& b = plan.actions[j];
+        if (b.stream && b.replica_bytes && b.workers == a.workers && b.args[1] >= 0 &&
+            plan.actions[Plan::root(b.args[1])].pinned &&
+            StreamLayout::replica_group(b.workers, b.channel_teams, b.replica_bytes) == 1)
+          a.replica_for = j;
+      }
+    }
     boundary[i] = released;
     released = !plan.actions[i].defer_barrier && !RgbStem::pooled(plan, i);
   }
