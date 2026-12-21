@@ -27,6 +27,7 @@ struct Action {
   unsigned value_workers{};  // Cooperating V workers per eight Flash queries.
   unsigned groups{};  // Nonzero for spatial GroupNorm, before the affine transform.
   int load_before{-1}, prefetch_at{-1};
+  bool pinned{};
   unsigned prefetch_id{};  // Zero keeps the blocking transfer at first use.
   unsigned blocking{};  // Index into the product kernel block shapes.
   bool packed_rhs{}, row_input{}, broadcast_lhs{}, stream{};
@@ -58,7 +59,7 @@ struct Graph {
   unsigned consumers[size]{};
   int first_reader[size]{};
   unsigned stages{}, length{}, first_stage{};
-  bool collective{}, fits{};
+  bool collective{}, fits{}, resident{};
   std::array<arena::node, size> slots{};
   static constexpr unsigned cores = Chips == 32 ? 130 : 120;
   static constexpr unsigned local = 0xf0000000u, stripe = 4096;

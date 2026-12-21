@@ -5,6 +5,48 @@
 
 namespace sonic::blackhole {
 
+// Place frozen operands in a disjoint part of the shared arena. Existing
+// stage-long inputs already have an exclusive allocation. Pack the smaller
+// operands first to remove more per-operator transfer and barrier groups.
+// Move the private replica tail up intact. Scratch, firmware and stack
+// remain subject to the usual final link check.
+template <class Plan>
+consteval auto pin_inputs(Plan p) {
+  if (p.stages != 1 || p.collective) return p;
+  p.resident = true;
+  unsigned tail = 0;
+  std::array<int, Plan::size> candidates{};
+  unsigned count = 0;
+  for (int i = 0; i < Plan::size; ++i) {
+    auto& a = p.actions[i];
+    tail = std::max(tail, a.replica_bytes);
+    if (!a.preload || p.nodes[i].weight_slot < 0) continue;
+    if (a.load_before < 0) a.pinned = true;
+    else candidates[count++] = i;
+  }
+  std::sort(candidates.begin(), candidates.begin() + count, [&](int a, int b) {
+    return p.volumes[a] != p.volumes[b] ? p.volumes[a] < p.volumes[b] : a < b;
+  });
+  const auto workers = p.workers[0];
+  auto high = (p.sram_bytes - tail) * workers;
+  for (unsigned n = 0; n < count; ++n) {
+    const auto i = candidates[n];
+    auto& a = p.actions[i];
+    // Preserve the parity of each page for the packed two-port upload.
+    const auto align = p.packed_input[i] ? 2 * Plan::stripe : 64u;
+    const auto start = high + ((a.address - high) & (align - 1));
+    const auto end = start + arena::detail::align(p.volumes[i] * 4);
+    if (end > (Plan::capacity - tail) * workers) continue;
+    a.address = Plan::local + start;
+    a.pinned = true;
+    a.load_before = -1;
+    high = end;
+  }
+  const auto round = workers * Plan::stripe;
+  p.sram_bytes = (high + round - 1) / round * Plan::stripe + tail;
+  return p;
+}
+
 // Schedule only the winning layout. The arena already holds every value
 // at its point of use. Extend input lifetimes backwards into holes in that
 // layout, without increasing the peak or moving an activation.

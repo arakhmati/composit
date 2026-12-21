@@ -295,7 +295,10 @@ struct Search {
   }();
 
   static constexpr auto scheduled = [] consteval {
-    auto plan = prefetch_plan(best.plan);
+    auto plan = [] consteval {
+      if constexpr (Resident) return prefetch_plan(pin_inputs(best.plan));
+      else return prefetch_plan(best.plan);
+    }();
     select_stream_layout(plan);
     return plan;
   }();
@@ -363,7 +366,21 @@ struct Search {
           << ",\"bytes\":" << plan.volumes[i] * 4 << ",\"sram_offset\":" << a.address - plan.local
           << ",\"original_offset\":" << best.plan.actions[i].address - plan.local << "}";
     }
-    out << "],\"operations\":[";
+    out << "],\"persistent_inputs\":[";
+    comma = false;
+    std::size_t pinned = 0;
+    for (int i = 0; i < Plan::size; ++i) {
+      const auto& a = plan.actions[i];
+      if (!a.pinned) continue;
+      if (comma) out << ",";
+      comma = true;
+      pinned += plan.volumes[i] * 4;
+      out << "{\"input\":" << i << ",\"bytes\":" << plan.volumes[i] * 4
+          << ",\"sram_offset\":" << a.address - plan.local << "}";
+    }
+    out << "],\"persistent_input_bytes\":" << pinned
+        << ",\"forward_dram_read_bytes\":" << best.total.dram_read_bytes - pinned
+        << ",\"operations\":[";
     comma = false;
     for (int i = 0; i < Plan::size; ++i) {
       if (plan.skip[i]) continue;

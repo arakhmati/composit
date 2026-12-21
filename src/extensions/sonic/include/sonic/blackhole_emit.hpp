@@ -487,6 +487,20 @@ class Emitter {
         out << "pipeline::" << (chips == 4 ? "quietbox" : "galaxy") << "[" << i-1 << "],\n";
       out << "};\n";
     }
+    if constexpr (Plan.resident) {
+      // The host sets the third word of the completion line on every
+      // launch. 0 runs cold, 1 reuses pinned pages and 2 only fills them.
+      code << "const auto mode=*reinterpret_cast<volatile unsigned*>(done+8);\n"
+              "if(mode!=1){\n";
+      for (int i = 0; i < Plan.size; ++i) {
+        const auto& a = actions[i];
+        if (!a.pinned) continue;
+        code << "io.preload(" << a.address << "u," << a.preload - 1 << "u," << Plan.volumes[i] * 4
+             << (Plan.packed_input[i] ? ",true" : "") << ");\n";
+      }
+      code << "state.grid.barrier();\n"
+              "if(mode==2){ *reinterpret_cast<volatile unsigned*>(done)=1; return; }\n}\n";
+    }
     if (Plan.collective) {
       // A later stage can participate in a shard before its local operations
       // run. Load persistent operands on every reader before any such use.
@@ -512,7 +526,7 @@ class Emitter {
         unsigned wait_id = 0;
         for (int i = 0; i < Plan.size; ++i) {
           const auto& a = actions[i];
-          if (!a.preload || !(a.readers & (1u << stage))) continue;
+          if (!a.preload || a.pinned || !(a.readers & (1u << stage))) continue;
           if (a.load_before == op && a.prefetch_id) wait_id = a.prefetch_id;
           if ((a.prefetch_id ? a.prefetch_at : a.load_before) != op) continue;
           code << "io.preload(" << a.address << "u," << a.preload - 1 << "u," << Plan.volumes[i] * 4;
