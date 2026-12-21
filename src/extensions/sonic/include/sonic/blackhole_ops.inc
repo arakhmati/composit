@@ -132,11 +132,18 @@
 
 # Clear GPR63 and confirm the write reached the scalar unit. Its subsequent
 # SETGPR cannot execute until STALLWAIT releases it.
-.macro bh_wait mask
+.macro bh_wait mask, trisc=0
     sw zero, 252(t1)
 7:  lw t3, 252(t1)
     bnez t3, 7b
     bh_sync \mask
+    .if \trisc
+        # TRISC's PC-buffer load blocks until the FIFO drains. Confirm
+        # SETGPR below before handing the operand or result back to L1.
+        li t4, 0xffe80000
+        lw t4, 4(t4)
+        fence iorw, iorw
+    .endif
 8:  lw t3, 252(t1)
     beqz t3, 8b
 .endm

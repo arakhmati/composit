@@ -105,7 +105,7 @@ def test_graph_replay_fidelity(tmp_path):
 
 @simulator
 @compiler
-@pytest.mark.parametrize("phases", [1, 2, 3])
+@pytest.mark.parametrize("phases", [1, 2, 3, 4])
 def test_interleaved_fidelity(tmp_path, phases):
     from mosaic.backends.sonic import blackhole_compiler, ttsim
 
@@ -118,8 +118,8 @@ def test_interleaved_fidelity(tmp_path, phases):
         fidelity_phases=phases,
     )
     left = np.full((64, 96), LEFT_HIGH + LEFT_LOW, dtype="<f4")
-    right = np.full((3, 80, 16), RIGHT_HIGH + RIGHT_LOW, dtype="<f4")
-    expected = np.repeat([64, 32], [64 * 48, 8 * 32]).astype(np.float32) * sum(TERMS[:phases])
+    right = np.full((8, 80, 16), RIGHT_HIGH + RIGHT_LOW, dtype="<f4")
+    expected = np.repeat([64, 32], [64 * 112, 32 * 128 + 8 * 32]).astype(np.float32) * sum(TERMS[:phases])
     result = ttsim.run(
         firmware,
         {0x10000: left.tobytes(), 0x20000: right.tobytes()},

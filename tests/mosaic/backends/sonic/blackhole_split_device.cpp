@@ -20,7 +20,9 @@ extern "C" [[noreturn]] void bh_worker(unsigned role) {
     constexpr unsigned half = 32 * 96 * sizeof(float);
     for (unsigned offset = 0; offset < 2 * half; offset += half)
       noc::transfer<false>(dram, 0x10000 + offset, 0x10000 + offset, half);
-    noc::transfer<false>(dram, 0x20000, 0x20000, 48 * 80 * sizeof(float));
+    constexpr unsigned chunk = 32 * 80 * sizeof(float);
+    for (unsigned offset = 0; offset < 4 * chunk; offset += chunk)
+      noc::transfer<false>(dram, 0x20000 + offset, 0x20000 + offset, chunk);
   } else {
     auto* lhs = reinterpret_cast<const float*>(0x10000);
     auto* rhs = reinterpret_cast<const float*>(0x20000);
@@ -32,9 +34,12 @@ extern "C" [[noreturn]] void bh_worker(unsigned role) {
       if (role == 2) bh_split_pack(out + offset, k != 0, columns, strips);
     };
     if (role == 0) wait(3);
-    panel(0, 3, 96, 48, 80, 8, 0);
-    panel(48, 1, 96, 48, 80, 8, 0);
-    panel(0, 2, 32, 32, 32, 1, 64 * 48);
+    // A full group and a three-panel tail. Accumulate in both Dst halves.
+    panel(0, 3, 96, 112, 80, 8, 0);
+    panel(48, 1, 96, 112, 80, 8, 0);
+    // Reuse the interleaved MOP across both groups, then change all strides.
+    panel(0, 2, 96, 128, 80, 4, 64 * 112);
+    panel(0, 2, 32, 32, 32, 1, 64 * 112 + 32 * 128);
   }
   harts::fence();
   finished[role] = 1;
@@ -53,6 +58,8 @@ extern "C" void block() {
   harts::start();
   for (unsigned i = 0; i < 4; ++i) wait(i);
   harts::stop();
-  noc::transfer<true>(dram, 0x30000, 0x30000, (64 * 48 + 8 * 32) * sizeof(float));
+  constexpr unsigned chunk = (64 * 112 + 32 * 128 + 8 * 32) * sizeof(float) / 3;
+  for (unsigned offset = 0; offset < 3 * chunk; offset += chunk)
+    noc::transfer<true>(dram, 0x30000 + offset, 0x30000 + offset, chunk);
   *reinterpret_cast<volatile unsigned*>(0xfffc) = 1;
 }

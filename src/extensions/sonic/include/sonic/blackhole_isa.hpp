@@ -171,88 +171,105 @@ consteval auto generate(unsigned phases = 4) {
   // The three-pipe convolution stream issues from each TRISC directly.
   // Math address modes and packer counters are local to the issuing pipe.
   begin("bh_math_setup");
-  // Stream math visits every eight-row Dst block before advancing
-  // fidelity. Mode 0 advances through the panel. Modes 1 and 2 rewind
-  // both rows and respectively step or clear the fidelity counter.
+  // Within a column mode 0 walks SrcB and Dst. Mode 3 starts
+  // the next SrcA panel using the same SrcB rows. Modes 1 and 2
+  // rewind the whole group and advance or clear fidelity.
   setc16(5, 4);
   setc16(12, 8 << 8);
   setc16(28, 8);
-  setc16(13, 1 << 15);
+  setc16(13, (1 << 15) | (1 << 7));
   setc16(29, (1 << 13) | (1 << 11));
-  setc16(14, 1 << 15);
+  setc16(14, (1 << 15) | (1 << 7));
   setc16(30, (1 << 15) | (1 << 11));
+  setc16(15, (1 << 15) | 16);
+  setc16(31, 8);
   issue("SETRWC reset all row counters and fidelity", encode(0x37, 15));
   end();
   begin("bh_pack_setup");
-  pack_modes();
+  setc16(37, 1 | (1 << 6));  // Next Dst row and L1 Y.
+  setc16(38, 1 | (1 << 11) | (1 << 14));  // Next Dst row and L1 column.
   issue("SETADCXX packer", setadcxx(4, 16));
   end();
-  begin("bh_reset_lhs_y");
-  issue("SETADC reset LHS Y", encode(0x50, (2 << 21) | (1 << 18)));
-  end();
-  // Keep up to 64 rows of one depth tile together in one SrcB bank.
-  // Replay [0,8) for each intermediate strip and [1,10) for the
-  // final strip, publishing only after its last row has arrived.
-  begin("bh_record_unpack");
-  issue("REPLAY record LHS panel", encode(0x04, (10 << 4) | 1));
-  for (word row = 0; row < 8; ++row)
-    issue("UNPACR LHS row", unpacr(true, 1 | (1 << 4), false));
-  issue("UNPACR publish SrcB and advance L1 Z", unpacr(true, 1));
-  issue("SETADCZW reset SrcB Z", encode(0x54, (2 << 21) | (1 << 2)));
-  end();
-  begin("bh_unpack_filter");
-  issue("UNPACR RHS advance Z", unpacr(false, 1));
-  end();
-  begin("bh_replay_unpack");
-  issue("REPLAY LHS strip", encode(0x04, 8 << 4));
-  end();
-  begin("bh_replay_unpack_last");
-  issue("REPLAY last LHS strip", encode(0x04, (1 << 14) | (9 << 4)));
-  end();
-  begin("bh_unpack_next_k");
-  issue("SETADCZW reset L1 Z", encode(0x54, (2 << 21) | 1));
-  issue("INCADCXY increment L1 Y", encode(0x52, (2 << 21) | (1 << 9)));
+  begin("bh_reset_unpack_y");
+  issue("SETADC reset RHS and LHS Y", encode(0x50, (3 << 21) | (1 << 18)));
   end();
 
-  // Select the trailing 1..8 entries of each phase. Intermediate
-  // phases keep both sources. Only the final phase releases them.
-  begin("bh_record_mma");
-  issue("REPLAY record panel", encode(0x04, (16 << 4) | 1));
+  begin("bh_next_rhs_group");
+  issue("INCADCZW advance RHS W", encode(0x55, (1 << 21) | (1 << 9)));
+  end();
+  begin("bh_reset_rhs_group");
+  issue("SETADC reset RHS W", encode(0x50, (1 << 21) | (3 << 18)));
+  end();
+
+  // [0,9) and [9,18) interleave one RHS panel and eight LHS rows.
+  // The second sequence publishes both banks and advances L1 Y (K).
+  // [18,22) lets tails load the RHS independently of the LHS count.
+  constexpr word step_z = 1 | (1 << 4);  // Advance L1 and Src together.
+  begin("bh_record_unpack");
+  issue("REPLAY record both operands", encode(0x04, (22 << 4) | 1));
   for (bool last : {false, true}) {
+    issue("UNPACR RHS panel", unpacr(false, last ? 4 : step_z, last));
+    for (word row = 0; row < 8; ++row) {
+      const bool publish = last && row == 7;
+      issue("UNPACR LHS row", unpacr(true, publish ? 4 : step_z, publish));
+    }
+  }
+  for (word column = 0; column < 3; ++column)
+    issue("UNPACR RHS panel", unpacr(false, step_z, false));
+  issue("UNPACR publish SrcA", unpacr(false, 4));
+  end();
+
+  // Replay a suffix of each sequence. Keep both sources until
+  // the final strip, column and phase of the current K tile.
+  begin("bh_record_mma");
+  issue("REPLAY record panel", encode(0x04, (24 << 4) | 1));
+  for (word mode : {1u, 2u, 3u}) {
     for (word strip = 0; strip < 7; ++strip)
       issue("MVMUL advance SrcB and Dst", encode(0x26, 0));
-    issue("MVMUL rewind panel", mvmul(false, last));
+    issue("MVMUL last strip", encode(0x26, ((mode == 2 ? 3u : 0u) << 22) | (mode << 14)));
   }
   end();
   begin("bh_record_pack_strip");
-  issue("REPLAY record intermediate rows", encode(0x04, (8 << 4) | 1));
-  for (word row = 0; row < 8; ++row) issue("PACR advance row", encode(0x41, (1 << 8) | 1));
-  issue("REPLAY record final rows", encode(0x04, (row_step << 14) | (pack_step << 4) | 1));
+  issue("REPLAY record rows", encode(0x04, (24 << 4) | 1));
+  for (word mode : {0u, 1u, 3u}) {
+    for (word row = 0; row < 7; ++row)
+      issue("PACR advance row", encode(0x41, (1 << 8) | 1));
+    issue("PACR last row", encode(0x41, (mode << 15) | (1 << 8) | 1));
+  }
   end();
-  begin("bh_replay_pack_strip");
-  issue("REPLAY intermediate rows", encode(0x04, 8 << 4));
+  begin("bh_run_mop");
+  issue("MOP nested loop", encode(0x01, 1 << 23));
   end();
 
-  constexpr word dst = 1 << 2;  // Semaphore 0, one credit for a ready Dst column.
+  // Each Dst half is 256 FP32 rows: four panels of 64 rows.
+  // Separate credits let the next group use the other half while
+  // the packer drains this one, even across odd numbers of groups.
   constexpr word block_all = 0x1ff << 15;
   constexpr word block_semaphore = 2 << 15;
   begin("bh_dst_init");
-  issue("SEMINIT maximum 1, initially empty", encode(0xa3, (1 << 20) | dst));
+  for (word half = 0; half < 2; ++half)
+    issue("SEMINIT maximum 1, initially empty", encode(0xa3, (1 << 20) | (1 << (half + 2))));
   end();
-  begin("bh_dst_wait_free");
-  issue("SEMWAIT while full", encode(0xa6, block_all | dst | 2));
-  end();
-  begin("bh_dst_publish");
-  issue("STALLWAIT semaphore for matrix unit", encode(0xa2, block_semaphore | 16));
-  issue("SEMPOST", encode(0xa4, dst));
-  end();
-  begin("bh_dst_wait_ready");
-  issue("SEMWAIT while empty", encode(0xa6, block_all | dst | 1));
-  end();
-  begin("bh_dst_release");
-  issue("STALLWAIT semaphore for pack", encode(0xa2, block_semaphore | 8));
-  issue("SEMGET", encode(0xa5, dst));
-  end();
+  for (word half = 0; half < 2; ++half) {
+    const word dst = 1 << (half + 2);
+    begin(half ? "bh_math_high" : "bh_math_low");
+    issue("SEMWAIT while full", encode(0xa6, block_all | dst | 2));
+    setc16(1, half * 256);
+    issue("ZEROACC half", encode(0x10, (2 << 19) | half));
+    end();
+    begin(half ? "bh_publish_high" : "bh_publish_low");
+    issue("STALLWAIT semaphore for matrix unit", encode(0xa2, block_semaphore | 16));
+    issue("SEMPOST", encode(0xa4, dst));
+    end();
+    begin(half ? "bh_pack_high" : "bh_pack_low");
+    issue("SEMWAIT while empty", encode(0xa6, block_all | dst | 1));
+    issue("SETADC pack Dst Y", encode(0x50, (4 << 21) | (1 << 18) | (half * 256)));
+    end();
+    begin(half ? "bh_release_high" : "bh_release_low");
+    issue("STALLWAIT semaphore for pack", encode(0xa2, block_semaphore | 8));
+    issue("SEMGET", encode(0xa5, dst));
+    end();
+  }
 
   begin("bh_vector_setup");
   setc16(15, 0);  // Address mode 3 holds SrcA and SrcB.

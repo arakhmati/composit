@@ -48,27 +48,45 @@ def test_blackhole_generated_tile_instructions(phases):
     assert words("bh_panel_end") == [0x50980000, 0xB2280820]
     # A split kernel records the unpack and matrix instructions separately
     # at slot zero in each TRISC's own REPLAY buffer.
-    assert words("bh_record_unpack") == [0x040000A1] + [0x42888081] * 8 + [0x428080C1, 0x54400004]
-    assert words("bh_unpack_filter") == [0x420080C1]
-    assert words("bh_replay_unpack") == [0x04000080]
-    assert words("bh_replay_unpack_last") == [0x04004090]
-    assert words("bh_unpack_next_k") == [0x54400001, 0x52400200]
+    pair = [0x42088081] + [0x42888081] * 8
+    last_pair = [0x420200C1] + [0x42888081] * 7 + [0x428200C1]
+    rhs = [0x42088081] * 3 + [0x420200C1]
+    assert words("bh_record_unpack") == [0x04000161] + pair + last_pair + rhs
+    assert words("bh_next_rhs_group") == [0x55200200]
+    assert words("bh_reset_rhs_group") == [0x502C0000]
+    assert words("bh_run_mop") == [0x01800000]
+    assert words("bh_reset_unpack_y") == [0x50640000]
     # Phase-major REPLAY selects a suffix of each eight-entry sequence.
-    # Mode 0 steps SrcB and Dst. The last phase releases both banks.
+    # Mode 0 steps SrcB and Dst. Mode 3 advances to the next panel.
     step = [0x26000000] * 7
-    assert words("bh_record_mma") == [0x04000101] + step + [0x26004000] + step + [0x26C08000]
+    phase = step + [0x26004000]
+    release = step + [0x26C08000]
+    column = step + [0x2600C000]
+    assert words("bh_record_mma") == [0x04000181] + phase + release + column
     assert words("bh_math_setup") == [
         0xB2050004,
         0xB20C0800,
         0xB21C0008,
-        0xB20D8000,
+        0xB20D8080,
         0xB21D2800,
-        0xB20E8000,
+        0xB20E8080,
         0xB21E8800,
+        0xB20F8010,
+        0xB21F0008,
         0x3700000F,
     ]
-    assert words("bh_record_pack_strip") == [0x04000081] + [0x41000101] * 8 + [pack | 1]
-    assert words("bh_replay_pack_strip") == [0x04000080]
+    rows = [0x41000101] * 7
+    strip = rows + [0x41000101]
+    column = rows + [0x41008101]
+    last = rows + [0x41018101]
+    assert words("bh_record_pack_strip") == [0x04000181] + strip + column + last
+    assert words("bh_dst_init") == [0xA3100004, 0xA3100008]
+    for half, name in enumerate(("low", "high")):
+        credit = 1 << (half + 2)
+        assert words(f"bh_math_{name}") == [0xA6FF8002 | credit, 0xB2010000 | (half << 8), 0x10100000 | half]
+        assert words(f"bh_pack_{name}") == [0xA6FF8001 | credit, 0x50840000 | (half << 8)]
+        assert words(f"bh_publish_{name}") == [0xA2010010, 0xA4000000 | credit]
+        assert words(f"bh_release_{name}") == [0xA2010008, 0xA5000000 | credit]
 
 
 device = pytest.mark.skipif(
