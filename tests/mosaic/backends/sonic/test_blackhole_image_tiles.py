@@ -69,14 +69,18 @@ static_assert([] consteval {
     not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),
     reason="requires the RISC-V C++26 cross-compiler",
 )
-def test_image_tiles_single_launch(tmp_path):
+@pytest.mark.parametrize(
+    "target, simulator, channels",
+    [("blackhole", "TT_METAL_SIMULATOR", 32), ("galaxy", "COMPOSIT_BLACKHOLE_X32_SIMULATOR", 16)],
+)
+def test_image_tiles_single_launch(tmp_path, target, simulator, channels):
     rng = np.random.default_rng(4482)
 
     def data(*shape):
         return rng.integers(-1, 2, shape).astype(np.float32)
 
-    x = data(16, 32, 8, 8)
-    filters, projection = data(256, 1, 1, 32), data(256, 50)
+    x = data(16, channels, 8, 8)
+    filters, projection = data(256, 1, 1, channels), data(256, 50)
     weights, dense = cnp.asarray(filters), cnp.asarray(projection)
 
     def compile_images(images, name):
@@ -86,7 +90,7 @@ def test_image_tiles_single_launch(tmp_path):
         return mosaic.compile(
             pooled @ dense,
             backend="sonic",
-            target="galaxy",
+            target=target,
             constants=[weights, dense],
             output_path=tmp_path / name,
             autotune=True,
@@ -95,6 +99,10 @@ def test_image_tiles_single_launch(tmp_path):
     run = compile_images(x, "tiled")
     p = run.plan["performance"]
     assert p["selected"] == "image_tiles"
+    # The two libraries have equal node counts but different shapes.
+    # The second must emit its own tiled transpose in the same process.
+    source = run.assembly_path.with_suffix(".cpp").read_text()
+    assert f"work.element.interleave<{channels},64>" in source
     assert p["batch_tiles"] == 2 and p["batch_tile_size"] == 8
     assert p["estimated_cycles"] < next(c["estimated_cycles"] for c in p["candidates"] if c["name"] == "fused_stage")
     assert run.plan["stages"] == 1 and p["wire_bytes"] == 0
@@ -104,10 +112,10 @@ def test_image_tiles_single_launch(tmp_path):
     assert p["batch_shared_input_bytes"] == shared
     assert p["dram_read_bytes"] == x.nbytes + shared
     assert p["dram_write_bytes"] == 16 * 50 * 4
-    assert p["mma"] == 16 * 8 * 8 // 8 * 16 * 2 + 2 * 4 * 16
+    assert p["mma"] == 16 * 8 * 8 // 8 * 16 * (channels // 16) + 2 * 4 * 16
     assert sum(p["dram_read_bytes_per_bank"]) == p["dram_read_bytes"]
     assert sum(p["dram_write_bytes_per_bank"]) == p["dram_write_bytes"]
-    if os.getenv("TT_METAL_SIMULATOR"):
+    if os.getenv(simulator):
         profile = tmp_path / "tiled.json"
         actual = run(profile_path=profile)
         totals = json.loads(profile.read_text())["totals"]

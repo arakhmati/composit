@@ -9,7 +9,7 @@ namespace sonic::blackhole {
 // particular, equal leading dimensions alone do not establish that a
 // score, a reduction, or a broadcast is local to one image.
 template <const auto& Model>
-struct ImageBatch {
+struct [[gnu::visibility("hidden")]] ImageBatch {
   using Op = graph::Op;
   using Node = graph::Node;
   static constexpr int size = Model.size;
@@ -110,6 +110,9 @@ struct ImageBatch {
   }
 
   static constexpr const auto& nodes(bool tiled) {
+    // Keep this table private to the model library. GCC can otherwise
+    // coalesce it across loaded graphs with the same node count, even
+    // when Model has internal linkage.
     if constexpr (layout.count > 1) {
       if (tiled) return []<int... I>(std::integer_sequence<int, I...>) -> const auto& {
         static constexpr Node table[]{slice<I>()...};
