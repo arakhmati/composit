@@ -94,3 +94,33 @@ def test_filter_teams_replace_local_window(tmp_path, channels, width, teams, str
         flat = blocks[:, ::stride, ::stride].transpose(0, 1, 2, 4, 5, 3).reshape(8, width, width, -1)
         expected = np.maximum(flat @ weights.reshape(channels, -1).T, 0) + 1
         np.testing.assert_array_equal(run(), expected)
+
+
+@pytest.mark.skipif(
+    not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),
+    reason="requires the RISC-V C++26 cross-compiler",
+)
+def test_deep_projection_reads_whole_pages(tmp_path):
+    # Two complete 4 KiB SRAM pages per input row. A private 32-column
+    # shard lets each worker stream those pages directly to the unpacker.
+    rng = np.random.default_rng(895)
+
+    def values(*shape):
+        return rng.integers(-1, 2, size=shape).astype(np.float32)
+
+    data = values(8, 7, 7, 2048)
+    weight = values(512, 1, 1, 2048)
+    mean, gain, bias, extra = (values(512) for _ in range(4))
+    variance = np.full(512, 1 - 1e-5, dtype=np.float32)
+    x = cnp.nn.convolution(cnp.asarray(data), cnp.asarray(weight), channels_last=True)
+    y = cnp.nn.relu(batch_norm(x, *map(cnp.asarray, (mean, variance, gain, bias))))
+    run = mosaic.compile(y + cnp.asarray(extra), output_path=tmp_path, backend="sonic", target="galaxy", autotune=True)
+    (op,) = (o for o in run.plan["performance"]["operations"] if o.get("conv_norm"))
+    assert op["channel_teams"] == 16
+    assert op["block"] == [16, 32, 128]
+    assert op["filter_replica_bytes"] == 256 * 1024
+    assert op["activation_pitch"] == 1024
+    assert op["mma"] == 49 * 32 * 128
+    if os.getenv("COMPOSIT_BLACKHOLE_X32_SIMULATOR"):
+        product = data @ weight.reshape(512, 2048).T
+        np.testing.assert_array_equal(run(), np.maximum((product - mean) * gain + bias, 0) + extra)

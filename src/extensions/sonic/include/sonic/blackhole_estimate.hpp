@@ -539,7 +539,13 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
       // row. As above, approximate coincident row and slice boundaries.
       const auto loads = dense && group == k ? round_up_div(reuse ? reads.input_blocks : reads.blocks, workers)
                                             : times(gathers * 8, std::max<Count>(groups, op.kh));
-      const auto input = plus(transfer, a.consume_words ? 0 : times(loads, address_cost));
+      // A private filter lets NCRISC stream page-sized pointwise
+      // groups directly into the LHS banks. Charge one command per
+      // page (two for a split request), not a scalar copy of every
+      // word. NoC service and filter replication are priced separately.
+      const bool pages = dense && teams > 1 && group < k && group * sizeof(float) == p.stripe && k % group == 0;
+      const auto commands = pages && p.actions[a.args[0]].address % p.stripe ? times(loads, 2) : loads;
+      const auto input = plus(pages ? 0 : transfer, a.consume_words ? 0 : times(commands, address_cost));
       // Stream setup and normalization counts already include issue
       // costs. The serial panel kernel's packing loop is absent.
       const auto math = plus(split.cycles, words);
