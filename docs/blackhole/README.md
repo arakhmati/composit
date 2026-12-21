@@ -393,8 +393,8 @@ The planner can reduce data movement and divide work across cores in several way
   reader needing the original layout prevents packing. See
   `run.plan["packed_inputs"]`. The host packs frozen weights once
   and repacks mutable inputs on each call.
-* A multi-worker projection with a single output row can also pack an
-  incomplete final panel. The host appends zero columns to that panel.
+* A multi-worker projection of one matrix with up to eight rows can
+  also pack an incomplete final panel. The host appends zero columns to that panel.
   `rhs_padding_bytes` counts the extra upload and storage. The result
   keeps its logical width. A shared view or another consumer that needs
   the original order prevents this transformation.
@@ -436,6 +436,11 @@ The planner can reduce data movement and divide work across cores in several way
   For both multicast schedules, `filter_replica_bytes` gives the
   per-worker allocation. The shared arena reserves the largest such
   allocation once across the graph.
+  For a full-width stream, simultaneous reads of the first filter page
+  can serialize on a single owner. The planner charges that queue once
+  per full depth slice. For normalized 3×3 filters it can also compare
+  the serial sliding window against channel teams with independent
+  activation gathers. The two strategies use separate scratch layouts.
 * For a single LHS row, `broadcast_lhs` selects the hardware MVMUL
   broadcast mode. The worker unpacks a single row, packs one row and
   restores the 8-row configuration before the next kernel.
@@ -454,6 +459,13 @@ The planner can reduce data movement and divide work across cores in several way
   width divisible by eight, neighboring windows share horizontal reads.
   An interior strip reads 483 floats for eight 147-element patches.
   Splitting the last kernel row preserves the 128 + 19 reduction order.
+  For 64-output normalized RGB stems up to 224 input pixels wide,
+  the compiler can select [`rgb_stem`](../../src/extensions/sonic/include/sonic/blackhole_stem.hpp)
+  on a single chip. Each worker keeps seven padded rows in a 19,712-byte
+  ring (`patch_cache_bytes`). Five rows survive each vertical stride.
+  It loads the 40 KiB padded filter and 1 KiB of normalization parameters
+  once, applies the same two reduction slices, and stores up to 96
+  complete output pixels per block.
 * For 3×3 stride-one convolutions with one pixel of padding, the
   [row kernel](../../src/extensions/sonic/include/sonic/blackhole_image.hpp)
   can cache eight pixels and two neighbors. All three horizontal taps
@@ -525,6 +537,13 @@ The planner can reduce data movement and divide work across cores in several way
   returning. Hardware semaphores protect the destination registers.
   Each 128-word depth slice runs one call per TRISC for the entire block.
   Up to eight strips reuse a single filter unpack at each depth step.
+  The unpacker puts all active rows in one SrcB bank. The matrix pipe
+  runs each of the four TF32 fidelity phases across every eight-row
+  strip before revisiting a destination. With six or more strips this
+  hides the [five-cycle Blackhole destination hazard](https://github.com/tenstorrent/tt-isa-documentation/blob/83f27dc43260e51753bfe8e69b7e61997218fe3c/TensixTile/TensixCoprocessor/Dst.md#blackhole).
+  Each accumulator still receives all four phases in order. The final
+  instruction releases both source banks. Short panels replay a suffix
+  of the same instruction sequence.
   One semaphore exchange hands all the rows of a 16-column panel to the
   packer. The order of depth accumulation stays the same.
   [Activation groups](../../src/extensions/sonic/include/sonic/blackhole_stream_layout.hpp)
@@ -553,9 +572,19 @@ The planner can reduce data movement and divide work across cores in several way
   Otherwise two 64×128 slots in the same scratch overlap calculation
   and stores. Normalization parameters have separate double buffers.
   For eligible layers the planner tries aligning worker boundaries to
-  a complete column of strips. `cut_strips` is the number of tiles in
+  a complete column of strips. A positive `cut_strips` counts tiles in
   one unit of work. An aligned cut can save repeated operand reads,
   at the cost of assigning extra tiles to the busiest worker.
+* For deep convolutions, `cut_strips=0` gives each worker one rectangle
+  of output pixels and channels. The compiler divides the spatial strips
+  into `worker_bands` bands, then divides each band's output channels
+  among an equal number of workers. This avoids restarting a gather for
+  a partial column at a worker boundary. For example, eight 7×7 outputs
+  with 512 channels have 49 eight-pixel strips. Thirteen bands of three
+  or four strips each use ten workers per band. Two workers cover 64
+  channels each and eight cover 48 each. The planner checks that every
+  rectangle fits the existing buffers and charges for the busiest worker
+  before comparing the schedule with linear cuts.
 * Adjacent streamed convolutions can pass a private feature map directly
   through the same 104 KiB result bank. Both assign the same eight-pixel
   strips to each worker. The producer leaves up to 128 channels in the
@@ -702,9 +731,11 @@ or runtime profiling step is required.
 
 The row kernel counts 15 issued words per tile including replay.
 The single-row broadcast variant counts seven. The five-processor
-schedule estimates 11 unpack words per tile, concurrent with five math
-words. Unpack uses ten per strip plus three shared across one to eight
-strips. The estimate uses three strips per panel. For image windows,
+schedule estimates 11 unpack words per tile. The unpacker issues
+eight row reads and one replay per strip. The filter read, row reset
+and next depth step are shared across one to eight strips. Four
+parallel math replays cover all strips. The estimate uses three strips
+per panel and rounds up the shared work. For image windows,
 `packer_zero_tiles` counts the estimated padding tiles, charged at
 20 work units each. The planner accounts for the specific bands
 repeated by worker cuts on one chip and on equal, row-aligned shards.

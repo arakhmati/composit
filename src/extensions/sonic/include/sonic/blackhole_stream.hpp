@@ -20,7 +20,7 @@ struct alignas(64) ConvStream : StreamLayout {
     unsigned mean, inverse, gain, bias, relu, input, weight, output;
     unsigned batch, h, w, channels, oh, ow, oc, kh, kw, sh, sw, ph, pw;
     unsigned block_rows, block_columns;
-    unsigned defer_stores, cut_strips, channel_teams;
+    unsigned defer_stores, cut_strips, channel_teams;  // Zero cut_strips selects a rectangular partition.
     unsigned retain_words, consume_words;
     Image::Divisors divisors{oh, ow, kw * channels};
     unsigned input_pitch = StreamLayout::input_pitch(block_rows, channels, kh, kw);
@@ -104,6 +104,12 @@ struct alignas(64) ConvStream : StreamLayout {
 
   template <class Visit>
   void blocks(const Visit& visit) {
+    if (!shape->cut_strips) {
+      // Each worker owns exactly one rectangle. Both extents were
+      // checked against its operand banks by the compiler.
+      visit(first_row, first_col, end_row - first_row, team_channels);
+      return;
+    }
     if (shape->retain_words || shape->consume_words) {
       // Keep complete eight-pixel strips on the same worker in both
       // convolutions, regardless of each stream's block dimensions.
@@ -267,7 +273,17 @@ struct alignas(64) ConvStream : StreamLayout {
     workers = count;
     team_channels = job.oc;
     first_col = 0;
-    if (job.channel_teams > 1 || job.retain_words || job.consume_words) {
+    if (!job.cut_strips) {
+      const unsigned pixels = job.batch * job.oh * job.ow;
+      const unsigned bands = (pixels + job.block_rows - 1) / job.block_rows;
+      const unsigned team = count / bands;
+      const auto rows = Image::split((pixels + 7) / 8, index / team, bands);
+      const auto columns = Image::split(job.oc / 16, index % team, team);
+      first_row = rows.first * 8;
+      end_row = Image::smaller(pixels, rows.last * 8);
+      first_col = columns.first * 16;
+      team_channels = (columns.last - columns.first) * 16;
+    } else if (job.channel_teams > 1 || job.retain_words || job.consume_words) {
       const ChannelTeam team(index, count, job.channel_teams);
       team_channels /= job.channel_teams;
       first_col = team.id * team_channels;

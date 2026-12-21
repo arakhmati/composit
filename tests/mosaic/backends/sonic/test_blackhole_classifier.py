@@ -95,7 +95,9 @@ def test_exposed_and_shared_partial_panels_remain_plain(tmp_path):
         return cnp.asarray(rng.integers(-2, 3, shape).astype(np.float32))
 
     x, shared, returned = tensor(1, 32), tensor(32, 65), tensor(32, 65)
-    outputs = x @ shared, tensor(8, 32) @ shared, x @ returned, returned
+    # A ninth row needs a second strip, so the two consumers cannot
+    # agree on padding. Exposing a weight also preserves its layout.
+    outputs = x @ shared, tensor(9, 32) @ shared, x @ returned, returned
     run = _compile(tmp_path, *outputs)
     assert run.plan["packed_inputs"] == ()
     assert all("rhs_padding_bytes" not in op for op in run.plan["performance"]["operations"])

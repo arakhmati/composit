@@ -2,6 +2,7 @@
 
 #include "blackhole_graph.hpp"
 #include "blackhole_blocking.hpp"
+#include "blackhole_stem.hpp"
 #include <set>
 #include <sstream>
 #include <vector>
@@ -47,6 +48,10 @@ class Emitter {
   // Instantiate just the selected block shapes. Different shapes share
   // the same union storage and need no schedule lookup on the device.
   std::string product(int i) {
+    if (RgbStem::selected(Plan, i)) {
+      scratch.insert("RgbStem stem");
+      return "work.stem";
+    }
     const bool image = Plan.kernel(i).kind == Op::convolution;
     std::string type = image ? "Image" : "Product", field = image ? "image" : "product";
     const auto& task = actions[i];
@@ -403,6 +408,11 @@ class Emitter {
     out << "#include \"blackhole_device.hpp\"\n";
     constexpr bool streaming = std::ranges::any_of(actions, [](const auto& a) { return a.stream; });
     if constexpr (streaming) out << "#include \"blackhole_stream.hpp\"\n";
+    for (int i = 0; i < Plan.size; ++i)
+      if (!Plan.skip[i] && RgbStem::selected(Plan, i)) {
+        out << "#include \"blackhole_stem.hpp\"\n";
+        break;
+      }
     if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.replica_bytes; }))
       out << "#include \"blackhole_multicast.hpp\"\n";
     if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.convolution >= 0; }))

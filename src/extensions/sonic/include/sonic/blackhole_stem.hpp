@@ -1,0 +1,119 @@
+#pragma once
+
+#include "blackhole_epilogue.hpp"
+#include "blackhole_product.hpp"
+
+namespace sonic::blackhole {
+
+// One normalized 7x7 RGB stem with stride two and padding three. Keep
+// seven input rows per worker. Sixteen zero words on either side cover
+// the horizontal halo and keep every row aligned for a direct DMA.
+struct RgbStem {
+  static constexpr unsigned max_width = 224, row_words = max_width * 3 + 32;
+  static constexpr unsigned strips = 12, channels = 64;
+  alignas(64) float ring[7][row_words];
+  alignas(64) float filter[4][128 * 16], last[4][32 * 16];
+  alignas(64) float lhs[8 * 128], tail[8][32];
+  alignas(64) float sums[strips * 8 * channels], params[4 * channels];
+
+  static constexpr bool eligible(const auto& plan, int i, unsigned block, bool row_input, unsigned workers) {
+    const auto& a = plan.actions[i];
+    if (block != 0 || !row_input || a.convolution < 0 || !a.packed_rhs || a.split ||
+        plan.stages != 1 || workers != plan.workers[a.stage] || a.address < plan.local) return false;
+    const auto& op = plan.kernel(i);
+    if (op.kh != 7 || op.kw != 7 || op.sh != 2 || op.sw != 2 || op.ph != 3 || op.pw != 3 ||
+        plan.width(a.args[0]) != 3 || plan.width(i) != channels || op.dim(2) % 8 ||
+        plan.nodes[a.args[0]].dim(2) > max_width || plan.volumes[i] < workers * 8 * channels) return false;
+    for (int id : a.args) if (id < 0 || plan.actions[id].address < plan.local) return false;
+    return true;
+  }
+
+  static constexpr bool selected(const auto& plan, int i) {
+    const auto& a = plan.actions[i];
+    return eligible(plan, i, a.blocking, a.row_input, a.workers);
+  }
+
+  static constexpr auto range(unsigned count, unsigned index, unsigned workers) {
+    return BlockedProduct<96, 64, 128>::split(count, index, workers);
+  }
+
+  template <class IO>
+  void convolution(IO& io, unsigned mean, unsigned inverse, unsigned gain, unsigned bias, bool relu,
+                   unsigned input, unsigned weight, unsigned output, unsigned batch, unsigned height,
+                   unsigned width, unsigned, unsigned oh, unsigned ow, unsigned, unsigned, unsigned,
+                   unsigned, unsigned, unsigned, unsigned, unsigned index, unsigned workers) {
+    const auto [first, end] = range(batch * oh * ow / 8, index, workers);
+    // Preserve both the FP32 accumulation order and the 128 + 19
+    // depth split. Zero the two final tiles' padding just once.
+    for (unsigned j = 0; j < 4; ++j) {
+      const unsigned addr = weight + j * 147 * 64;
+      io.read(addr, filter[j], 128 * 64);
+      io.read(addr + 128 * 64, last[j], 19 * 64);
+      for (unsigned k = 19 * 16; k < 32 * 16; ++k) last[j][k] = 0;
+    }
+    ConvEpilogue norm{params};
+    norm.load(io, mean, inverse, gain, bias, 0, channels);
+    for (auto& row : tail)
+      for (unsigned c = 19; c < 32; ++c) row[c] = 0;
+    unsigned tags[7], previous = ~0u;
+    const float* rows[7];
+    for (unsigned d = 0; d < 7; ++d) {
+      tags[d] = 1;  // Neither an aligned input address nor the padding sentinel.
+      for (unsigned j = 0; j < 16; ++j) {
+        ring[d][j] = 0;
+        ring[d][16 + width * 3 + j] = 0;
+      }
+    }
+    for (unsigned b = first; b < end; b += strips) {
+      const unsigned nr = end - b < strips ? end - b : strips;
+      for (unsigned i = 0; i < nr; ++i) {
+        const unsigned pixel = (b + i) * 8;
+        const unsigned row = pixel / ow, x = (pixel % ow) * 6;
+        if (row != previous) {
+          previous = row;
+          const unsigned image = row / oh, y = row % oh * 2;
+          // Five of seven lines survive each vertical stride. Tag by
+          // absolute address so a strip crossing batches cannot alias.
+          for (unsigned dy = 0; dy < 7; ++dy) {
+            const unsigned iy = y + dy - 3, slot = (y + dy) % 7;
+            auto* line = ring[slot] + 16;
+            const unsigned address = iy < height ? input + (image * height + iy) * width * 12 : ~0u;
+            if (tags[slot] != address) {
+              tags[slot] = address;
+              if (iy < height) io.read(address, line, width * 12);
+              else {
+#pragma GCC unroll 8
+                for (unsigned k = 0; k < width * 3; ++k) line[k] = 0;
+              }
+            }
+            rows[dy] = line - 9;
+          }
+        }
+        for (unsigned dy = 0; dy < 6; ++dy)
+          for (unsigned j = 0; j < 8; ++j) {
+            auto* destination = lhs + j * 128 + dy * 21;
+            const auto* source = rows[dy] + x + j * 6;
+#pragma GCC unroll 21
+            for (unsigned c = 0; c < 21; ++c)
+              destination[c] = source[c];
+          }
+        for (unsigned j = 0; j < 8; ++j) {
+          const auto* src = rows[6] + x + j * 6;
+          lhs[j * 128 + 126] = src[0];
+          lhs[j * 128 + 127] = src[1];
+#pragma GCC unroll 19
+          for (unsigned c = 0; c < 19; ++c) tail[j][c] = src[c + 2];
+        }
+        auto* result = sums + i * 8 * channels;
+        bh_tile_panel(lhs, filter[0], result, 8, 128, 0, channels, 128);
+        bh_tile_panel(tail[0], last[0], result, 2, 32, 1, channels, 32);
+        io.mma(40);
+      }
+      norm.apply(sums, channels, relu, nr);
+      io.write(output + b * 8 * channels * 4, sums, nr * 8 * channels * 4);
+    }
+  }
+};
+static_assert(sizeof(RgbStem) <= 96 * 1024);
+
+}  // namespace sonic::blackhole

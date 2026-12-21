@@ -1,0 +1,72 @@
+"""A single strip/column rectangle per worker avoids partial panel restarts."""
+
+import os
+import shutil
+
+import numpy as np
+import pytest
+
+import composit as cnp
+import mosaic
+from composit.nn.layers import batch_norm
+
+
+@pytest.mark.skipif(
+    not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),
+    reason="requires the RISC-V C++26 cross-compiler",
+)
+def test_rectangular_worker_bands(tmp_path):
+    # 49 strips split into 13 unequal height bands. The ten workers in
+    # each band cover two 64-channel and eight 48-channel filter panels.
+    rng = np.random.default_rng(552)
+
+    def values(*shape):
+        return rng.integers(-1, 2, size=shape).astype(np.float32)
+
+    data = values(8, 7, 7, 512)
+    weight = values(512, 3, 3, 512)
+    mean, gain, bias = (values(512) for _ in range(3))
+    variance = np.full(512, 1 - 1e-5, dtype=np.float32)
+    x = cnp.nn.convolution(cnp.asarray(data), cnp.asarray(weight), padding=(1, 1), channels_last=True)
+    y = cnp.nn.relu(batch_norm(x, *map(cnp.asarray, (mean, variance, gain, bias))))
+    extra = values(512)
+    run = mosaic.compile(y + cnp.asarray(extra), output_path=tmp_path, backend="sonic", target="galaxy", autotune=True)
+    (op,) = (o for o in run.plan["performance"]["operations"] if o.get("conv_norm"))
+    assert op["worker_bands"] == 13 and op["workers"] == 130
+    assert op["defer_stores"] and op["max_mma_per_core"] == 4 * 4 * (9 * 512 // 16)
+    assert op["mma"] == 49 * 32 * (9 * 512 // 16)
+    if os.getenv("COMPOSIT_BLACKHOLE_X32_SIMULATOR"):
+        padded = np.pad(data, ((0, 0), (1, 1), (1, 1), (0, 0)))
+        blocks = np.lib.stride_tricks.sliding_window_view(padded, (3, 3), axis=(1, 2))
+        flat = blocks.transpose(0, 1, 2, 4, 5, 3).reshape(8, 7, 7, -1)
+        product = flat @ weight.reshape(512, -1).T
+        np.testing.assert_array_equal(run(), np.maximum((product - mean) * gain + bias, 0) + extra)
+
+
+@pytest.mark.skipif(
+    not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),
+    reason="requires the RISC-V C++26 cross-compiler",
+)
+def test_filter_teams_replace_local_window(tmp_path):
+    # A normalized 3x3 window can either cache the input patch or split
+    # its 576 KiB of weights into four resident 32-channel shards.
+    channels = 128
+    data = cnp.asarray(np.ones((8, 28, 28, channels), dtype=np.float32))
+    weights = cnp.asarray(np.ones((channels, 3, 3, channels), dtype=np.float32))
+    product = cnp.nn.convolution(data, weights, padding=(1, 1), channels_last=True)
+
+    def fill(value):
+        return cnp.asarray(np.full(channels, value, dtype=np.float32))
+
+    result = cnp.nn.relu(batch_norm(product, fill(0), fill(1 - 1e-5), fill(1), fill(0)))
+    run = mosaic.compile(result + fill(1), output_path=tmp_path, backend="sonic", target="galaxy", autotune=True)
+    (op,) = (o for o in run.plan["performance"]["operations"] if o.get("conv_norm"))
+    assert op["channel_teams"] == 4
+    assert op["filter_replica_bytes"] == 32 * 9 * channels * 4
+    assert op["patch_cache_bytes"] == 0
+    assert op["mma"] == 784 * 8 * 72
+    if os.getenv("COMPOSIT_BLACKHOLE_X32_SIMULATOR"):
+        counts = np.full(28, 3, dtype=np.float32)
+        counts[[0, -1]] = 2
+        expected = np.outer(counts, counts) * channels + 1
+        np.testing.assert_array_equal(run(), np.broadcast_to(expected[None, :, :, None], result.shape))

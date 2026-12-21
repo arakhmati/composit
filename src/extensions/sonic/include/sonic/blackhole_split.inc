@@ -56,9 +56,10 @@ bh_split_unpack:
 .Lunpack_k:
     bh_unpack_filter
     jr t5
-    .rept 8
+    .rept 7
     bh_replay_unpack
     .endr
+    bh_replay_unpack_last
 .Lunpack_entry_end:
     bh_unpack_next_k
     addi a3, a3, -1
@@ -88,23 +89,28 @@ bh_split_math:
     bh_math_setup
     bh_record_begin
     bh_record_mma
-    bh_mma8
     bh_record_end
-    la t5, .Lmath_entry_end
-    slli t3, a2, 2
-    sub t5, t5, t3
-    addi t5, t5, 4
+    # Each REPLAY walks every active strip at a single fidelity.
+    # The final phase uses the second eight-word sequence.
+    li t5, 8
+    sub t5, t5, a2
+    slli t5, t5, 14
+    slli t3, a2, 4
+    or t5, t5, t3
+    li t3, 0x04000000
+    or t5, t5, t3
+    li t6, 0x20000
+    add t6, t6, t5
+    li t4, 0xffe40000
 .Lmath_column:
     bh_dst_wait_free
     bh_zero
     mv a3, a0
 .Lmath_k:
-    jr t5
-    .rept 7
-    bh_replay_mma
-    .endr
-.Lmath_entry_end:
-    bh_replay_mma_last
+    sw t5, 0(t4)
+    sw t5, 0(t4)
+    sw t5, 0(t4)
+    sw t6, 0(t4)
     addi a3, a3, -1
     bnez a3, .Lmath_k
     bh_dst_publish

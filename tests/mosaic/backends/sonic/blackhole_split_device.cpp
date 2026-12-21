@@ -16,7 +16,10 @@ static void wait(unsigned role) {
 
 extern "C" [[noreturn]] void bh_worker(unsigned role) {
   if (role == 3) {
-    noc::transfer<false>(dram, 0x10000, 0x10000, 24 * 96 * sizeof(float));
+    // One full 64-row SrcB bank. Split at a row boundary below the NoC limit.
+    constexpr unsigned half = 32 * 96 * sizeof(float);
+    for (unsigned offset = 0; offset < 2 * half; offset += half)
+      noc::transfer<false>(dram, 0x10000 + offset, 0x10000 + offset, half);
     noc::transfer<false>(dram, 0x20000, 0x20000, 48 * 80 * sizeof(float));
   } else {
     auto* lhs = reinterpret_cast<const float*>(0x10000);
@@ -29,9 +32,9 @@ extern "C" [[noreturn]] void bh_worker(unsigned role) {
       if (role == 2) bh_split_pack(out + offset, k != 0, columns, strips);
     };
     if (role == 0) wait(3);
-    panel(0, 3, 96, 48, 80, 3, 0);
-    panel(48, 1, 96, 48, 80, 3, 0);
-    panel(0, 2, 32, 32, 32, 1, 24 * 48);
+    panel(0, 3, 96, 48, 80, 8, 0);
+    panel(48, 1, 96, 48, 80, 8, 0);
+    panel(0, 2, 32, 32, 32, 1, 64 * 48);
   }
   harts::fence();
   finished[role] = 1;
@@ -50,6 +53,6 @@ extern "C" void block() {
   harts::start();
   for (unsigned i = 0; i < 4; ++i) wait(i);
   harts::stop();
-  noc::transfer<true>(dram, 0x30000, 0x30000, (24 * 48 + 8 * 32) * sizeof(float));
+  noc::transfer<true>(dram, 0x30000, 0x30000, (64 * 48 + 8 * 32) * sizeof(float));
   *reinterpret_cast<volatile unsigned*>(0xfffc) = 1;
 }

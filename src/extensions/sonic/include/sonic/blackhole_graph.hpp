@@ -529,10 +529,12 @@ struct Graph {
         if (nodes[src].kind != Op::Input) continue;
         const bool matrix = nodes[i].kind == Op::matmul && nodes[src].rank() == 2;
         const bool filter = kernel(i).kind == Op::convolution && nodes[src].rank() == 4;
-        // A multi-worker vector projection can stream the last panel
-        // through both DRAM ports too. Pad only its physical RHS.
-        const bool vector = matrix && volumes[i] == width(i) && a.workers > 1;
-        if (j == 1 && id == src && !a.flash && (matrix || filter) && (width(i) % 16 == 0 || vector) &&
+        // For one 8-row strip, column workers each read their panels
+        // once. Pad the physical RHS to avoid a strided read per K row.
+        // Multiple workers require at least four panels in this strip.
+        const auto rows = matrix ? nodes[i].dim(nodes[i].rank() - 2) : 0;
+        const bool strip = matrix && rows <= 8 && volumes[i] == std::size_t(rows) * width(i) && a.workers > 1;
+        if (j == 1 && id == src && !a.flash && (matrix || filter) && (width(i) % 16 == 0 || strip) &&
             slots[src].last_use != size)
           packed_input[src] = true;
         else original[src] = true;

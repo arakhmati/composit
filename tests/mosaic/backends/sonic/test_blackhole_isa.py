@@ -43,14 +43,25 @@ def test_blackhole_generated_tile_instructions(tmp_path):
     assert words("bh_panel_end") == [0x50980000, 0xB2280820]
     # A split kernel records the unpack and matrix instructions separately
     # at slot zero in each TRISC's own REPLAY buffer.
-    assert words("bh_record_unpack") == [0x04000091] + [0x42888081] * 7 + [0x428080C1, 0x54400004]
+    assert words("bh_record_unpack") == [0x040000A1] + [0x42888081] * 8 + [0x428080C1, 0x54400004]
     assert words("bh_unpack_filter") == [0x420080C1]
-    assert words("bh_replay_unpack") == [0x04000090]
+    assert words("bh_replay_unpack") == [0x04000080]
+    assert words("bh_replay_unpack_last") == [0x04004090]
     assert words("bh_unpack_next_k") == [0x54400001, 0x52400200]
-    # Retain SrcA and advance Dst, then release both banks on the final strip.
-    assert words("bh_record_mma") == [0x04000041] + [0x26004000] * 3 + [0x2680C000, 0x04010041]
-    assert words("bh_replay_mma") == [0x04000040]
-    assert words("bh_replay_mma_last") == [0x04010040]
+    # Phase-major REPLAY selects a suffix of each eight-entry sequence.
+    # Mode 0 steps SrcB and Dst. The last phase releases both banks.
+    step = [0x26000000] * 7
+    assert words("bh_record_mma") == [0x04000101] + step + [0x26004000] + step + [0x26C08000]
+    assert words("bh_math_setup") == [
+        0xB2050004,
+        0xB20C0800,
+        0xB21C0008,
+        0xB20D8000,
+        0xB21D2800,
+        0xB20E8000,
+        0xB21E8800,
+        0x3700000F,
+    ]
     assert words("bh_record_pack_strip") == [0x04000081] + [0x41000101] * 8 + [0x04038091]
     assert words("bh_replay_pack_strip") == [0x04000080]
 

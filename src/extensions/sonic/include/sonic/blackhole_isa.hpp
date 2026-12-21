@@ -168,10 +168,16 @@ consteval auto generate() {
   // The three-pipe convolution stream issues from each TRISC directly.
   // Math address modes and packer counters are local to the issuing pipe.
   begin("bh_math_setup");
-  math_modes();
-  setc16(30, (1 << 15) | (1 << 11));  // Final strip resets fidelity and Dst.
-  setc16(31, (1 << 15) | 8);          // Earlier strips step eight Dst rows.
-  setc16(15, 0);
+  // Stream math visits every eight-row Dst block before advancing
+  // fidelity. Mode 0 advances through the panel. Modes 1 and 2 rewind
+  // both rows and respectively step or clear the fidelity counter.
+  setc16(5, 4);
+  setc16(12, 8 << 8);
+  setc16(28, 8);
+  setc16(13, 1 << 15);
+  setc16(29, (1 << 13) | (1 << 11));
+  setc16(14, 1 << 15);
+  setc16(30, (1 << 15) | (1 << 11));
   issue("SETRWC reset all row counters and fidelity", encode(0x37, 15));
   end();
   begin("bh_pack_setup");
@@ -181,13 +187,12 @@ consteval auto generate() {
   begin("bh_reset_lhs_y");
   issue("SETADC reset LHS Y", encode(0x50, (2 << 21) | (1 << 18)));
   end();
-  // Keep one 16x16 RHS in SrcA for the whole column. The LHS
-  // unpacker advances the L1 Z row across strips, but each new SrcB
-  // bank starts at row zero. One SETADC/INCADC pair moves to the next K.
-  constexpr word unpack_step = 9;
+  // Keep up to 64 rows of one depth tile together in one SrcB bank.
+  // Replay [0,8) for each intermediate strip and [1,10) for the
+  // final strip, publishing only after its last row has arrived.
   begin("bh_record_unpack");
-  issue("REPLAY record LHS strip", encode(0x04, (unpack_step << 4) | 1));
-  for (word row = 0; row < 7; ++row)
+  issue("REPLAY record LHS panel", encode(0x04, (10 << 4) | 1));
+  for (word row = 0; row < 8; ++row)
     issue("UNPACR LHS row", unpacr(true, 1 | (1 << 4), false));
   issue("UNPACR publish SrcB and advance L1 Z", unpacr(true, 1));
   issue("SETADCZW reset SrcB Z", encode(0x54, (2 << 21) | (1 << 2)));
@@ -196,26 +201,25 @@ consteval auto generate() {
   issue("UNPACR RHS advance Z", unpacr(false, 1));
   end();
   begin("bh_replay_unpack");
-  issue("REPLAY LHS strip", encode(0x04, unpack_step << 4));
+  issue("REPLAY LHS strip", encode(0x04, 8 << 4));
+  end();
+  begin("bh_replay_unpack_last");
+  issue("REPLAY last LHS strip", encode(0x04, (1 << 14) | (9 << 4)));
   end();
   begin("bh_unpack_next_k");
   issue("SETADCZW reset L1 Z", encode(0x54, (2 << 21) | 1));
   issue("INCADCXY increment L1 Y", encode(0x52, (2 << 21) | (1 << 9)));
   end();
 
-  // The last strip releases both source banks. All earlier strips
-  // advance Dst but keep the RHS for the next eight rows.
+  // Select the trailing 1..8 entries of each phase. The first three
+  // phases keep both sources, the fourth releases them for the next K.
   begin("bh_record_mma");
-  issue("REPLAY record intermediate strip", encode(0x04, (4 << 4) | 1));
-  for (word phase = 0; phase < 3; ++phase) issue("MVMUL", mvmul(false, false));
-  issue("MVMUL release SrcB only", encode(0x26, (2 << 22) | (3 << 14)));
-  issue("REPLAY record final strip", encode(0x04, (4 << 14) | (4 << 4) | 1));
-  end();
-  begin("bh_replay_mma");
-  issue("REPLAY intermediate strip", encode(0x04, 4 << 4));
-  end();
-  begin("bh_replay_mma_last");
-  issue("REPLAY final strip", encode(0x04, (4 << 14) | (4 << 4)));
+  issue("REPLAY record four-phase panel", encode(0x04, (16 << 4) | 1));
+  for (bool last : {false, true}) {
+    for (word strip = 0; strip < 7; ++strip)
+      issue("MVMUL advance SrcB and Dst", encode(0x26, 0));
+    issue("MVMUL rewind panel", mvmul(false, last));
+  }
   end();
   begin("bh_record_pack_strip");
   issue("REPLAY record intermediate rows", encode(0x04, (8 << 4) | 1));

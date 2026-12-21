@@ -8,6 +8,7 @@
 #include "blackhole_pointwise.hpp"
 #include "blackhole_traffic.hpp"
 #include "blackhole_stream_layout.hpp"
+#include "blackhole_stem.hpp"
 #include <bit>
 
 namespace sonic::blackhole {
@@ -234,17 +235,52 @@ constexpr bool sustained_stream(Count mma, unsigned workers) {
   return mma >= Count(workers) * 1024;
 }
 
+// A worker keeps complete RGB rows across consecutive strips and spatial
+// bands. Its valid source rows form one continuous interval even across
+// batches. Count the halo twice only at cuts between workers.
+constexpr void stem_cost(Estimate& e, const auto& p, int i, const ProductWork& work) {
+  const auto& a = p.actions[i];
+  const auto& op = p.kernel(i);
+  const auto& input = p.nodes[a.args[0]];
+  const unsigned h = input.dim(1), w = input.dim(2), oh = op.dim(1), ow = op.dim(2);
+  const unsigned workers = work.workers;
+  const Count peak = round_up_div(work.strips, workers);
+  Count lines = 0, blocks = 0;
+  for (unsigned j = 0; j < workers; ++j) {
+    const auto [first, end] = RgbStem::range(work.strips, j, workers);
+    const auto top = first * 8 / ow, bottom = (end - 1) * 8 / ow;
+    const auto begin = top / oh * h + std::max(3u, 2 * (top % oh)) - 3;
+    const auto last = bottom / oh * h + std::min(h, 2 * (bottom % oh) + 4);
+    lines += last - begin;
+    blocks += round_up_div(end - first, RgbStem::strips);
+  }
+  e.access(p, a.args[0], lines * w * 12);
+  e.access(p, a.args[1], workers * 147 * 64 * 4);
+  for (int j = 2; j < 6; ++j) e.access(p, a.args[j], workers * 64 * 4);
+  e.max_mma_per_core = peak * 40;
+  e.replay_words = 15;
+  // Every patch word is copied once from the line ring to the two
+  // unpack buffers. Both operands' K tails are zeroed once per worker.
+  e.scalar_ops = work.strips * 8 * 147 * 2 + workers * 13 * (64 + 8) +
+                 epilogue_cost(blocks, work.strips, 4 * work.strips, p.nodes[i].kind == Op::relu);
+  const Count bytes = round_up_div(e.local_bytes + e.dram_read_bytes, workers);
+  e.loop_cycles = 2800 + peak * (40 * 64 + 2 * 320) + round_up_div(bytes * 5, 16);
+}
+
 constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork& work,
                             const blocking::Reads& reads, unsigned block, bool row_input, unsigned teams = 1) {
   const auto& [image, n, k, heads, chips, rows, workers, strips, nt, kt, peak] = work;
   const auto& op = p.kernel(i);
   const auto& a = p.actions[i];
   e.mma = times(strips * nt, kt);
+  if (image && RgbStem::eligible(p, i, block, row_input, workers)) return stem_cost(e, p, i, work);
   e.max_mma_per_core = times(peak, kt);
   const unsigned pieces = std::max(heads, chips);
   auto lhs = times(reads.lhs, pieces);
   Count zeroes = 0;
-  const auto cached = image ? blocking::patch_channels(p, i, block, row_input) : 0;
+  // A channel team gathers into alternating activation slots, even
+  // when the serial traversal could cache a horizontal window.
+  const auto cached = image && teams == 1 ? blocking::patch_channels(p, i, block, row_input) : 0;
   const auto geometry = blocking::block(block, image);
   // The bare NoC ports need aligned endpoints and a bounded number
   // of requests before each drain. Both banks live in kernel scratch.
@@ -411,13 +447,23 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     const auto gather = cached ? 0 : rgb ? times(peak, 8 * address_cost + 2 * 8 * 147)
                                           : times(times(pixels, segments), address_cost);
     if (e.stream) {
-      // Unpack issues nine LHS words plus REPLAY per tile and shares
-      // three RHS/address words across 1..8 strips. Approximate with
-      // three strips per panel. Five math words issue in parallel.
+      // Each K step unpacks eight LHS words per strip. The filter,
+      // row reset, K advance and four math replays are per panel.
+      // Approximate three strips per panel with parallel math issue.
       e.replay_words = 11;
       // Separate controllers handle inputs, Tensix issue and results.
       // Include a startup/drain charge and overlap successive panels.
       const auto groups = round_up_div(k, group);
+      // When a whole channel panel fits, the full grid requests
+      // the same first filter page again at every K slice. Count
+      // one such serialized page per depth step. Later panel reads
+      // can overlap across different owners. A replica avoids this
+      // concentrated traffic, including for a locally retained pair.
+      if (!e.replica_bytes && n <= geometry.columns && strips >= workers &&
+          k > StreamLayout::depth && sustained_stream(e.mma, workers)) {
+        const auto page = std::min<Count>(p.stripe, 64ull * StreamLayout::depth);
+        e.shared_read_bytes = times(times(workers - 1, page), k / StreamLayout::depth);
+      }
       const auto visits = round_up_div(reads.lhs_strips, workers);
       const auto gathers = reuse ? round_up_div(reads.input_strips, workers) : visits;
       // A grouped gather must still start a segment at every kernel
@@ -482,6 +528,35 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
   }
 }
 
+// A linear worker interval can split its first and last columns.
+// Each fragment has to gather every depth slice again. When one
+// rectangle fits per worker, split strips into equal-size teams,
+// then split output columns evenly within each team.
+constexpr unsigned try_rectangles(Estimate& winner, const Estimate& initial, auto& p, int i,
+                                  ProductWork work, const Traffic& t, Rates rates) {
+  auto& a = p.actions[i];
+  // Target deep reductions where no activation bank can hold
+  // the complete gather. Leave aligned, whole-column cuts intact.
+  if (!winner.defer_stores || a.cut_strips != 1 || work.k <= StreamLayout::max_pitch) return 0;
+  const auto block = blocking::block(a.blocking, true);
+  const Count bands = round_up_div(work.strips, block.rows / 8);
+  if (!bands || work.workers % bands) return 0;
+  const Count team = work.workers / bands;
+  // At least two column tiles per worker, all using strided pack.
+  if (work.nt < 2 * team || work.nt > team * (block.columns / 16)) return 0;
+  work.peak = round_up_div(work.strips, bands) * round_up_div(work.nt, team);
+  const blocking::Reads reads{work.rows * team * work.k * 4, bands * work.n * work.k * 4,
+                              work.strips * work.nt, work.strips * team, bands * work.nt, {}, work.workers};
+  auto trial = initial;
+  product_cost(trial, p, i, work, reads, a.blocking, true);
+  trial.finish(t, work.workers, 1, rates);
+  if (trial.defer_stores && !trial.replica_bytes && trial.estimated_cycles < winner.estimated_cycles) {
+    winner = trial;
+    a.cut_strips = 0;
+  }
+  return 1;
+}
+
 // Trial a channel split only on an eligible resident stream. Every
 // worker gets a complete filter shard. It reads that shard once for
 // all its spatial strips, at the cost of each team reading the input.
@@ -509,7 +584,6 @@ constexpr unsigned try_channel_teams(Estimate& winner, const Estimate& initial, 
     for (unsigned b : {4u, 7u, 8u, 5u}) {
       const auto rows = blocking::block(b, true).rows;
       if (rows > 8 && rows / 16 >= peak_rows) continue;
-      if (blocking::patch_channels(p, i, b, true)) continue;
       if (!StreamLayout::fits(rows, op.kw * p.width(a.args[0]), op.kh, StreamLayout::depth)) continue;
       auto blocks = [&](unsigned size) {
         const auto q = work.strips / size, tail = work.strips % size;

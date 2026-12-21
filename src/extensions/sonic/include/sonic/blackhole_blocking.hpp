@@ -47,6 +47,7 @@ constexpr bool patch_fits(unsigned index, bool row_input, unsigned channels) {
 }
 
 constexpr unsigned patch_channels(const auto& plan, int i, unsigned index, bool row_input) {
+  if (plan.actions[i].channel_teams > 1) return 0;
   const unsigned channels = patch_width(plan, i, row_input);
   return patch_fits(index, row_input, channels) ? channels : 0;
 }

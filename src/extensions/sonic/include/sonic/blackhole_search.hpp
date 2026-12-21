@@ -192,6 +192,13 @@ struct Candidate {
           }
         }
         if (winner.stream && !winner.replica_bytes)
+          trials += try_rectangles(winner, initial, plan, i, choices.teams[0].work, t, rates);
+        // The serial window cache saves activation reads, but has to
+        // reload a large filter. Also try splitting resident filters
+        // across teams and gathering their activations asynchronously.
+        const bool cached = a.convolution >= 0 && a.row_input && a.workers == grid &&
+                            plan.stages == 1 && blocking::patch_channels(plan, i, a.blocking, true);
+        if ((winner.stream || cached) && !winner.replica_bytes)
           trials += try_channel_teams(winner, initial, plan, i, choices.teams[0].work, t, rates);
         winner.alternatives = trials;
       }
@@ -356,6 +363,7 @@ struct Search {
             << "],\"filter\":[" << StreamLayout::rhs_id(0) << "," << StreamLayout::rhs_id(1)
             << "],\"output\":[" << StreamLayout::out_id(0) << "," << StreamLayout::out_id(1) << "]}";
         if (a.defer_stores) out << ",\"defer_stores\":true,\"cut_strips\":" << a.cut_strips;
+        if (!a.cut_strips) out << ",\"worker_bands\":" << round_up_div(plan.volumes[i] / plan.width(i), block.rows);
         if (a.replica_bytes) out << ",\"resident_norm_bytes\":" << 16 * (plan.width(i) / a.channel_teams);
         if (a.channel_teams > 1) out << ",\"channel_teams\":" << a.channel_teams;
         if (a.retain_words) out << ",\"retained_output_bytes\":" << 4 * a.retain_words;
@@ -395,7 +403,11 @@ struct Search {
         const auto b = blocking::block(a.blocking, kind == Op::convolution);
         const unsigned columns = a.channel_teams > 1 ? plan.width(i) / a.channel_teams : b.columns;
         out << ",\"block\":[" << b.rows << "," << columns << "," << b.depth << "]";
-        if (kind == Op::convolution)
+        if (RgbStem::selected(plan, i))
+          out << ",\"rgb_stem\":true,\"patch_cache_bytes\":" << sizeof(RgbStem::ring)
+              << ",\"resident_norm_bytes\":" << sizeof(RgbStem::params)
+              << ",\"resident_filter_bytes\":" << sizeof(RgbStem::filter) + sizeof(RgbStem::last);
+        else if (kind == Op::convolution)
           out << ",\"patch_cache_bytes\":" << blocking::patch_strips(plan, i) * (a.row_input ? 10 : 8)
               * blocking::patch_channels(plan, i, a.blocking, a.row_input) * 4;
       }
