@@ -100,6 +100,12 @@ struct Candidate {
   consteval Candidate(const Plan& placement, Policy policy, Rates rates, const auto& products)
       : plan(placement), policy(policy) {
     if (!plan.fits) return;
+#ifdef SONIC_BFP8_FOLDED
+    if (policy != Policy::image_tiles || plan.stages != 1 || plan.batch_tiles < 2) {
+      plan.fits = false;
+      return;
+    }
+#endif
     unsigned loaded[Plan::size]{};
     unsigned next_product = 0, replica_bytes = 0;
     NormRun<Plan::cores> prep;
@@ -421,6 +427,9 @@ struct Search {
     std::ostringstream out;
     out << "{";
     write_cost(out, best.total);
+#ifdef SONIC_BFP8_FOLDED
+    out << ",\"mvmul\":" << 2 * best.total.mma - best.operations[Plan::size - 3].mma;
+#endif
     write_roofline(out, best.roofline);
     if constexpr (scheduled.batch_tiles > 1)
       out << ",\"batch_tiles\":" << scheduled.batch_tiles << ",\"batch_tile_size\":" << Plan::Batch::layout.width
@@ -510,7 +519,33 @@ struct Search {
       if (plan.pool_strip(i)) out << ",\"pool_strip_pixels\":4";
       if (a.replica_for >= 0) out << ",\"prefetch_filter_for\":" << a.replica_for;
       if (a.tiled_output) out << ",\"output_tile\":[8,128]";
+#ifdef SONIC_BFP8_FOLDED
+      constexpr int last = Plan::size - 1;
+      const bool stem = RgbStem::selected(plan, i);
+      const bool pool = plan.nodes[i].kind == Op::pool;
+      const bool bf16_src = stem || (a.stream && plan.nodes[a.args[0]].kind == Op::pool);
+      out << ",\"input_format\":\"" << (bf16_src ? "bf16" : "bfp8_b") << "\""
+          << ",\"output_format\":\"" << (pool || i == last ? "bf16" : "bfp8_b") << "\""
+          << ",\"mvmul\":" << (i == last - 2 ? 1 : 2) * op.mma;
+      if (stem || a.stream)
+        out << ",\"weight_format\":\"bfp8_b\",\"bias_format\":\"bfp8_b\"";
+      if (stem) out << ",\"patch_format\":\"bfp8_b\",\"partial_format\":\"bfp8_b\"";
+      if (i == last - 1) out << ",\"weight_format\":\"bf16\",\"bias_format\":\"bf16\"";
+      if (op.mma) out << ",\"accumulator_format\":\"bf16\",\"fidelity_phases\":" << (i == last - 2 ? 1 : 2);
+#endif
       if (a.stream) {
+#ifdef SONIC_BFP8_FOLDED
+        const auto& image = plan.kernel(i);
+        const auto partial = bfp_partial_tiles(plan, i);
+        const unsigned width = plan.width(i) / a.channel_teams;
+        const unsigned columns = plan.actions[a.args[1]].bfp_columns;
+        out << ",\"riscv_cores_per_worker\":5,\"buffer_slots\":2"
+            << ",\"noc_transaction_ids\":{\"activation\":[1,3],\"filter\":[6],\"output\":[4,5]}"
+            << ",\"partial_format\":\"" << (partial ? "bf16" : "bfp8_b") << "\""
+            << ",\"partial_channels\":" << (partial ? partial * 16 : plan.width(a.args[0]) * image.kh * image.kw)
+            << ",\"resident_norm_bytes\":" << width + width / columns * 16
+            << ",\"channel_teams\":" << a.channel_teams;
+#else
         if (a.sampled_bytes) out << ",\"sampled_input_bytes\":" << a.sampled_bytes;
         if (a.tiled_input) out << ",\"input_tile\":[8,128]";
         const auto& image = plan.kernel(i);
@@ -547,6 +582,7 @@ struct Search {
         if (a.retain_words) out << ",\"retained_output_bytes\":" << 4 * a.retain_words;
         if (a.consume_words) out << ",\"retained_input_bytes\":" << 4 * a.consume_words
                                  << ",\"retained_from\":" << a.args[0];
+#endif
       }
       if (a.replica_bytes) {
         out << ",\"filter_replica_bytes\":" << a.replica_bytes;
@@ -569,7 +605,11 @@ struct Search {
       if (op.replay_words) out << ",\"replay_words_per_mma\":" << op.replay_words;
       if (op.padding_tiles) out << ",\"packer_zero_tiles\":" << op.padding_tiles;
       if (a.convolution >= 0)
+#ifdef SONIC_BFP8_FOLDED
+        out << ",\"conv_norm\":true,\"folded_normalization\":true,\"convolution_index\":" << a.convolution
+#else
         out << ",\"conv_norm\":true,\"prepared_inverse\":true,\"convolution_index\":" << a.convolution
+#endif
             << ",\"fused_ops\":" << 5 + (plan.nodes[i].kind == Op::relu);
       if (a.channel_chain) {
         const auto kind = plan.kernel(i).kind;
@@ -588,26 +628,37 @@ struct Search {
         if (a.broadcast_lhs) out << ",\"broadcast_lhs\":true";
         if (a.packed_rhs && plan.width(i) % 16) {
           const int rhs = a.args[1];
-          out << ",\"rhs_padding_bytes\":" << std::size_t(plan.nodes[rhs].dim(0)) * (16 - plan.width(i) % 16) * 4;
+          out << ",\"rhs_padding_bytes\":" << std::size_t(plan.nodes[rhs].dim(0)) * (16 - plan.width(i) % 16)
+              * (plan.actions[rhs].storage_bytes && !plan.actions[rhs].bfp_columns ? 2 : 4);
         }
+#ifdef SONIC_BFP8_FOLDED
+        const auto& w = plan.actions[a.args[1]];
+        const auto b = stem ? blocking::Block{8, 64, RgbStem::pooled_pitch}
+                     : a.stream ? blocking::Block{64, w.bfp_columns, w.bfp_depth}
+                                : blocking::Block{8, 16, 2048};
+#else
         const auto b = a.pooled_projection ? blocking::Block{8, 16, 256}
                      : a.channel_teams > 1 ? blocking::team_block(plan, i, a.blocking, a.channel_teams)
                                            : blocking::block(a.blocking, kind == Op::convolution);
+#endif
         out << ",\"block\":[" << b.rows << "," << b.columns << "," << b.depth << "]";
         if (RgbStem::selected(plan, i)) {
           const bool pooled = RgbStem::pooled(plan, i);
           if (pooled && RgbStem::planar_source(plan, i, a.workers) >= 0)
             out << ",\"fused_interleave_index\":" << a.args[0];
           if (pooled)
-            out << ",\"fused_pool_index\":" << i + 1 << ",\"gather_harts\":2,\"stem_multicast_bytes\":"
+            out << ",\"fused_pool_index\":" << i + 1 << ",\"gather_harts\":" << RgbStem::gather_harts << ",\"stem_multicast_bytes\":"
                 << RgbStem::multicast_bytes << ",\"pool_halo_bytes\":"
-                << (RgbStem::stem_width + 1) * RgbStem::channels * sizeof(float);
+                << (RgbStem::stem_width + 1) * RgbStem::channels * RgbStem::pool_sample_bytes;
           out << ",\"rgb_stem\":true,\"patch_cache_bytes\":" << (pooled ? RgbStem::pooled_cache_bytes : sizeof(RgbStem::ring))
-              << ",\"resident_norm_bytes\":" << sizeof(RgbStem::params)
+              << ",\"resident_norm_bytes\":" << (pooled ? RgbStem::pooled_param_bytes : sizeof(RgbStem::params))
               << ",\"resident_filter_bytes\":" << (pooled ? RgbStem::pooled_filter_bytes : sizeof(RgbStem::filter) + sizeof(RgbStem::last));
-        } else if (kind == Op::convolution)
+        }
+#ifndef SONIC_BFP8_FOLDED
+        else if (kind == Op::convolution)
           out << ",\"patch_cache_bytes\":" << blocking::patch_strips(plan, i) * (a.row_input ? 10 : 8)
               * blocking::patch_channels(plan, i, a.blocking, a.row_input) * 4;
+#endif
       }
       out << ",";
       write_cost(out, op);

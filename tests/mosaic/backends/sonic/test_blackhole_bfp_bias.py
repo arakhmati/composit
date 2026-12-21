@@ -1,0 +1,181 @@
+"""Check the quantization boundary for each BFP8_B convolution epilogue."""
+
+import os
+import shutil
+
+import numpy as np
+import pytest
+
+
+def _pack_rows(rows):
+    # A compact bias has one row per panel. An activation chunk has
+    # eight rows. Both use a 16-byte exponent header and ties away from zero.
+    rows = rows.reshape(-1, 16)
+    peak = np.abs(rows).max(axis=1)
+    exponent = np.frexp(peak)[1]
+    header = np.zeros(16, dtype=np.uint8)
+    header[: len(rows)] = np.where(peak == 0, 0, exponent + 126)
+    step = np.exp2(exponent - 7)[:, None]
+    codes = np.minimum(np.floor(np.abs(rows) / step + 0.5), 127).astype(np.uint8)
+    codes[(rows < 0) & (codes != 0)] |= 128
+    return header.tobytes() + codes.tobytes()
+
+
+def _panels(x):
+    return b"".join(_pack_rows(chunk) for chunk in x.reshape(len(x), -1, 16).transpose(1, 0, 2).reshape(-1, 8, 16))
+
+
+@pytest.mark.skipif(
+    not os.getenv("TT_METAL_SIMULATOR")
+    or not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),
+    reason="requires Blackhole TTSim and a RISC-V C++26 compiler",
+)
+@pytest.mark.parametrize("columns,strips,relu", [(48, 3, False), (80, 5, True), (128, 8, True)])
+@pytest.mark.parametrize("partial", ["dst", "bfp8", "bf16"])
+def test_bfp_bias_and_pack(tmp_path, columns, strips, relu, partial):
+    from mosaic.backends.sonic import blackhole_compiler, ttsim
+    from mosaic.backends.sonic.blackhole_bfp import pack_stream_filter
+
+    # Exact dot products across two K slices. Vary the bias exponent
+    # across panels and include negative values larger than the sums.
+    rng = np.random.default_rng(635)
+    x = rng.integers(-1, 2, (8 * strips, 32)).astype(np.float32)
+    weights = rng.integers(-1, 2, (columns, 1, 1, 32)).astype(np.float32)
+    bias = rng.integers(-8, 9, columns).astype(np.float32)
+    bias *= np.exp2(np.arange(columns) // 16 % 4 - 1).astype(np.float32)
+    bias[0] = -32
+    # In panel one, ELWADD rounds 1 + 6/1024 into BF16 before PACK.
+    # This produces code 65 where an FP32 intermediate would give 64.
+    x[:, 0] = 1
+    weights[16:32] = 0
+    weights[16:32, 0, 0, 0] = 1
+    bias[16:32] = 6 / 1024
+    # Panel two checks the two-stage BFP8_B pack. At a row peak
+    # of 2, 129/128 rounds to 130/128 and then 132/128.
+    weights[32:48] = 0
+    weights[32:48, 0, 0, 0] = 1
+    weights[32, 0, 0, 0] = 130 / 128
+    bias[32], bias[33:48] = 126 / 128, 1 / 128
+    if partial != "dst":
+        # A negative outlier sets the shared exponent before its bias
+        # cancels it. Only the signed BFP8_B intermediate rounds 1.25
+        # to 1.5. Early ReLU or moving the bias inside the pack fails.
+        x[:, 1] = 1
+        weights[:16] = 0
+        weights[0, 0, 0, 0] = -32
+        weights[1:16, 0, 0, 1] = 1.25
+        bias[:16] = 0
+        bias[0] = 32
+    sums = x @ weights[:, 0, 0].T
+    y = sums + bias
+    if partial == "bfp8":
+        y[:, 1:16] = 1.5
+    y[:, 33:48] = 132 / 128
+    y[:, 16:32] = 1 + 1 / 128
+    if relu:
+        y = np.maximum(y, 0)
+    guard = bytes([0xA5]) * 64
+    expected = guard + _panels(y) + guard
+    if partial == "bfp8":
+        expected += _panels(sums) + guard
+    elif partial == "bf16":
+        panels = sums.reshape(len(sums), -1, 16).transpose(1, 0, 2)
+        expected += (panels.view("<u4") >> 16).astype("<u2").tobytes() + guard
+
+    source = tmp_path / "bias.cpp"
+    source.write_text("""
+#include "blackhole_bfp_bias.hpp"
+#include "blackhole_bfp_dot.hpp"
+#include "blackhole_bfp_reduce.hpp"
+#include "blackhole_bfp_partial.hpp"
+#include "blackhole_bfp_staged.hpp"
+#include "blackhole_harts.hpp"
+#include "blackhole_noc.hpp"
+asm(".equ SONIC_SPLIT, 1");
+asm(".equ SONIC_BFP8_WEIGHTS, 1");
+asm(".equ SONIC_BFP8_ACTIVATIONS, 1");
+using namespace sonic::blackhole;
+auto* const finished = reinterpret_cast<volatile unsigned*>(0xf000);
+
+constexpr unsigned output_bytes = STRIPS * (COLUMNS / 16) * 144;
+extern "C" [[noreturn]] void bh_worker(unsigned role) {
+  auto* partial = reinterpret_cast<float*>(0x40080 + output_bytes);
+  if (role == 0) {
+    auto* lhs = reinterpret_cast<const void*>(0x10000);
+    auto* rhs = reinterpret_cast<const void*>(0x20000);
+    auto* bias = reinterpret_cast<const float*>(0x30000);
+    auto* output = reinterpret_cast<float*>(0x40040);
+    bh_bfp_dot_unpack(lhs, rhs, 2, COLUMNS, STRIPS, 1);
+    while (!finished[1]) harts::pause();
+    harts::fence();
+    if constexpr (BFP8_PARTIAL) bh_staged_bias(output, bias, COLUMNS, RELU, STRIPS, partial);
+    else if constexpr (BF16_PARTIAL) bh_partial_bias(output, bias, COLUMNS, RELU, STRIPS, partial);
+    else bh_bias_bfp8(output, bias, COLUMNS, RELU, STRIPS);
+  } else if (role == 1) {
+    if constexpr (BF16_PARTIAL) bh_partial_math(2, COLUMNS, STRIPS, 1, 1, partial);
+    else bh_bfp_reduce_math(2, COLUMNS, STRIPS, 1);
+  }
+  harts::fence();
+  finished[role] = 1;
+  for (;;) harts::pause();
+}
+
+struct Entry { char name[24]; unsigned value; };
+extern "C" [[gnu::section(".layout"), gnu::used]] const Entry layout[] = {{"done", 0xfffc}};
+constexpr unsigned dram = 17 | (12 << 6);
+template<bool Write> void transfer_results() {
+  for (unsigned offset = 0; offset < RESULT_BYTES; offset += noc::max_transfer) {
+    unsigned n = RESULT_BYTES - offset;
+    noc::transfer<Write>(dram, 0x40000 + offset, 0x40000 + offset, n < noc::max_transfer ? n : noc::max_transfer);
+  }
+}
+extern "C" void block() {
+  noc::transfer<false>(dram, 0x10000, 0x10000, 2 * STRIPS * 144);
+  noc::transfer<false>(dram, 0x20000, 0x20000, (COLUMNS / 16) * 32 * 17);
+  noc::transfer<false>(dram, 0x30000, 0x30000, 16 + COLUMNS);
+  transfer_results<false>();
+  for (unsigned i = 0; i < 4; ++i) finished[i] = 0;
+  bh_split_init();
+  harts::start();
+  for (unsigned i = 0; i < 4; ++i)
+    while (!finished[i]) harts::pause();
+  harts::stop();
+  transfer_results<true>();
+  *reinterpret_cast<volatile unsigned*>(0xfffc) = 1;
+}
+""")
+    firmware, plan = blackhole_compiler.build(
+        tmp_path / "bias.S",
+        source,
+        kernels=(
+            "blackhole_split.inc",
+            "blackhole_bfp_dot.inc",
+            "blackhole_bfp_reduce.inc",
+            "blackhole_bfp_bias.inc",
+            "blackhole_bfp_partial.inc",
+            "blackhole_bfp_staged.inc",
+        ),
+        defines=(
+            f"COLUMNS={columns}",
+            f"STRIPS={strips}",
+            f"RELU={int(relu)}",
+            f"BFP8_PARTIAL={int(partial == 'bfp8')}",
+            f"BF16_PARTIAL={int(partial == 'bf16')}",
+            f"RESULT_BYTES={len(expected)}",
+        ),
+        fidelity_phases=2,
+    )
+    result = ttsim.run(
+        firmware,
+        {
+            0x10000: _panels(x),
+            0x20000: pack_stream_filter(weights, columns, 16).tobytes(),
+            0x30000: _pack_rows(bias),
+            0x40000: bytes([0xA5]) * len(expected),
+        },
+        output_address=0x40000,
+        output_size=len(expected),
+        done_address=plan["done"],
+        max_cycles=100_000,
+    )
+    assert result == expected

@@ -269,6 +269,9 @@ constexpr void stem_cost(Estimate& e, const auto& p, int i, const ProductWork& w
   const unsigned h = input.dim(1), w = input.dim(2), oh = op.dim(1), ow = op.dim(2);
   const unsigned workers = work.workers;
   if (RgbStem::pairable(p, i, workers)) {
+    // The folded K=256 layout executes sixteen faces, including the
+    // padded lanes, instead of the ten faces of an ordinary 7x7 stem.
+    e.mma = work.strips * RgbStem::pooled_mma;
     // The ordinary output write was charged before kernel selection.
     // The paired pool reads these rows directly in scratch instead.
     const Count bytes = p.volumes[i] * 4;
@@ -294,25 +297,32 @@ constexpr void stem_cost(Estimate& e, const auto& p, int i, const ProductWork& w
         Count rebuilds = count;
         for (unsigned j = 1; j < workers; ++j)
           if (RgbStem::range(rows, j, workers).first % oh) {
-            e.local_bytes += 5 * w * 3 * sample_bytes;
+            e.local_bytes += (3 + RgbStem::tail_rows) * w * 3 * sample_bytes;
             ++rebuilds;
           }
-        // Build seven rows at each new image or worker, two otherwise.
-        const Count groups = (rows * 2 + rebuilds * 5) * (ow / 7);
-        // Packed BF16 uses ten word loads per plane and one shift or
-        // mask for each of the 57 distinct samples.
-        constexpr Count unfold = expand + (sample_bytes == 2 ? 3 * 10 : 0);
-        e.scalar_ops += (groups * unfold + (rows - workers) * ow * (RgbStem::pooled_pitch - 147)) / 2;
+        if constexpr (RgbStem::pool_sample_bytes == 2) {
+          // Every input band has three extra folded rows. Each 2x2
+          // group loads twelve RGB samples and stores sixteen lanes.
+          const Count groups = (rows + rebuilds * 3) * (ow + 4);
+          e.scalar_ops += groups * (12 + 16) / RgbStem::gather_harts;
+        } else {
+          // Build seven rows at each new image or worker, two otherwise.
+          const Count groups = (rows * 2 + rebuilds * 5) * (ow / 7);
+          // Packed BF16 uses ten word loads per plane and one shift or
+          // mask for each of the 57 distinct samples.
+          constexpr Count unfold = expand + (sample_bytes == 2 ? 3 * 10 : 0);
+          e.scalar_ops += (groups * unfold + (rows - workers) * ow * (RgbStem::pooled_pitch - 147)) / 2;
+        }
       } else {
         e.scalar_ops += rows * ow * expand / 2;
         e.local_bytes += (2 * rows + 5 * (workers - 1)) * w * 12;
       }
       const auto senders = round_up_div(workers, 10);
-      e.local_bytes += senders * (RgbStem::pooled_load_bytes + 4 * RgbStem::channels * sizeof(float));
+      e.local_bytes += senders * (RgbStem::pooled_load_bytes + RgbStem::pooled_param_bytes);
       e.local_bytes += (workers - senders) * RgbStem::multicast_bytes;
       // The first wave already has its ordinary stem and pool barriers.
       e.sync_events += (start ? 3 : 1) * firmware::barrier_events(workers);
-      e.max_mma_per_core += round_up_div(rows, workers) * (ow / 8) * 40;
+      e.max_mma_per_core += round_up_div(rows, workers) * (ow / 8) * RgbStem::pooled_mma;
       e.loop_cycles += 6000;
       start += count;
     }
@@ -1147,10 +1157,12 @@ constexpr void other_cost(Estimate& e, const auto& p, int i, unsigned workers) {
       peak += local_peak;
       start += count;
     }
-    // The pool writes through an asynchronous port, including pages
-    // at its own endpoint omitted by the generic write estimate.
-    e.local_bytes += n * sizeof(float) / workers;
-    e.local_bytes += halos * (RgbStem::stem_width + 1) * 64 * sizeof(float);
+    // Replace the generic FP32 write with the pool's physical output.
+    // Its asynchronous port writes even the pages at its own endpoint.
+    constexpr Count sample_bytes = RgbStem::pool_sample_bytes;
+    e.local_bytes -= n * sizeof(float) - n * sizeof(float) / workers;
+    e.local_bytes += n * sample_bytes;
+    e.local_bytes += halos * (RgbStem::stem_width + 1) * RgbStem::channels * sample_bytes;
     // Eight 32-lane groups per four pooled pixels. Each group has
     // nine loads with five comparison instructions and eleven other
     // SFPU operations, plus five setup/restore instructions per strip.

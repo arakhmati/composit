@@ -7,7 +7,7 @@ namespace sonic::blackhole {
 // A non-streaming kernel can issue a burst to the same striped arena
 // without constructing a ConvStream or launching the other harts.
 struct SramSpace {
-  const float* arena;
+  float* arena;
   unsigned workers, reciprocal;
   explicit SramSpace(const DeviceIO& io)
       : arena(io.arena), workers(io.core_count), reciprocal(((1u << 24) + workers - 1) / workers) {}

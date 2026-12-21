@@ -42,19 +42,39 @@ struct RgbStem {
 #else
   static constexpr unsigned planar_sample_bytes = sizeof(float);
 #endif
-  static constexpr unsigned lines = 2 * (pooled_rows - 1) + 7;
-  static constexpr unsigned pooled_pitch = 160;
+#ifdef SONIC_BFP8_FOLDED
+  // 4x4 folded taps, each a padded 2x2 RGB patch. The eighth row
+  // participates in the shared exponent even though its weights are zero.
+  static constexpr unsigned tail_rows = 3, pooled_pitch = 4 * 4 * 16;
+#else
+  static constexpr unsigned tail_rows = 2, pooled_pitch = 160;
+#endif
+  static constexpr unsigned lines = 2 * pooled_rows + 3 + tail_rows;
+  static constexpr unsigned pooled_mma = (pooled_pitch / 16) * (channels / 16);
 #ifdef SONIC_BFP8_WEIGHTS
   // The four panels share an exponent prefix. Both exponents and
-  // sign/magnitude rows include the thirteen zero-padded K entries.
+  // sign/magnitude rows include the zero-padded K entries.
   static constexpr unsigned pooled_filter_bytes = pooled_pitch * (channels / 16) * 17;
   static constexpr unsigned pooled_load_bytes = pooled_filter_bytes;
 #else
   static constexpr unsigned pooled_filter_bytes = pooled_pitch * channels * sizeof(float);
   static constexpr unsigned pooled_load_bytes = 147 * channels * sizeof(float);
 #endif
-  static constexpr unsigned multicast_bytes = pooled_filter_bytes + 4 * channels * sizeof(float);
+#ifdef SONIC_BFP8_FOLDED
+  static constexpr unsigned pooled_param_bytes = 16 + channels;  // Shared exponent prefix and four bias rows.
+  static constexpr unsigned gather_harts = 5;
+  static constexpr unsigned pool_sample_bytes = 2;
+#else
+  static constexpr unsigned pooled_param_bytes = 4 * channels * sizeof(float);
+  static constexpr unsigned gather_harts = 2;
+  static constexpr unsigned pool_sample_bytes = sizeof(float);
+#endif
+  static constexpr unsigned multicast_bytes = pooled_filter_bytes + pooled_param_bytes;
+#ifdef SONIC_BFP8_FOLDED
+  static constexpr unsigned pooled_cache_bytes = 3 * ((lines + 1) * max_width * planar_sample_bytes + 128);
+#else
   static constexpr unsigned pooled_cache_bytes = (lines + 1) * row_words * sizeof(float);
+#endif
   // Split only at image boundaries. Two balanced waves let the RGB
   // stem keep its small private scratch even for an uneven batch. The
   // first wave must finish all halo reads before the second reuses it.

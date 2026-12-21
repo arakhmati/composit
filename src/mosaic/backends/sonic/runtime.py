@@ -193,10 +193,12 @@ def compile_graph(
     if type(autotune) is not bool:
         raise TypeError("autotune must be a bool")
     validate_fidelity(fidelity_phases)
-    if precision not in ("fp32", "bfp8_b_weights", "bfp8_b"):
-        raise ValueError("precision must be 'fp32', 'bfp8_b_weights' or 'bfp8_b'")
+    if precision not in ("fp32", "bfp8_b_weights", "bfp8_b", "bfp8_b_folded"):
+        raise ValueError("precision must be 'fp32', 'bfp8_b_weights', 'bfp8_b' or 'bfp8_b_folded'")
     if precision != "fp32" and (target != "blackhole" or not autotune or not fuse_kernels):
         raise ValueError("Reduced precision requires a fused, autotuned single Blackhole graph")
+    if precision == "bfp8_b_folded" and (fidelity_phases != 2 or not constants):
+        raise ValueError("Folded inference requires frozen parameters and fidelity_phases=2")
     if target == "cpu" and fidelity_phases != 4:
         raise ValueError("fidelity_phases requires a Sonic Blackhole target")
     if target == "cpu" and (autotune or performance_model is not None):

@@ -90,7 +90,7 @@ consteval void batch_cost(Plan& plan, Estimate* operations, Rates rates) {
   }
   changed[reader] = changed[output] = true;
   batch_range(operations[reader], plan.actions[input].address, plan.input_bytes(input), tiles, false, plane);
-  batch_range(operations[output], plan.actions[output].address, plan.volumes[output] * 4, tiles, true);
+  batch_range(operations[output], plan.actions[output].address, plan.input_bytes(output), tiles, true);
   for (int i = 0; i < Plan::size; ++i) {
     if (!changed[i]) continue;
     operations[i].rescore_transfers(plan.actions[i].workers, rates);

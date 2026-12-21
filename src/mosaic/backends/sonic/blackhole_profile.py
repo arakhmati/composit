@@ -12,9 +12,11 @@ from time import perf_counter_ns
 from mosaic.backends.sonic.blackhole_links import ethernet_peer
 from mosaic.backends.sonic.blackhole_cores import CoreDevice
 
-# See bh_profile_header in blackhole_ops.inc and Profile in blackhole_v4.cpp.
+# See bh_profile_header in blackhole_ops.inc and Profile in blackhole_io.hpp.
 # The entry jump skips this block. Only this block can change in a resident image.
-_HEADER = Struct("<4sB27x19Q")
+# Header bytes at L1 0x30 and 0x38 count products with explicit fidelity
+# and their MVMUL instructions. Older images have zero padding there.
+_HEADER = Struct("<4sB11x2Q19Q")
 # RX and TX ports are one-based. In the streaming protocol both fields
 # include a command count in the upper 24 bits. The two lengths then count
 # 16-byte units. Single-packet kernels keep the original byte counts.
@@ -23,11 +25,11 @@ _ACKS = Struct("<2I")
 _PROFILE_SIZE = _HEADER.size + 2 * _LINK.size + _ACKS.size
 
 
-def _chip_counters(fields, fidelity_phases=4):
+def _chip_counters(fields, fidelity_phases=4, explicit_mma=0, explicit_mvmul=0):
     mma, reads, writes, *banks = fields
     return {
         "mma": mma,
-        "mvmul": fidelity_phases * mma,
+        "mvmul": fidelity_phases * (mma - explicit_mma) + explicit_mvmul,
         "dram_reads": reads,
         "dram_writes": writes,
         "dram_read_bytes": sum(banks[:8]),
@@ -124,12 +126,12 @@ class SonicDevice(CoreDevice):
         for chip in sorted(chips):
             for core in range(self._launched[chip]):
                 data = self.read_l1(chip, 32, _PROFILE_SIZE, core)
-                magic, phases, *fields = _HEADER.unpack_from(data)
-                if magic != b"SNC2" or phases > 4:
+                magic, phases, explicit_mma, explicit_mvmul, *fields = _HEADER.unpack_from(data)
+                if magic != b"SNC2" or phases > 4 or explicit_mma > fields[0]:
                     raise RuntimeError(f"Invalid Sonic counter header on chip {chip}, core {core}")
 
                 # Firmware predating the phase byte has zero padding and always uses four phases.
-                counters[chip].append(_chip_counters(fields, phases or 4))
+                counters[chip].append(_chip_counters(fields, phases or 4, explicit_mma, explicit_mvmul))
                 acks = _ACKS.unpack_from(data, _PROFILE_SIZE - _ACKS.size)
                 for slot, ack_count in enumerate(acks):
                     rx, tx, payload, size = _LINK.unpack_from(data, _HEADER.size + slot * _LINK.size)

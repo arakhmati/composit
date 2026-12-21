@@ -15,6 +15,7 @@ from composit.numpy.core import Input, get_operands
 from mosaic.backends.x86.passes.evaluate import _embedding_limits
 from mosaic.backends.x86.passes.generate_and_compile import _compile
 
+from . import blackhole_bfp as bfp
 from . import blackhole_worker, program
 from .blackhole import BlackholeGemm
 from .blackhole_compiler import build
@@ -61,7 +62,9 @@ def _precision_defines(precision):
     if precision == "fp32":
         return ()
     flags = ("SONIC_BF16_INPUT", "SONIC_BFP8_WEIGHTS")
-    return flags + (("SONIC_BFP8_ACTIVATIONS", "SONIC_BF16_FC") if precision == "bfp8_b" else ())
+    if precision in ("bfp8_b", "bfp8_b_folded"):
+        flags += ("SONIC_BFP8_ACTIVATIONS", "SONIC_BF16_FC")
+    return flags + (("SONIC_BFP8_FOLDED",) if precision == "bfp8_b_folded" else ())
 
 
 def _lower(
@@ -82,11 +85,22 @@ def _lower(
     resident=False,
 ):
     table, _, _, inputs, weights, order = program.expressions(graph, outputs, frozen)
+    folded = precision == "bfp8_b_folded"
+    if folded and (
+        len(outputs) != 1
+        or tuple(graph.nodes[outputs[0]]["shapes"][0]) != (16, 1000)
+        or not any(tuple(graph.nodes[node]["shapes"][0]) == (16, 3, 224, 224) for node in inputs)
+        or sum(class_name(graph.nodes[node]["operation"]) == "convolution" for node in order) != 53
+    ):
+        raise NotImplementedError("Folded BFP8_B requires a frozen NCHW batch-16 ResNet-50 graph")
     defines = "\n".join(f"#define {flag} 1" for flag in _precision_defines(precision))
     source = f"""
 {defines}
 #include <sonic/blackhole_emit.hpp>
 #include <sonic/blackhole_search.hpp>
+#ifdef SONIC_BFP8_FOLDED
+#include <sonic/blackhole_bfp_validate.hpp>
+#endif
 using sonic::graph::Op;
 using sonic::graph::Packing;
 constexpr sonic::graph::Node expressions[] = {{
@@ -101,6 +115,9 @@ struct Graph : Base {{ using Base::Base; }};
 using Search = sonic::blackhole::Search<Graph, {cpp_rates(performance_model, fidelity_phases)},
                                         {int(autotune)}, {rejected}u, {int(resident)}>;
 constexpr auto& plan = Search::scheduled;
+#ifdef SONIC_BFP8_FOLDED
+static_assert(sonic::blackhole::valid_folded_plan(plan), "Unsupported folded ResNet-50 layout");
+#endif
 }}
 extern "C" unsigned sonic_next_search() {{ return Search::next_search(); }}
 extern "C" const char* sonic_performance() {{
@@ -126,6 +143,13 @@ extern "C" unsigned sonic_stage(int i) {{ return plan.actions[i].stage; }}
 extern "C" unsigned sonic_address(int i) {{
     const auto& action = plan.actions[i];
     return action.preload ? action.preload - 1 : action.address;
+}}
+extern "C" int sonic_fold(int i, unsigned j) {{
+    const auto& a = plan.actions[i];
+    if (plan.skip[i] || a.convolution < 0 || a.args[3] < 0) return -1;
+    const auto& inv = plan.actions[a.args[3]];
+    const int operands[] = {{a.args[1],a.args[2],inv.args[0],a.args[4],a.args[5],inv.args[1]}};
+    return operands[j];
 }}
 extern "C" unsigned sonic_storage_bytes(int i) {{ return plan.actions[i].storage_bytes; }}
 extern "C" unsigned sonic_bfp_columns(int i) {{ return plan.actions[i].bfp_columns; }}
@@ -183,6 +207,17 @@ extern "C" unsigned sonic_readers(int i) {{ return plan.actions[i].readers; }}
     def size(node):
         return 4 * prod(graph.nodes[node]["shapes"][0])
 
+    folds = {}
+    if precision == "bfp8_b_folded":
+        for i in range(len(order)):
+            if library.sonic_fold(i, 0) < 0:
+                continue
+            ids = tuple(library.sonic_fold(i, j) for j in range(6))
+            if min(ids) < 0 or any(order[j] not in frozen for j in ids[:5]):
+                raise ValueError("Folded inference needs private frozen convolutions and batch normalization")
+            folds[order[ids[4]]] = tuple(order[j] for j in ids)
+        if not folds:
+            raise NotImplementedError("No foldable convolutions in the selected graph")
     formats = []
     uploads = {}
     for node in inputs + weights:
@@ -194,11 +229,13 @@ extern "C" unsigned sonic_readers(int i) {{ return plan.actions[i].readers; }}
             columns, depth = library.sonic_bfp_columns(i), library.sonic_bfp_depth(i)
             group = library.sonic_bfp_group(i)
             packed = (columns, depth, group) if columns else "bf16"
+            if node in folds:
+                packed = "folded_bias"
             upload_size = library.sonic_input_end(i, 0)
             formats.append(
                 dict(
                     index=i,
-                    format="bfp8_b" if columns else "bf16",
+                    format="bfp8_b" if columns or node in folds else "bf16",
                     storage_bytes=upload_size,
                     columns=columns,
                     depth=depth,
@@ -215,8 +252,14 @@ extern "C" unsigned sonic_readers(int i) {{ return plan.actions[i].readers; }}
     if precision != "fp32" and not any(f["columns"] for f in formats):
         raise NotImplementedError("Reduced precision requires a pooled RGB stem or streamed convolutions")
     plan.update(precision=precision, precision_inputs=tuple(formats))
-    reads = [span for node in outputs for span in _output_ranges(library, position[node], plan["stages"], size(node))]
-    return library.sonic_program().decode(), plan, uploads, reads, library.sonic_next_search()
+    if folded:
+        plan["output_format"] = "bf16"
+    reads = [
+        span
+        for node in outputs
+        for span in _output_ranges(library, position[node], plan["stages"], size(node) // (2 if folded else 1))
+    ]
+    return library.sonic_program().decode(), plan, uploads, reads, library.sonic_next_search(), folds
 
 
 def compile_program(
@@ -310,7 +353,7 @@ class BlackholeProgram:
         self.assembly_path = path / f"blackhole_{uuid4().hex}.S"
         rejected = 0
         while True:
-            self._source, plan, self._bindings, self._outputs, rejected = _lower(
+            self._source, plan, self._bindings, self._outputs, rejected, folds = _lower(
                 graph,
                 outputs,
                 frozen,
@@ -338,11 +381,33 @@ class BlackholeProgram:
                     raise
         self.plan = MappingProxyType({**plan, **self._layout, "l1_bytes": self.required_bytes})
         self._inputs = {key: graph.nodes[key] for key in self._bindings}
-        self._frozen = (
-            snapshots
-            if snapshots is not None
-            else {key: self._value(key).copy() for key in self._inputs if key in frozen}
-        )
+        self._epsilons = {}
+        self._frozen = snapshots if snapshots is not None else {}
+        for bias, args in folds.items():
+            weight, *_, epsilon = args
+            self._epsilons[epsilon] = float(self._inputs[epsilon]["operation"]())
+            if snapshots is None:
+                columns, depth, group = self._bindings[weight][2]
+                scaled, packed_bias = bfp.fold_bn(*(self._inputs[key]["operation"]() for key in args), columns)
+                if group and depth == 256:
+                    # Fold the padded 8x8 RGB filter like the device's
+                    # four neighbouring pixels per group of 16 channels.
+                    scaled = np.pad(scaled, ((0, 0), (0, 1), (0, 1), (0, 1)))
+                    scaled = scaled.reshape(64, 4, 2, 4, 2, 4).transpose(0, 1, 3, 2, 4, 5).reshape(64, 4, 4, 16)
+                elif scaled.shape[1:3] == (3, 3) and depth < scaled.shape[-1]:
+                    # The host planner selected channel groups before taps.
+                    n, _, _, c = scaled.shape
+                    scaled = scaled.reshape(n, 9, c // depth, depth).swapaxes(1, 2)
+                self._frozen[weight] = (
+                    bfp.pack_bfp8_b(scaled, group_tiles=group)
+                    if group
+                    else bfp.pack_stream_filter(scaled, columns, depth)
+                )
+                self._frozen[bias] = packed_bias
+        if snapshots is None:
+            for key in self._inputs:
+                if key in frozen and key not in self._frozen and self._bindings[key][1]:
+                    self._frozen[key] = self._value(key).copy()
         self._shapes = [tuple(graph.nodes[key]["shapes"][0]) for key in outputs]
 
     def _fit_firmware(self, plan, limit, stream):
@@ -378,7 +443,26 @@ class BlackholeProgram:
             fidelity_phases=self._fidelity_phases,
             defines=_precision_defines(self._precision),
             kernels=("blackhole_tile.inc", "blackhole_vector.inc", "blackhole_split.inc")
-            + (("blackhole_bfp_pack.inc", "blackhole_bfp_act.inc") if self._precision == "bfp8_b" else ()),
+            + (
+                ("blackhole_bfp_pack.inc", "blackhole_bfp_act.inc")
+                if self._precision in ("bfp8_b", "bfp8_b_folded")
+                else ()
+            )
+            + (
+                (
+                    "blackhole_bfp_dot.inc",
+                    "blackhole_bfp_reduce.inc",
+                    "blackhole_bfp_bias.inc",
+                    "blackhole_bfp_residual.inc",
+                    "blackhole_stem_fold.inc",
+                    "blackhole_bfp_fc.inc",
+                    "blackhole_bfp_head.inc",
+                    "blackhole_bfp_partial.inc",
+                    "blackhole_bfp_staged.inc",
+                )
+                if self._precision == "bfp8_b_folded"
+                else ()
+            ),
             optimize=optimize,
         )
 
@@ -408,8 +492,6 @@ class BlackholeProgram:
         # rows of 16 output channels. Frozen inputs are converted only once.
         packing = self._bindings[node][2]
         if packing:
-            from . import blackhole_bfp as bfp
-
             if isinstance(packing, tuple):
                 columns, depth, group = packing
                 if group:
@@ -434,6 +516,9 @@ class BlackholeProgram:
         return np.ascontiguousarray(value, dtype="<f4")
 
     def _uploads(self, *, frozen=None):
+        for key, epsilon in self._epsilons.items():
+            if float(self._inputs[key]["operation"]()) != epsilon:
+                raise ValueError("Batch normalization epsilon changed after folding")
         for key, (address, ranges, _) in self._bindings.items():
             if not ranges or (frozen is not None and frozen != (key in self._frozen)):
                 continue
@@ -463,12 +548,22 @@ class BlackholeProgram:
                     raise ValueError("Blackhole outputs must not overlap")
         return outputs
 
+    @contextmanager
+    def _device_outputs(self, outputs):
+        if self.plan.get("output_format") != "bf16":
+            yield outputs
+            return
+        words = np.empty(outputs[0].shape, dtype="<u2")
+        yield [words]
+        outputs[0][...] = bfp.unpack_bf16(words)
+
     @cached_property
     def _resident(self):
         # Preserve compile-time snapshots even if a constant's original
         # array changed before the first session. Its packed layout must
         # be identical in the resident variant.
         run = BlackholeProgram(*self._session_args, resident=True, snapshots=self._frozen)
+        run._epsilons = self._epsilons
         if run._bindings != self._bindings:
             raise RuntimeError("Resident Blackhole compilation changed the input bindings")
         return run
@@ -491,7 +586,8 @@ class BlackholeProgram:
 
             def forward(*, out=None):
                 outputs = run._output_buffers(out)
-                submit(run._uploads(frozen=False), outputs)
+                with run._device_outputs(outputs) as buffers:
+                    submit(run._uploads(frozen=False), buffers)
                 return outputs[0] if len(outputs) == 1 else outputs
 
             forward.plan = run.plan
@@ -500,7 +596,14 @@ class BlackholeProgram:
     def __call__(self, *, out=None, library=None, profile_path=None):
         outputs = self._output_buffers(out)
         firmware = self.firmware if profile_path is None else self.profile_firmware
-        blackhole_worker.run(
-            firmware, self.plan, self._uploads(), self._outputs, out=outputs, library=library, profile_path=profile_path
-        )
+        with self._device_outputs(outputs) as buffers:
+            blackhole_worker.run(
+                firmware,
+                self.plan,
+                self._uploads(),
+                self._outputs,
+                out=buffers,
+                library=library,
+                profile_path=profile_path,
+            )
         return outputs[0] if len(outputs) == 1 else outputs

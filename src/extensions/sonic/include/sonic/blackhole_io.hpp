@@ -6,6 +6,14 @@ namespace sonic::blackhole {
 
 #ifdef SONIC_PROFILE
 // bh_profile_header reserves and clears this record in L1 at each launch.
+// The last 16 bytes of the SNC2 header precede the original counter
+// block at 0x40. Kernels overriding the program fidelity record both
+// logical products and actual matrix instructions in this subset.
+struct ExplicitFidelity {
+  unsigned long long mma, mvmul;
+};
+static_assert(0x30 + sizeof(ExplicitFidelity) == 0x40);
+
 struct Profile {
   static constexpr unsigned banks = 8, max_links = 2;
   unsigned long long mma, dram_reads, dram_writes;
@@ -30,10 +38,18 @@ struct alignas(64) DeviceIO {
   alignas(64) float lines[2 * sets][16];
   unsigned tags[2 * sets], victim[sets];
 
+  // Zero selects the program-wide phase count encoded in the header.
+  template <unsigned Phases = 0>
   static void mma(unsigned count) {
+    static_assert(Phases <= 4);
 #ifdef SONIC_PROFILE
     auto& p = *reinterpret_cast<volatile Profile*>(0x40);
     p.mma = p.mma + count;
+    if constexpr (Phases) {
+      auto& subset = *reinterpret_cast<volatile ExplicitFidelity*>(0x30);
+      subset.mma = subset.mma + count;
+      subset.mvmul = subset.mvmul + 1ull * Phases * count;
+    }
 #endif
   }
 

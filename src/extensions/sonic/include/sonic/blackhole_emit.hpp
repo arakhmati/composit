@@ -1,6 +1,7 @@
 #pragma once
 
 #include "blackhole_graph.hpp"
+#include "blackhole_bfp_order.hpp"
 #include "blackhole_blocking.hpp"
 #include "blackhole_stem.hpp"
 #include <set>
@@ -201,6 +202,21 @@ class Emitter {
     const auto a = address(first), b = second >= 0 ? address(second) : "0u";
     const auto out = address(i);
     const Shape shape(node.shape.begin(), node.shape.end());
+#ifdef SONIC_BFP8_FOLDED
+    if (task.local_residual) {
+      code << "ConvStream::residual(io," << a << "," << b << "," << out << "," << Plan.volumes[i] / 128
+           << ",index," << task.workers << ");\n";
+      return;
+    }
+    if (task.spatial_mean_tile) {
+      const int fc = Plan.size - 2, last = Plan.size - 1;
+      code << "work.stream.head(io,state.grid," << a << "," << out << "," << address(actions[fc].args[1])
+           << "," << address(actions[last].args[1]) << "," << address(last)
+           << "," << Plan.volumes[first] / Plan.volumes[i] << "," << shape[0] << "," << Plan.width(i)
+           << "," << Plan.width(last) << "," << task.workers << ");\n";
+      return;
+    }
+#endif
     if (task.prepare_norm) {
       scratch.insert("Elementwise element");
       if (task.norm_first)
@@ -240,8 +256,13 @@ class Emitter {
         code << "work.stem_pool.run(io,";
         for (int j = 2; j < 6; ++j) code << address(task.args[j]) << ",";
         code << (source < 0 ? a : address(source)) << "+" << start * Plan.volumes[task.args[0]] / images * (source < 0 ? 4 : RgbStem::planar_sample_bytes)
+#ifdef SONIC_BFP8_FOLDED
+             << "u," << b << "," << address(i + 1) << "+" << start * 56 * 56 * 16 * 2
+             << "u," << count << ",index," << task.workers << ",state.grid," << images * 56 * 56 << ");\n";
+#else
              << "u," << b << "," << address(i + 1) << "+" << start * Plan.volumes[i+1] / images * 4
              << "u," << count << ",index," << task.workers << ",state.grid);\n";
+#endif
         start += count;
       }
       return;
@@ -269,6 +290,17 @@ class Emitter {
     }
     if (task.stream) {
       scratch.insert("ConvStream stream");
+#ifdef SONIC_BFP8_FOLDED
+      code << "static constexpr ConvStream::Geometry convolution_" << i << "{"
+           << address(task.args[5]) << "," << (nodes[i].kind == Op::relu) << "," << a << "," << out;
+      for (auto d : source.shape) code << "," << d;
+      code << "," << shape[1] << "," << shape[2] << "," << shape[3] << "," << node.kh << "," << node.sh
+           << "," << actions[second].bfp_columns << "," << task.channel_teams
+           << "," << actions[second].bfp_depth << "," << (nodes[first].kind == Op::pool) << ","
+           << bfp_partial_tiles(Plan, i) << "};\n"
+           << "static_assert(convolution_" << i << ".fits());\n"
+           << "work.stream.run(io,convolution_" << i << ",index," << task.workers << ",state.grid);\n";
+#else
       const auto block = task.channel_teams > 1 ? blocking::team_block(Plan, i, task.blocking, task.channel_teams)
                                                 : blocking::block(task.blocking, true);
       code << "static constexpr ConvStream::Geometry convolution_" << i << "{";
@@ -285,6 +317,7 @@ class Emitter {
 #endif
       code << "};\n"
            << "work.stream.run(io,convolution_" << i << ",index," << task.workers << ",state.grid);\n";
+#endif
       return;
     }
     if (node.kind == Op::matmul) return project(i, shape);
@@ -472,7 +505,11 @@ class Emitter {
 #ifdef SONIC_BFP8_WEIGHTS
     out << "asm(\".equ SONIC_BFP8_WEIGHTS, 1\");\n";
 #endif
+#ifdef SONIC_BFP8_FOLDED
+    out << "asm(\".equ SONIC_BFP8_FOLDED, 1\");\n#include \"blackhole_bfp_stream.hpp\"\n";
+#else
     if constexpr (streaming) out << "#include \"blackhole_stream.hpp\"\n";
+#endif
     for (int i = 0; i < Plan.size; ++i)
       if (!Plan.skip[i] && RgbStem::selected(Plan, i)) {
         out << "#include \"blackhole_stem.hpp\"\n";
@@ -598,6 +635,10 @@ class Emitter {
       bool pending = (!Plan.collective && preload(-1)) || receive;
       bool running = false;
       int prefetched = -1;
+#ifdef SONIC_BFP8_FOLDED
+      int next_filter = -1;
+      bool alternate = false;
+#endif
       auto replicate = [&](int op, bool async) {
         const auto& a = actions[op];
         const auto bytes = a.replica_bytes;
@@ -608,6 +649,11 @@ class Emitter {
       };
       for (int i = 0; i < Plan.size; ++i) {
         if (Plan.skip[i] || actions[i].stage != stage) continue;
+#ifdef SONIC_BFP8_FOLDED
+        // The spatial mean dispatch also completed FC and bias. Their
+        // operands were pinned and no further grid barriers are needed.
+        if (i >= Plan.size - 2) continue;
+#endif
         // BRISC can only push Tensix instructions when the matching
         // TRISC is in reset. Return ownership before the next kernel.
         if (running && !actions[i].stream) {
@@ -626,6 +672,11 @@ class Emitter {
         pending = false;
         const bool subset = !actions[i].norm_first && actions[i].workers < Plan.workers[stage];
         if (subset) code << "if(index<" << actions[i].workers << "){\n";
+#ifdef SONIC_BFP8_FOLDED
+        if (i == next_filter) {
+          code << "io.local_rhs=work.stream.arriving;\n";
+        } else
+#endif
         if (actions[i].replica_for >= 0) {
           prefetched = actions[i].replica_for;
           replicate(prefetched, true);
@@ -637,9 +688,35 @@ class Emitter {
           code << "bh_split_init();\nwork.stream.launch();\n";
           running = true;
         }
+#ifdef SONIC_BFP8_FOLDED
+        // Two consecutive convolutions can overlap their SRAM reads.
+        // The spare bank never aliases the live filter. A multicast
+        // needs a grid barrier and remains on the synchronous path.
+        if (i != next_filter) alternate = false;
+        if (actions[i].stream) {
+          int j = i + 1;
+          while (j < Plan.size && Plan.skip[j]) ++j;
+          if (j < Plan.size && actions[j].stream) {
+            const auto& next = actions[j];
+            const auto bytes = next.replica_bytes;
+            if ((alternate || bytes <= folded_alternate_bytes) &&
+                StreamLayout::replica_group(next.workers, next.channel_teams, bytes) == 1) {
+              code << "work.stream.prefetch(io,state.grid," << address(next.args[1]) << ","
+                   << (alternate ? "state.sram+" + std::to_string((Plan.sram_bytes - bytes) / 4)
+                                  : "work.stream.alternate")
+                   << "," << bytes << "," << next.channel_teams << ");\n";
+              alternate = !alternate;
+              next_filter = j;
+            }
+          }
+        }
+#endif
         // The paired stem already wrote this pool result. Keep the
         // scheduler's preload and barrier for the consumer.
         if (!i || !RgbStem::pooled(Plan, i - 1)) command(i);
+#ifdef SONIC_BFP8_FOLDED
+        if (next_filter > i) code << "BfpPort::wait(6);\n";
+#endif
         if (actions[i].replica_for >= 0) code << "finish_filter();\n";
         if (actions[i].replica_bytes) code << "io.local_rhs=nullptr;\n";
         if (subset) code << "}\n";

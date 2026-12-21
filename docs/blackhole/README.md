@@ -246,26 +246,31 @@ cycles for the entire tile without changing its arithmetic.
 ### ResNet inference precision
 
 On a single Blackhole, the fused autotuner can select native BFP8_B
-convolution filters. Choose the storage policy independently of matrix
-fidelity. All three policies accept FP32 arrays and return FP32 arrays.
+convolution filters. All policies accept FP32 arrays and return FP32 arrays.
+The folded policy also specifies how intermediate results are rounded.
 
 | `precision` | Direct RGB input | Streamed filters and pooled RGB filter | Activation boundaries | Packed row classifier |
 | --- | --- | --- | --- | --- |
 | `"fp32"` (default) | FP32 | FP32 | FP32 | FP32 |
 | `"bfp8_b_weights"` | BF16 | BFP8_B | FP32 | FP32 |
 | `"bfp8_b"` | BF16 | BFP8_B | BFP8_B | BF16 weights and bias, BFP8_B logits |
+| `"bfp8_b_folded"` | BF16 | BFP8_B, including folded bias | BFP8_B, BF16 max-pool result | BF16 weights and bias, BFP8_B logits widened to BF16 |
 
-For example, compile the channels-last ResNet-50 graph with a planar
-NCHW image input, a final linear classifier and frozen parameters.
+For the folded policy, compile the channels-last model zoo ResNet-50
+graph with one planar NCHW input of shape `(16, 3, 224, 224)`, a final
+linear classifier with 1,000 classes and frozen parameters.
 
 ```python
 run = mosaic.compile(
     logits, constants=parameters.values(), backend="sonic",
     target="blackhole", autotune=True, fidelity_phases=2,
-    precision="bfp8_b", output_path="build/resnet50-bfp8",
+    precision="bfp8_b_folded", output_path="build/resnet50-folded",
 )
 print(run.plan["precision_inputs"])
 print(run.plan["performance"]["forward_dram_read_bytes"])
+for op in run.plan["performance"]["operations"]:
+    if op.get("conv_norm"):
+        print(op["index"], op["input_format"], op["partial_format"], op["output_format"])
 ```
 
 The C++ planner selects the layout after it knows the consumer's block
@@ -278,7 +283,7 @@ sizes. The initial placement still reserves conservative FP32 slots.
 format, byte count and grouping. Other inputs keep their original encoding.
 A graph with no eligible convolution raises an error.
 
-For ResNet-50 at batch 16, the full mode rounds each streamed convolution
+For ResNet-50 at batch 16, `bfp8_b` rounds each streamed convolution
 after normalization and optional ReLU, including the RGB stem before max
 pooling. It rounds local residuals, the global mean and the classifier
 output in groups of 16 channels. The hardware packer writes BFP8_B in
@@ -288,6 +293,42 @@ incurring wide SRAM traffic. Accumulation and normalization stay FP32.
 The compile-time cost estimate accounts for smaller preloads and replicas.
 It does not separately price every activation conversion. These arithmetic
 and layout choices can give different logits from TTNN.
+
+#### Folded ResNet-50 on Blackhole
+
+`bfp8_b_folded` targets the [TTNN ResNet-50 demo at v0.84.0](https://github.com/tenstorrent/tt-metal/tree/c40b7c5b1500895aee617f38621179d2c3d513e4/models/demos/vision/classification/resnet50/ttnn_resnet).
+It requires HiFi2 (`fidelity_phases=2`). The compiler checks the graph,
+worker count, buffer lifetimes and shard bounds before emitting firmware.
+Unsupported graphs fail compilation. The other precision policies keep
+their existing schedules.
+
+* The host folds each frozen batch normalization into its filter and bias
+  in FP32 before quantization. Each 2×2 RGB patch becomes 16 channels
+  with a zero in the fourth lane of each pixel. The equivalent 4×4 filter
+  covers the padded 7×7 stem. The packer rounds patches and convolution
+  results to BFP8_B. Max pooling produces BF16.
+* The matrix unit accumulates into BF16 Dst and pairs two 16-channel
+  faces per fidelity phase. Of the 53 convolutions, 30 pack the signed
+  result as BFP8_B before bias and 23 accumulate BF16 partials in L1.
+  The first 56×56 spatial convolution and the later ones at that same
+  resolution differ here. The deepest spatial filters consume all nine
+  taps for each 64-channel group.
+* Residuals use local BFP8_B shards. Spatial readers expand a BF16 view
+  to gather overlapping rows. A stride-two shortcut preserves the packed
+  input for the main branch. Prefetches use a second filter buffer and
+  a separate completion counter before either buffer is reused.
+* The 7×7 average uses LoFi with BF16 coefficients. The classifier uses
+  HiFi2 with BF16 weights, bias and partials. The device writes 32,000
+  bytes of BF16 output per batch. Widening the final logits preserves
+  their BFP8_B values.
+
+A resident session keeps the folded parameters across calls and runs two
+eight-image tiles per forward. Use the reported `mvmul` field for the
+matrix instruction count. Multiplying every `mma` by two would double
+count the LoFi average. Compiler cycle and NoC estimates still approximate
+the cost of the fused kernels. Use simulator counters for comparisons.
+Matching dtypes does not guarantee bitwise equality across host math
+libraries or model versions.
 
 #### Comparing accuracy
 
@@ -302,11 +343,40 @@ python -m tests.mosaic.backends.sonic.compare_imagenet \
   --sonic sonic.npy --ttnn ttnn.npy --reference torch.npy --labels labels.npy
 ```
 
+For a strict reproduction check, append `--require-exact`. This requires
+the same dtype and identical bits for every Sonic and TTNN logit. It
+reports the number of matching logits across all batches.
+
 The command fails if Sonic falls below TTNN in top-1 accuracy, top-5
 accuracy or mean per-image Pearson correlation against the FP32 reference.
 It also reports paired wins and losses and top-1 agreement with FP32.
 Ties favor the lowest class index. A small paired sample is a regression
 check. Use the full ImageNet validation split for an accuracy claim.
+
+On the 32 TTNN demo validation images (IDs 40000–40031, in ascending
+order), the folded path and TTNN v0.84.0 produced 32,000 identical FP32
+logit bit patterns after widening. Both got 27 top-1 and 32 top-5 labels
+right. Mean per-image correlation with FP32 was 0.993692. This used the
+torchvision ImageNet-1K V1 checkpoint `resnet50-0676ba61.pth`, two batches
+of 16 and the same normalized images. The x86 host reproduced PyTorch’s
+vector square root during batch normalization folding. Other math libraries
+and CPU instruction sets may round differently.
+
+The following warm forward counts came from a cycle-approximate simulator
+for one Blackhole with 120 workers. The throughput column assumes 1 GHz.
+
+| Path | Estimated cycles | Images/s | MVMUL | NoC bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Sonic `bfp8_b` at `190ac29` | 6,380,212 | 2,508 | 64,056,832 | 3,910,180,336 |
+| Sonic `bfp8_b_folded` | 3,950,071 | 4,051 | 65,267,456 | 1,977,630,608 |
+| TTNN v0.84.0 | 2,740,751 | 5,838 | 67,504,128 | 2,103,156,664 |
+
+These estimates exclude compilation and host transfers. Sonic retains
+29,090,016 bytes of folded parameters in L1, reads 4,816,896 bytes of
+images from DRAM and writes 32,000 bytes of logits per forward. TTNN uses
+L1 input and output tensors and reads 30,181,440 bytes from DRAM. Both
+Sonic batches gave the same cycle count. The TTNN warm timing used the
+first batch. These numbers require hardware validation.
 
 ### Work distribution and memory
 

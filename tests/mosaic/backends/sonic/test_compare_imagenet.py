@@ -80,3 +80,41 @@ def test_invalid_logits(invalid):
     a = logits(1)
     with pytest.raises(ValueError):
         compare([(a, a, invalid, np.array([1]))])
+
+
+def test_exact_logits_across_blocks_and_batches():
+    a = logits(*([1] * 257))
+    b = a.copy()
+    b[-1, 0] = -0.0
+    batch = (a, b, a, np.ones(257, dtype=np.int64))
+    assert compare([batch])["passed"]
+    result = compare([batch, batch], require_exact=True)
+    assert result["matching_logits"] == 514000 - 2
+    assert result["regressions"] == ["bitwise"]
+    assert not result["passed"]
+    with pytest.raises(ValueError, match="same dtype"):
+        compare([(a, b.astype(np.float64), a, batch[-1])], require_exact=True)
+
+
+def test_exact_cli(tmp_path, capsys):
+    a = logits(1)
+    np.save(tmp_path / "scores.npy", a)
+    np.save(tmp_path / "labels.npy", np.array([1]))
+    path = str(tmp_path / "scores.npy")
+    assert (
+        main(
+            [
+                "--sonic",
+                path,
+                "--ttnn",
+                path,
+                "--reference",
+                path,
+                "--labels",
+                str(tmp_path / "labels.npy"),
+                "--require-exact",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["matching_logits"] == 1000

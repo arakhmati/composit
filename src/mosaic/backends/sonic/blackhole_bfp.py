@@ -19,6 +19,10 @@ def _codec():
             """
 #include <sonic/blackhole_bfp.hpp>
 using namespace sonic::blackhole::bfp;
+extern "C" void fold_bn(const float* w, const float* m, const float* v, const float* g, const float* b,
+                        float e, size_t n, size_t k, size_t block, float* out, uint8_t* packed_bias) {
+    fold(w, m, v, g, b, e, n, k, block, out, packed_bias);
+}
 extern "C" void pack_bf16(const float* input, uint16_t* output, size_t count) {
     for (size_t i = 0; i < count; ++i) output[i] = bf16(input[i]);
 }
@@ -43,6 +47,8 @@ extern "C" void unpack_bfp(const uint8_t* input, float* output, size_t k, size_t
         for func in (lib.pack_bfp, lib.unpack_bfp):
             func.argtypes = [ct.c_void_p, ct.c_void_p] + [ct.c_size_t] * 5 + [ct.c_bool]
             func.restype = None
+        lib.fold_bn.argtypes = [ct.c_void_p] * 5 + [ct.c_float] + [ct.c_size_t] * 3 + [ct.c_void_p] * 2
+        lib.fold_bn.restype = None
         return lib
 
 
@@ -147,3 +153,26 @@ def round_bfp8_b(value):
         raise ValueError("Expected a nonempty array with a channel axis")
     matrix = value.reshape(-1, value.shape[-1])
     return unpack_bfp8_b(pack_bfp8_b(matrix), matrix.shape).reshape(value.shape)
+
+
+def fold_bn(weight, mean, variance, gamma, beta, epsilon, columns):
+    """Fold frozen normalization into an OHWI filter and a BFP8_B bias per column block."""
+    columns = _positive(columns)
+    arrays = [np.asarray(a, dtype=np.float32, order="C") for a in (weight, mean, variance, gamma, beta)]
+    if arrays[0].ndim != 4 or not arrays[0].size:
+        raise ValueError("Expected a nonempty OHWI filter")
+    n = arrays[0].shape[0]
+    if n % 16 or columns > 128 or columns % 16 or any(a.shape != (n,) for a in arrays[1:]):
+        raise ValueError("Invalid folded convolution shape")
+    scaled = np.empty_like(arrays[0])
+    bias = np.empty(n + (n + columns - 1) // columns * 16, dtype=np.uint8)
+    _codec().fold_bn(
+        *(a.ctypes.data for a in arrays),
+        float(epsilon),
+        n,
+        scaled.size // n,
+        columns,
+        scaled.ctypes.data,
+        bias.ctypes.data,
+    )
+    return scaled, bias

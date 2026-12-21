@@ -2,8 +2,13 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#ifdef __SSE__
+#include <xmmintrin.h>
+#endif
 
 namespace sonic::blackhole::bfp {
 using std::size_t;
@@ -110,4 +115,53 @@ struct Layout {
     });
   }
 };
+
+// Match the FP32 vector sqrt used when TTNN prepares frozen parameters
+// on x86. Refine the estimate of the root and its reciprocal together,
+// then correct the residual. Round each product separately: contracting
+// a multiply and subtract can change a tie in the BFP8_B mantissa.
+inline float normalization_root(float x) {
+#ifdef __SSE__
+  if (x >= std::numeric_limits<float>::min() && x < std::numeric_limits<float>::max() / 2) {
+    auto mul = [](float a, float b) {
+      volatile float result = a * b;
+      return result;
+    };
+    const float inverse = _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(x)));
+    const float root = mul(x, inverse), half = 0.5f * inverse;
+    const float error = 0.5f - mul(half, root);
+    const float refined = root + mul(root, error);
+    const float correction = half + mul(half, error);
+    return refined + mul(x - mul(refined, refined), correction);
+  }
+#endif
+  return std::sqrt(x);
+}
+
+// Fold private frozen normalization into the OHWI filter before BFP
+// quantization. The hardware bias descriptor has one exponent per 16
+// channels, with the prefix padded to a complete 16-byte unit.
+inline void fold(const float* weight, const float* mean, const float* var, const float* gamma,
+                 const float* beta, float epsilon, size_t n, size_t k, size_t columns,
+                 float* scaled, uint8_t* bias) {
+  for (size_t base = 0; base < n; base += columns) {
+    const auto nc = std::min(n - base, columns);
+    for (size_t i = 0; i < 16; ++i) bias[i] = 0;
+    for (size_t col = 0; col < nc; col += 16) {
+      uint32_t bits[16];
+      uint8_t shared = 0;
+      for (unsigned j = 0; j < 16; ++j) {
+        const auto ch = base + col + j;
+        const float gain = gamma[ch] / normalization_root(var[ch] + epsilon);
+        for (size_t x = ch * k; x < (ch + 1) * k; ++x) scaled[x] = weight[x] * gain;
+        const float offset = mean[ch] * gain;
+        bits[j] = std::bit_cast<uint32_t>(beta[ch] - offset);
+        shared = std::max(shared, exponent(bits[j]));
+      }
+      bias[col / 16] = shared;
+      for (unsigned j = 0; j < 16; ++j) bias[16 + col + j] = encode(bits[j], shared);
+    }
+    bias += nc + 16;
+  }
+}
 }  // namespace sonic::blackhole::bfp

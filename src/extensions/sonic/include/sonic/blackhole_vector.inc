@@ -566,6 +566,18 @@ bh_conv_epilogue:
             srli \ptr, \ptr, 4
             addi \ptr, \ptr, -1
         .endr
+    .ifdef SONIC_STEM_FOLDED
+        # Unpack directly to BF16 Dst and pack without conversion.
+        bh_cfg 1, 0x0aaa0000
+        bh_cfg 12, 0x00200000
+        bh_cfg 18, 0
+        bh_cfg 64, 0x00100015
+        bh_cfg 72, 5
+        bh_cfg 70, 0x551
+        bh_cfg 14, (1792 << 16)   # 56 pixels of 16 BF16 channels
+        bh_cfg 15, 32
+        bh_pack_setup
+    .endif
 .Lpool_row:
         bh_cfg 84, 0x02800040  # Dst rows 0 and 36
         sw a0, 304(t0)
@@ -595,21 +607,56 @@ bh_conv_epilogue:
     .endif
     bh_vector_wait_unpack
     .if \stem
+    .ifdef SONIC_BFP8_ACTIVATIONS
+        .ifdef SONIC_STEM_FOLDED
+        bh_pool_bfp8_strip 2    # BF16 Dst
+        .else
+        bh_pool_bfp8_strip 4    # FP32 Dst
+        .endif
+    .else
         bh_pool_relu_strip
+    .endif
     .else
         bh_pool_strip
     .endif
     bh_vector_end_relu
     bh_vector_wait_math
+.ifdef SONIC_STEM_FOLDED
+    .if \stem
+        bh_stem_pool_pack
+    .else
+        bh_pool_pack
+    .endif
+.else
     bh_pool_pack
+.endif
     bh_wait 8
     .if \stem
-        addi a0, a0, 128     # Advance each input by eight pixels
-        addi a1, a1, 128
-        addi a2, a2, 128
-        addi a3, a3, 64      # Advance output by four pixels
+    .ifdef SONIC_STEM_FOLDED
+        .irp ptr, a0, a1, a2
+            addi \ptr, \ptr, 64  # Eight BF16 pixels
+        .endr
+        .ttinsn 0x50980000   # Reset pack L1 Z
+        addi a3, a3, 8       # Four pixels in the first BF16 panel
+    .else
+        .irp ptr, a0, a1, a2
+            addi \ptr, \ptr, 128 # Eight FP32 pixels
+        .endr
+        addi a3, a3, 64      # Advance output by four FP32 pixels
+    .endif
         addi a4, a4, -1
         bnez a4, .Lpool_row
+    .ifdef SONIC_STEM_FOLDED
+        bh_cfg 1, 0x20880000
+        bh_cfg 12, 0x00400000
+        bh_cfg 18, 1
+        bh_cfg 64, 0x00100010
+        bh_cfg 72, 4
+        bh_cfg 70, 1
+        sw zero, 56(t0)
+        sw zero, 60(t0)
+        .ttinsn 0xb2260004   # Restore PACR mode 1
+    .endif
     .endif
     bh_cfg 84, 0x00400040
     bh_cfg 73, 3
