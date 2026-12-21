@@ -544,9 +544,11 @@ The planner can reduce data movement and divide work across cores in several way
   forward pass. The compiler requires a channel vector and a scalar
   supplied directly as inputs. Consecutive `prepare_norm` kernels
   share a final barrier and rotate `first_worker` across the grid to
-  balance short vectors. The `prepared_inverse` consumers reuse the
-  values across row teams. Visible or shared intermediate results
-  keep the original computation.
+  balance short vectors. The planner charges each preparation only for
+  the increase in the longest worker's firmware time. The report still
+  counts each transfer and all arithmetic. The `prepared_inverse`
+  consumers reuse the values across row teams. Visible or shared
+  intermediate results keep the original computation.
 * A private NHWC convolution followed by this inference BatchNorm
   can run as one [output kernel](../../src/extensions/sonic/include/sonic/blackhole_normalized_image.hpp).
   The output channel count must be a multiple of 16 and there must be

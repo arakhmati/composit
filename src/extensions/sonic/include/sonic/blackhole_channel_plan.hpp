@@ -112,6 +112,32 @@ constexpr void conv_norm(auto& p, int i) {
   p.skip[conv] = true;
 }
 
+// Consecutive normalization preparations have no data dependencies.
+// Rotate their worker ranges and charge only increases in the longest
+// firmware path. Byte, arithmetic and barrier costs remain additive.
+template <unsigned Cores>
+struct NormRun {
+  Count busy[Cores]{}, peak{};
+  unsigned first{};
+
+  constexpr void schedule(auto& a, auto& op, Rates rates) {
+    a.norm_first = first;
+    Cost work;
+    work.score(rates, 0, plus(op.loop_cycles, firmware::dispatch(0, rates)));
+    const Count before = peak;
+    for (unsigned j = 0; j < a.workers; ++j) {
+      auto& elapsed = busy[first];
+      elapsed = plus(elapsed, work.firmware_cycles);
+      peak = std::max(peak, elapsed);
+      first = (first + 1) % op.grid;
+    }
+    const Count overlap = work.firmware_cycles - (peak - before);
+    op.firmware_cycles -= overlap;
+    op.estimated_cycles -= overlap;
+    if (!a.defer_barrier) *this = {};
+  }
+};
+
 // Trade off the longest partition against duplicated scalar reads. Each
 // worker fetches one epsilon word and owns complete 16-float lines.
 constexpr void prepare_cost(auto& best, const auto& initial, auto& p, int i, const auto& t, Rates rates) {

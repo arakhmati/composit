@@ -834,7 +834,9 @@ constexpr void other_cost(Estimate& e, const auto& p, int i, unsigned workers) {
   else if (a.spatial_mean_tile) {
     const Count tile = a.spatial_mean_tile;
     const Count peak = round_up_div(n / tile, lanes);
-    e.loop_cycles = times(peak, plus(times(input / n, 240 + 5 * tile), 380 + 8 * tile));
+    // One blocking strip read per pixel and a scalar load, add and
+    // store per channel. Initialize and scale each accumulator once.
+    e.loop_cycles = times(peak, plus(times(input / n, 288 + 8 * tile), 380 + 8 * tile));
   } else if (method == Method::reduction) e.loop_cycles = firmware::reduction(p, i, values);
   else if (op.kind == Op::transpose) {
     if (const auto planes = p.interleave(i)) {

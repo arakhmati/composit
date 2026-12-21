@@ -97,7 +97,8 @@ struct Candidate {
       : plan(placement), policy(policy) {
     if (!plan.fits) return;
     unsigned loaded[Plan::size]{};
-    unsigned next_product = 0, replica_bytes = 0, norm_first = 0;
+    unsigned next_product = 0, replica_bytes = 0;
+    NormRun<Plan::cores> prep;
     int previous = -1;
     Estimate previous_initial;
     for (int i = 0; i < Plan::size; ++i) {
@@ -121,11 +122,8 @@ struct Candidate {
       const auto chips = plan.shard_count(i);
       if (a.prepare_norm) {
         prepare_cost(winner, initial, plan, i, t, rates);
-        // No barrier separates independent vectors. Rotate the first
-        // lane to distribute them over the grid instead of piling
-        // the short vectors onto the first few workers.
-        a.norm_first = norm_first;
-        norm_first = a.defer_barrier ? (norm_first + a.workers) % grid : 0;
+        if (cached || t.commands) prep = {};
+        prep.schedule(a, winner, rates);
       } else if (a.residual_relu) {
         winner = initial;
         residual_cost(winner, plan, i);

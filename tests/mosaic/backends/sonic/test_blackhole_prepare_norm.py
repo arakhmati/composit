@@ -64,6 +64,10 @@ def test_prepare_norm(tmp_path):
     for op in prep:
         assert op["first_worker"] == first
         first = (first + op["workers"]) % run.plan["cores_per_stage"][0]
+    # The three short vectors fit on disjoint teams. The second can
+    # overlap all its firmware work. The last still pays for the barrier.
+    assert sum(op["workers"] for op in prep) < run.plan["cores_per_stage"][0]
+    assert prep[0]["firmware_cycles"] > prep[-1]["firmware_cycles"] > prep[1]["firmware_cycles"] == 0
     assert sorted(op["dram_read_bytes"] - op["workers"] * 4 for op in prep) == [80 * 4, 128 * 4, 512 * 4]
     assert p["estimated_cycles"] < separate.plan["performance"]["estimated_cycles"]
     assert not any(op.get("prepare_norm") for op in separate.plan["performance"]["operations"])
