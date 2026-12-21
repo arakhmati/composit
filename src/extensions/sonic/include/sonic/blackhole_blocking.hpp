@@ -137,6 +137,29 @@ constexpr WindowLayout window_layout(const auto& p, int i) {
   return {unsigned(op.dim(0)), unsigned(op.dim(1)), unsigned(op.dim(2)), channels, chips};
 }
 
+// Width-sensitive work after the worker cuts. Five to eight column
+// tiles need a second SrcB group. Two, four and eight tiles can keep
+// the normalization vectors in SFPU registers. Widths are in tiles.
+struct PanelCounts {
+  std::uint64_t wide_strips{}, wide_blocks{}, register_tiles{};
+
+  constexpr PanelCounts operator+(PanelCounts rhs) const {
+    return {wide_strips + rhs.wide_strips, wide_blocks + rhs.wide_blocks, register_tiles + rhs.register_tiles};
+  }
+  constexpr PanelCounts operator-(PanelCounts rhs) const {
+    return {wide_strips - rhs.wide_strips, wide_blocks - rhs.wide_blocks, register_tiles - rhs.register_tiles};
+  }
+};
+
+constexpr PanelCounts panel_counts(std::uint64_t columns, std::uint64_t width,
+                                   std::uint64_t strips, std::uint64_t blocks) {
+  const auto tail = columns % width;
+  const auto wide = (width > 4 ? columns / width : 0) + (tail > 4);
+  const auto full = width == 2 || width == 4 || width == 8 ? columns - tail : 0;
+  const auto kept = full + (tail == 2 || tail == 4 ? tail : 0);
+  return {wide * strips, wide * blocks, kept * strips};
+}
+
 struct Reads {
   std::uint64_t lhs, rhs, joined_tiles, lhs_strips, rhs_panels;
   WindowTraffic windows{};
@@ -144,6 +167,7 @@ struct Reads {
   // When all of K fits in one activation bank, consecutive column
   // panels of the same row interval need only one gather.
   std::uint64_t input_rows{}, input_strips{}, input_blocks{};
+  PanelCounts panels{};
 };
 
 // Operand bytes for one local product, before mapping each operand to
@@ -179,6 +203,7 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
   U joined_tiles = joined(nt) * mt, strips = panels(nt) * mt, rhs_panels = bands * nt;
   U rows = panels(nt) * m, columns = bands * n, cut = 0;
   U blocks = bands * panels(nt);
+  auto shape = convolution ? panel_counts(nt, width, mt, bands) : PanelCounts{};
   U input_rows = m, input_strips = mt, input_blocks = bands;
   U last_band = ~0ull;
   WindowTraffic current;
@@ -223,11 +248,17 @@ constexpr Reads reads(unsigned m, unsigned k, unsigned n, unsigned workers, bool
       }
       windows.repeat(current, extra_panels);
     }
+    if (convolution) {
+      // An isolated partial column uses neither wide nor register work.
+      shape = shape - panel_counts(nt - first, width, h, 1)
+                    + panel_counts(col - first, width, h, 1)
+                    + panel_counts(nt - col - partial, width, h, 1);
+    }
     joined_tiles -= joined(nt - first) * h;
     joined_tiles += (joined(col - first) + joined(nt - col - partial)) * h;
   }
   return {rows * pitch, columns * pitch, joined_tiles, strips, rhs_panels, windows, blocks,
-          input_rows, input_strips, input_blocks};
+          input_rows, input_strips, input_blocks, shape};
 }
 
 // Repeated projections and residual blocks share worker cuts, even when

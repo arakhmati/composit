@@ -588,8 +588,11 @@ constexpr unsigned try_rectangles(Estimate& winner, const Estimate& initial, aut
   // At least two column tiles per worker, all using strided pack.
   if (work.nt < 2 * team || work.nt > team * (block.columns / 16)) return 0;
   work.peak = round_up_div(work.strips, bands) * round_up_div(work.nt, team);
-  const blocking::Reads reads{work.rows * team * work.k * 4, bands * work.n * work.k * 4,
-                              work.strips * work.nt, work.strips * team, bands * work.nt, {}, work.workers};
+  blocking::Reads reads{work.rows * team * work.k * 4, bands * work.n * work.k * 4,
+                        work.strips * work.nt, work.strips * team, bands * work.nt, {}, work.workers};
+  const auto cols = work.nt / team, extra = work.nt % team;
+  reads.panels = blocking::panel_counts(cols, cols, (team - extra) * work.strips, (team - extra) * bands) +
+                 blocking::panel_counts(cols + 1, cols + 1, extra * work.strips, extra * bands);
   auto trial = initial;
   product_cost(trial, p, i, work, reads, a.blocking, true, rates.fidelity_phases);
   trial.finish(t, work.workers, 1, rates);
@@ -642,6 +645,7 @@ constexpr unsigned try_channel_teams(Estimate& winner, const Estimate& initial, 
       blocking::Reads reads{Count(work.rows) * k * teams * 4, Count(bytes) * workers,
                             work.strips * work.nt, work.strips * teams,
                             count * (width / 16), {}, count};
+      reads.panels = blocking::panel_counts(width / 16, width / 16, work.strips * teams, count);
       auto trial = initial;
       product_cost(trial, p, i, work, reads, b, true, rates.fidelity_phases, teams);
       if (!trial.stream) continue;
@@ -673,8 +677,9 @@ constexpr void strip_cost(Estimate& e, const auto& p, int i, unsigned index, Rat
   const Count panels = round_up_div(work.n, b.columns);
   const Count joined = b.columns == 16 ? 0 : work.nt - (work.n % b.columns == 16);
   work.peak = (q + (tail != 0)) * work.nt;
-  const blocking::Reads reads{work.rows * panels * work.k * 4, bands * work.n * work.k * 4,
-                              joined * work.strips, panels * work.strips, bands * work.nt, {}, bands * panels};
+  blocking::Reads reads{work.rows * panels * work.k * 4, bands * work.n * work.k * 4,
+                        joined * work.strips, panels * work.strips, bands * work.nt, {}, bands * panels};
+  reads.panels = blocking::panel_counts(work.nt, b.columns / 16, work.strips, bands);
   // The initial estimate charges the output access. A retained output
   // never reaches striped SRAM. Its input and filter transfers still do.
   if (a.retain_words) e.local_bytes = 0;
