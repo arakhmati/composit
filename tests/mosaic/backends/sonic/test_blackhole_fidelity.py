@@ -51,6 +51,7 @@ def test_fidelity_partial_products(tmp_path, phases):
     assert p["fidelity_phases"] == phases
     assert p["rates"]["mma_cycles"] == 4 * phases
     assert p["mma"] == 2
+    assert p["issue_roofline"]["placed_matrix_cycles"] == 2 * phases
     if os.getenv("TT_METAL_SIMULATOR"):
         profile = tmp_path / "gemm.json"
         expected = np.full((8, 16), 32 * sum(TERMS[:phases]), dtype=np.float32)

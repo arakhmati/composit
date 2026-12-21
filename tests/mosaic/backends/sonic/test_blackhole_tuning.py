@@ -74,6 +74,23 @@ def _check_cost(run):
 
     chips = run.plan["chips"]
     cores = 130 if chips == 32 else 120
+    issue = p["issue_roofline"]
+    assert issue == best["issue_roofline"] == p["forward_issue_roofline"]
+    active = run.plan["stages"]
+    assert issue["cores"] == active * cores
+    assert issue["matrix_cycles"] == ceil(p["mma"] * p["fidelity_phases"] / issue["cores"])
+    assert issue["placed_matrix_cycles"] == sum(
+        ceil(op["mma"] * p["fidelity_phases"] / (op["chips"] * op["workers"])) for op in p["operations"]
+    )
+    assert issue["busiest_matrix_cycles"] == sum(
+        op["max_mma_per_core"] * p["fidelity_phases"] for op in p["operations"]
+    )
+    assert issue["dram_cycles"] == ceil(
+        (p["dram_read_bytes"] + p["dram_write_bytes"]) / (active * 8 * rates["dram_bytes_per_cycle"])
+    )
+    assert issue["noc_cycles"] == ceil(p["noc_bytes"] / (issue["cores"] * rates["noc_bytes_per_cycle"]))
+    assert issue["cycles"] == max(issue["matrix_cycles"], issue["dram_cycles"])
+    assert issue["with_noc_cycles"] == max(issue["cycles"], issue["noc_cycles"])
     assert r["system_cycles"] == ideal(p, chips, cores)
     port1 = sum(p["dram_read_bytes_port1_per_bank"])
     assert port1 == sum(op.get("dram_read_bytes_port1", 0) for op in p["operations"])

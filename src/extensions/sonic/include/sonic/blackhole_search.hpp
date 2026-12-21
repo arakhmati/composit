@@ -238,7 +238,16 @@ struct Candidate {
         gather.local_bytes = bytes;
         gather.sync_events = 2 * firmware::barrier_levels(gather.grid);
         gather.finish({}, gather.grid, 1, rates);
-        operations[i].accumulate(gather);
+        auto& op = operations[i];
+        // The phase runs serially. Keep the portion of its transfer
+        // hidden by the combined resource maximum in the serial cost.
+        const Count before = std::max({op.compute_cycles, op.dram_cycles, op.noc_cycles});
+        op.accumulate(gather);
+        const Count after = std::max(before, op.noc_cycles);
+        const Count serial = gather.noc_cycles - (after - before);
+        const Count cost = Cost::firmware_cost(serial, rates);
+        op.firmware_cycles = plus(op.firmware_cycles, cost);
+        op.estimated_cycles = plus(op.estimated_cycles - serial, cost);
       }
       total.accumulate(operations[i]);
       roofline.add(operations[i], plan.shard_count(i), plan.actions[i].workers, rates);
@@ -314,11 +323,21 @@ struct Search {
   }();
 
   static constexpr auto scheduled = [] consteval {
-    auto plan = [] consteval {
-      if constexpr (Resident) return prefetch_plan(pin_inputs(best.plan), best.plan.sram_bytes);
-      else return prefetch_plan(best.plan);
-    }();
-    return plan;
+    if constexpr (Resident) return prefetch_plan(pin_inputs(best.plan), best.plan.sram_bytes);
+    else return prefetch_plan(best.plan);
+  }();
+
+  static constexpr Count pinned = [] consteval {
+    Count bytes = 0;
+    for (int i = 0; i < Plan::size; ++i)
+      if (scheduled.actions[i].pinned) bytes += scheduled.volumes[i] * 4;
+    return bytes;
+  }();
+  static_assert(pinned <= best.total.dram_read_bytes && pinned <= best.total.noc_bytes);
+  static constexpr auto forward_issue = [] consteval {
+    auto result = best.roofline.issue;
+    result.aggregate(best.total, scheduled.stages, Plan::cores, rates, pinned);
+    return result;
   }();
 
   static consteval unsigned next_search() {
@@ -386,17 +405,17 @@ struct Search {
     }
     out << "],\"persistent_inputs\":[";
     comma = false;
-    std::size_t pinned = 0;
     for (int i = 0; i < Plan::size; ++i) {
       const auto& a = plan.actions[i];
       if (!a.pinned) continue;
       if (comma) out << ",";
       comma = true;
-      pinned += plan.volumes[i] * 4;
       out << "{\"input\":" << i << ",\"bytes\":" << plan.volumes[i] * 4
           << ",\"sram_offset\":" << a.address - plan.local << "}";
     }
-    out << "],\"persistent_input_bytes\":" << pinned
+    out << "],\"forward_issue_roofline\":";
+    write_issue_roofline(out, forward_issue);
+    out << ",\"persistent_input_bytes\":" << pinned
         << ",\"forward_dram_read_bytes\":" << best.total.dram_read_bytes - pinned
         << ",\"operations\":[";
     comma = false;

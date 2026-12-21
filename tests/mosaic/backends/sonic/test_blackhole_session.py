@@ -74,6 +74,11 @@ def test_session_reuses_frozen_weight(tmp_path):
     with run.session(profile_path=profile) as forward:
         plan = forward.plan
         perf = plan["performance"]
+        cold, warm = perf["issue_roofline"], perf["forward_issue_roofline"]
+        assert cold["matrix_cycles"] == warm["matrix_cycles"]
+        assert cold["dram_cycles"] > warm["dram_cycles"] and cold["noc_cycles"] > warm["noc_cycles"]
+        assert warm["dram_cycles"] == (x.nbytes + perf["dram_write_bytes"] + 383) // 384
+        assert warm["noc_cycles"] == (perf["noc_bytes"] - weight.nbytes + 3839) // 3840
         (pinned,) = perf["persistent_inputs"]
         assert pinned["input"] in plan["packed_inputs"]
         assert pinned["bytes"] == perf["persistent_input_bytes"] == original.nbytes

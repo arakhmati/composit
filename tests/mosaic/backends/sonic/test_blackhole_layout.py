@@ -47,6 +47,11 @@ def test_depth_tiled_stream_handoff(tmp_path, side, depth, stride, channels):
         assert first["filter_replica_bytes"] == a.nbytes // 4
     if stride == 2:
         assert second["sampled_input_bytes"] == 8 * 7 * 7 * 1024 * 4
+        local = max(second["compute_cycles"], second["dram_cycles"], second["noc_cycles"])
+        assert second["estimated_cycles"] == local + second["sync_cycles"] + second["firmware_cycles"]
+        assert plan["estimated_cycles"] == (
+            plan["roofline"]["with_noc_cycles"] + plan["sync_cycles"] + plan["firmware_cycles"]
+        )
     else:
         assert "sampled_input_bytes" not in second
     # The first packed weight is issued before normalization preparation.

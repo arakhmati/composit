@@ -5,9 +5,34 @@
 
 namespace sonic::blackhole {
 
+// The matrix pipe can issue one independent MVMUL per cycle. Keep this
+// physical limit separate from the configurable cost of a complete tile.
+// Include only scheduled chips. A warm session omits pinned input reads.
+struct IssueRoofline {
+  Count cores{}, matrix_cycles{}, placed_matrix_cycles{}, busiest_matrix_cycles{};
+  Count dram_cycles{}, noc_cycles{};
+  constexpr void add(const Cost& op, Count lanes, Rates r) {
+    const auto issues = times(op.mma, r.fidelity_phases);
+    placed_matrix_cycles = plus(placed_matrix_cycles, round_up_div(issues, lanes));
+    busiest_matrix_cycles = plus(busiest_matrix_cycles, times(op.max_mma_per_core, r.fidelity_phases));
+  }
+  constexpr void aggregate(const Cost& total, unsigned active, unsigned per_chip, Rates r, Count pinned = 0) {
+    cores = Count(active) * per_chip;
+    matrix_cycles = round_up_div(times(total.mma, r.fidelity_phases), cores);
+    dram_cycles = round_up_div(plus(total.dram_read_bytes - pinned, total.dram_write_bytes),
+                               8ull * active * r.dram_bytes_per_cycle);
+    // Charge a transfer once at the endpoint. This ideal budget ignores
+    // route length, sharing with other endpoints and synchronization.
+    noc_cycles = round_up_div(total.noc_bytes - pinned, cores * r.noc_bytes_per_cycle);
+  }
+  constexpr Count cycles() const { return std::max(matrix_cycles, dram_cycles); }
+  constexpr Count with_noc() const { return std::max(cycles(), noc_cycles); }
+};
+
 // Ideal matrix and DRAM limits for the work in the selected schedule.
 // Count a multiply-add as two FLOPs, including padded tile elements.
 struct Roofline {
+  IssueRoofline issue{};
   Count tile_flops{}, system_compute_cycles{}, system_dram_cycles{}, system_noc_fed_cycles{}, active_cycles{};
   Count placed_cycles{}, hotspot_cycles{}, scalar_cycles{}, noc_cycles{};
 
@@ -25,6 +50,7 @@ struct Roofline {
   // Aggregate floors allow all operations to overlap and balance perfectly.
   constexpr void aggregate(const Cost& total, unsigned chips, unsigned active, unsigned cores, Rates r,
                            Count port1 = 0) {
+    issue.aggregate(total, active, cores, r);
     tile_flops = times(total.mma, 2 * 8 * 16 * 16);
     system_compute_cycles = compute(total, chips * cores, r);
     system_dram_cycles = dram(total, chips, r);
@@ -39,6 +65,7 @@ struct Roofline {
   // Preserve operation order, then restore hot workers/banks, scalar work
   // and NoC in that order. Differences are incremental, not stall counters.
   constexpr void add(const Cost& op, unsigned chips, unsigned workers, Rates r) {
+    issue.add(op, Count(chips) * workers, r);
     placed_cycles = plus(placed_cycles, std::max(compute(op, chips * workers, r), dram(op, chips, r)));
     hotspot_cycles = plus(hotspot_cycles, std::max(times(op.max_mma_per_core, r.mma_cycles), op.dram_cycles));
     const auto local = std::max(op.compute_cycles, op.dram_cycles);

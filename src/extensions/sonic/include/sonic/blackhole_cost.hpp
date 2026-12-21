@@ -26,6 +26,11 @@ struct Cost {
 
   Count firmware_cycles{};
 
+  static constexpr Count firmware_cost(Count base, Rates rates) {
+    return plus(times(base / 100, rates.firmware_percent),
+                round_up_div((base % 100) * rates.firmware_percent, 100));
+  }
+
   // Model the slowest concurrent resource in a kernel. Firmware completes
   // link exchanges and synchronization separately from the local kernel.
   constexpr void score(Rates rates, Count issue_floor = 0, Count firmware_base = 0) {
@@ -36,8 +41,7 @@ struct Cost {
     ethernet_cycles = round_up_div(busiest_link_bytes, rates.ethernet_bytes_per_cycle);
     sync_cycles = plus(times(sync_events, rates.sync_cycles), times(acknowledgments, rates.ack_cycles));
     auto local = compute_cycles > dram_cycles ? compute_cycles : dram_cycles;
-    firmware_cycles = plus(times(firmware_base / 100, rates.firmware_percent),
-                           round_up_div((firmware_base % 100) * rates.firmware_percent, 100));
+    firmware_cycles = firmware_cost(firmware_base, rates);
     estimated_cycles = plus(plus(local > noc_cycles ? local : noc_cycles, ethernet_cycles),
                             plus(sync_cycles, firmware_cycles));
   }

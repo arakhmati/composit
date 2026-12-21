@@ -30,7 +30,20 @@ inline void write_cost(std::ostringstream& out, const Cost& cost) {
       << ",\"estimated_cycles\":" << cost.estimated_cycles;
 }
 
+inline void write_issue_roofline(std::ostringstream& out, const IssueRoofline& peak) {
+  out << "{\"cores\":" << peak.cores
+      << ",\"matrix_cycles\":" << peak.matrix_cycles
+      << ",\"placed_matrix_cycles\":" << peak.placed_matrix_cycles
+      << ",\"busiest_matrix_cycles\":" << peak.busiest_matrix_cycles
+      << ",\"dram_cycles\":" << peak.dram_cycles
+      << ",\"noc_cycles\":" << peak.noc_cycles
+      << ",\"cycles\":" << peak.cycles()
+      << ",\"with_noc_cycles\":" << peak.with_noc() << "}";
+}
+
 inline void write_roofline(std::ostringstream& out, const Roofline& roof) {
+  out << ",\"issue_roofline\":";
+  write_issue_roofline(out, roof.issue);
   out << ",\"roofline\":{\"tile_flops\":" << roof.tile_flops
       << ",\"system_compute_cycles\":" << roof.system_compute_cycles
       << ",\"system_dram_cycles\":" << roof.system_dram_cycles

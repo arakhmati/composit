@@ -1037,6 +1037,44 @@ to verify a speedup.
 
 #### Comparing the model with a roofline
 
+Use `p["issue_roofline"]` for a peak-throughput calculation. At maximum
+throughput each matrix pipe accepts one independent MVMUL per cycle.
+A tile requires `fidelity_phases` MVMULs. The planner separately uses
+`rates.mma_cycles` to rank schedules. Its default of 16 cycles for a
+four-phase tile includes a throughput penalty, so that score gives
+a different ceiling. The compiler evaluates both sets of limits at
+compile time.
+
+* `cores` counts all matrix pipes on the chips the program uses.
+  `matrix_cycles` divides the issued MVMULs evenly across these pipes.
+  `placed_matrix_cycles` respects each operation's chosen workers.
+  `busiest_matrix_cycles` sums the slowest worker's matrix work per
+  operation. These are optimistic issue times with operands ready.
+* `dram_cycles` divides scheduled reads and writes by the active
+  chips' aggregate bank rate. `cycles` is the larger of this time and
+  `matrix_cycles`. `noc_cycles` uses uniform endpoint traffic at the
+  configured NoC rate. `with_noc_cycles` takes the maximum of all three.
+  Real routes, concurrent transfers and dependencies can raise the time.
+* For a graph session, `forward_issue_roofline` excludes the reads
+  performed during initialization. Matrix work is unchanged. The
+  original `issue_roofline` includes the initial reads.
+
+For example, ResNet-50 with eight 224×224 inputs needs 65.427 GFLOPs
+of useful matrix work. One 130-worker chip at an illustrative 1 GHz
+and four phases can issue 130 × 4,096 / 4 = 133,120 FLOPs per cycle.
+The useful compute floor is 491.49 µs per batch. The compiled graph
+issues 16,014,208 tile MMAs including padding, raising the issue floor
+to 492.75 µs. The busiest workers raise the matrix time to 527.47 µs.
+For another schedule, read its counts directly from the compiled plan.
+
+```python
+p = forward.plan["performance"]
+peak = p["forward_issue_roofline"]
+clock_hz = 1_000_000_000
+for key in ("matrix_cycles", "dram_cycles", "noc_cycles", "with_noc_cycles"):
+    print(key, peak[key] * 1e6 / clock_hz, "µs")
+```
+
 For general graphs and compact GEMM, `p["roofline"]` contains the
 [compile-time lower bounds](../../src/extensions/sonic/include/sonic/blackhole_roofline.hpp)
 for that same schedule and its estimated DRAM traffic. Each graph
