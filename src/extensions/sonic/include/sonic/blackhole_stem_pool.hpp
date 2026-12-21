@@ -85,14 +85,14 @@ struct alignas(64) StemPool {
           ready[0].wait(panel + 1);
           ready[1].wait(panel + 1);
           bh_split_unpack(input[p], filter, 8, pitch, channels, pitch, strips);
-          bh_split_unpack(input[p] + 128, filter + 128 * 16, 2, pitch, channels, pitch, strips);
+          bh_split_unpack(input[p] + 128, filter + 128 * 16, 2, pitch, channels, pitch, strips, 1);
           released.publish(panel + 1);
         } else if constexpr (Role == 1) {
           bh_split_math(8, channels, strips);
-          bh_split_math(2, channels, strips);
+          bh_split_math(2, channels, strips, 1);
         } else {
           bh_split_pack(out + p * pixels * channels, 0, channels, strips);
-          bh_split_pack(out + p * pixels * channels, 1, channels, strips);
+          bh_split_pack(out + p * pixels * channels, 1, channels, strips, 1);
         }
       }
       // TRISC0 may borrow the other units only after math and pack

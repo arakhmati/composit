@@ -248,7 +248,8 @@ struct alignas(64) ConvStream : StreamLayout {
                                              : activation(group) + offset * (s.tiled_input ? strips * 8 : 1);
           // A single column tile never advances Z to another panel.
           // Its complete K can exceed the eight-bit stride field.
-          bh_split_unpack(lhs, filter, tiles, s.tiled_input ? depth : s.unpack_pitch, nc, local && nc > 16 ? k : depth, strips, start / depth);
+          const auto pitch = s.tiled_input ? depth : s.unpack_pitch;
+          bh_split_unpack(lhs, filter, tiles, pitch, nc, local && nc > 16 ? k : depth, strips, start / depth);
           if (!local) consumed.publish(++seq);
           offset += depth;
           if (s.input_pitch != k && (offset >= s.input_pitch || start + depth >= k)) {
