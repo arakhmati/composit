@@ -122,7 +122,9 @@ consteval unsigned compact_filters(Plan& plan, Estimate* costs, Rates rates) {
       // Split only when the new partition still needs one Dst block
       // and the busiest worker will do no more matrix work.
       if (op.kh == 1 && op.sh == 1 && a.channel_teams > 1 && plan.width(i) / a.channel_teams == 128) {
-        const unsigned teams = a.channel_teams, strips = plan.volumes[i] / plan.width(i) / 8;
+        const unsigned teams = a.channel_teams;
+        const unsigned group = folded_tiles_per_pass(plan.batch_tiles);
+        const unsigned strips = plan.volumes[i] / plan.width(i) / 8 * group;
         const auto busiest = [&](unsigned t) { return round_up_div(strips, a.workers / t); };
         const auto transfer = [&](unsigned t) {
           return Count(strips) * (k / 16) * 144 * t + raw / t / 64 * 17 * a.workers;
@@ -130,6 +132,14 @@ consteval unsigned compact_filters(Plan& plan, Estimate* costs, Rates rates) {
         if (2 * teams <= a.workers && busiest(2 * teams) <= 8 &&
             busiest(2 * teams) <= 2 * busiest(teams) && transfer(2 * teams) < transfer(teams))
           a.channel_teams *= 2;
+        // Two consecutive 128-column blocks can use the same input
+        // bank. Merge adjacent teams when this saves a gather without
+        // adding any Dst blocks on the critical path. Keep at least
+        // two spatial blocks per worker to overlap reads with math.
+        else if (group == 2 && teams >= 4 && k * 256 / 16 * 17 <= budget &&
+                 busiest(teams / 2) > 8 &&
+                 2 * round_up_div(busiest(teams / 2), 8) <= round_up_div(busiest(teams), 8))
+          a.channel_teams /= 2;
       }
       const unsigned full = raw / a.channel_teams;
       e.local_bytes = e.local_bytes + Count(full) * a.workers - Count(a.replica_bytes) * a.workers;
@@ -153,6 +163,10 @@ consteval unsigned compact_filters(Plan& plan, Estimate* costs, Rates rates) {
           a.defer_stores = false;
       }
       input.bfp_columns = std::min<unsigned>(width, block.columns);
+#ifdef SONIC_BFP8_FOLDED
+      // A paired team owns two independently packed Dst blocks.
+      input.bfp_columns = std::min(input.bfp_columns, 128u);
+#endif
       const bool shift = (a.channel_teams > 1 || (a.replica_bytes && channels == 64)) &&
         StreamLayout::shift_window(channels, op.kh, op.kw, op.sh, op.sw, op.ph, op.pw, width);
       const unsigned pitch = shift ? channels :

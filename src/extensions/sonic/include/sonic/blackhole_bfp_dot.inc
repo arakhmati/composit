@@ -647,6 +647,9 @@ bh_bf16_window_unpack:
     li t4, 17
     mul t3, t3, t4
     sw t3, 12(t1)
+    # For a single group, a1 can flag narrow output rows.
+    li a1, 28
+    sltu a1, a6, a1
     beqz a3, .Lwin_begin
     mv a1, a3
     slli t3, a3, 16
@@ -685,6 +688,19 @@ bh_bf16_window_unpack:
     mv t5, t4
     mv t4, s1
 1:
+    # A short row fits a second partial or an interior row before
+    # the next SrcA face. Interleave these commands once per window.
+    bnez a3, .Lwin_reuse
+    beqz a1, .Lwin_reuse
+    mv t6, t3
+    mv t3, s3
+    mv s3, s4
+    mv s4, s5
+    mv s5, s8
+    mv s8, s9
+    mv s9, t5
+    mv t5, t4
+    mv t4, t6
 .Lwin_reuse:
     sw a4, 0(s0)
     .ttinsn 0xa2400001
@@ -697,14 +713,14 @@ bh_bf16_window_unpack:
     .ttinsn 0x58000040
     sw s1, 0(s0)
     sw s2, 0(s0)
+    sw t3, 0(s0)
     sw s3, 0(s0)
     sw s4, 0(s0)
-    sw s5, 0(s0)
-    sw t3, 0(s0)
-    sw s8, 0(s0)
     sw t4, 0(s0)
-    sw s9, 0(s0)
+    sw s5, 0(s0)
     sw t5, 0(s0)
+    sw s8, 0(s0)
+    sw s9, 0(s0)
     sw s10, 0(s0)
     sw s6, 0(s0)
     sw s7, 0(s0)

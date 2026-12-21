@@ -12,7 +12,8 @@ import pytest
     or not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),
     reason="requires Blackhole TTSim and a RISC-V C++26 compiler",
 )
-def test_native_bfp_dot_and_bf16_taps(tmp_path):
+@pytest.mark.parametrize("side, first", [(7, 45), (28, 0)])
+def test_native_bfp_dot_and_bf16_taps(tmp_path, side, first):
     from mosaic.backends.sonic import blackhole_compiler, ttsim
     from mosaic.backends.sonic.blackhole_bfp import pack_bf16, pack_stream_filter
 
@@ -32,15 +33,15 @@ def test_native_bfp_dot_and_bf16_taps(tmp_path):
     data = taps(2).transpose(1, 0, 2).reshape(18, 2, 128)
     packed[:, :, 16:] = np.where(data < 0, 0xC0, data * 64)
     dense = pixels[0, :32].reshape(2, 16, 16).transpose(1, 0, 2).reshape(16, 32).copy()
-    # Each window crosses from the last row of one 7x7 output to the
-    # next image. Use distinct values even in the skipped padding.
-    window = rng.integers(-1, 2, (8, 112, 16)).astype(np.float32)
+    # Exercise both command orders. The narrow window crosses an image
+    # seam and the wide window stays within a row.
+    window = rng.integers(-1, 2, (8, 160, 16)).astype(np.float32)
     grouped = rng.integers(-1, 2, (2, 32, 3, 3, 64)).astype(np.float32)
 
     def gather(step, panels):
-        indices = np.arange(45, 45 + 16)
-        pitch = 7 * step + 1
-        offsets = (indices // 7 * step + indices // 49) * pitch + indices % 7 * step
+        indices = np.arange(first, first + 16)
+        pitch = side * step + 1
+        offsets = (indices // side * step + indices // (side * side)) * pitch + indices % side * step
         taps = [offsets - offsets[0] + dy * pitch + dx for dy in range(3) for dx in range(3)]
         return panels[:, taps].transpose(2, 1, 0, 3).reshape(16, -1)
 
@@ -81,13 +82,13 @@ extern "C" [[noreturn]] void bh_worker(unsigned role) {
       else if (job == 1) bh_bf16_dot_unpack(bf, rhs, 2, 128, 2, 2);
       else if (job == 7) bh_split_unpack_bfp8(reinterpret_cast<float*>(0x14000), rhs, 2, 32, 128, 32, 2);
       else if (job >= 5) {
-        const unsigned step = job == 5 ? 1 : 2, w = 7 * step;
+        const unsigned step = job == 5 ? 1 : 2, w = OUTPUT_SIDE * step;
         const auto* window = reinterpret_cast<const unsigned short*>(0x16000);
         const void* taps[9];
         for (unsigned i = 0; i < 9; ++i) taps[i] = window + (i / 3 * (w + 1) + i % 3) * 16;
         if (job == 8)
-          bh_bf16_grouped_unpack(taps, reinterpret_cast<void*>(0x50000), 8, 32, 2, 112, w | (step << 16), 45);
-        else bh_bf16_window_unpack(taps, rhs, 2, 128, 2, 112, w | (step << 16), 45);
+          bh_bf16_grouped_unpack(taps, reinterpret_cast<void*>(0x50000), 8, 32, 2, 160, w | (step << 16), FIRST_PIXEL);
+        else bh_bf16_window_unpack(taps, rhs, 2, 128, 2, 160, w | (step << 16), FIRST_PIXEL);
       } else {
         const void* taps[9];
         for (unsigned i = 0; i < 9; ++i) taps[i] = bf + i * 16;
@@ -114,9 +115,9 @@ extern "C" void block() {
   noc::transfer<false>(dram, 0x10000, 0x10000, 18 * 2 * 144);
   noc::transfer<false>(dram, 0x12000, 0x12000, 2 * 40 * 16 * 2);
   noc::transfer<false>(dram, 0x14000, 0x14000, 16 * 32 * 4);
-  for (unsigned i = 0; i < 4; ++i) {
-    unsigned addr = 0x16000 + i * 2 * 112 * 16 * 2;
-    noc::transfer<false>(dram, addr, addr, 2 * 112 * 16 * 2);
+  for (unsigned i = 0; i < 8; ++i) {
+    unsigned addr = 0x16000 + i * 160 * 16 * 2;
+    noc::transfer<false>(dram, addr, addr, 160 * 16 * 2);
   }
   for (unsigned i = 0; i < 9; ++i) {
     unsigned addr = 0x20000 + i * 2 * 8 * 272;
@@ -141,6 +142,7 @@ extern "C" void block() {
         tmp_path / "dot.S",
         source,
         kernels=("blackhole_split.inc", "blackhole_bfp_dot.inc", "blackhole_bfp_reduce.inc"),
+        defines=(f"OUTPUT_SIDE={side}", f"FIRST_PIXEL={first}"),
         fidelity_phases=2,
     )
     result = ttsim.run(

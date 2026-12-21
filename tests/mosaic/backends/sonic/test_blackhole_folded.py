@@ -112,7 +112,18 @@ def test_folded_resnet50(tmp_path):
     assert Counter(o["partial_format"] for o in convs) == {"bf16": 23, "bfp8_b": 30}
     assert Counter(o["input_format"] for o in convs) == {"bf16": 3, "bfp8_b": 50}
     assert Counter(o["reduction_step"] for o in convs[1:]) == {16: 36, 32: 16}
-    assert Counter(o["spatial_waves"] for o in convs[1:]) == {1: 39, 2: 13}
+    assert Counter(o["spatial_waves"] for o in convs[1:]) == {1: 44, 2: 8}
+    # In the 14x14 stage each contraction reads one 128-column filter
+    # per team. Each expansion shares inputs between two such blocks.
+    projections = Counter(
+        (tuple(o["block"]), o["channel_teams"], o["resident_norm_bytes"], o["max_mma_per_core"])
+        for o in convs[1:]
+        if o["spatial_waves"] == 1
+    )
+    assert projections[((64, 128, 1024), 2, 144, 4096)] == 5
+    assert projections[((64, 128, 256), 4, 288, 4096)] == 6
+    # Half-stripe cuts keep the 28x28 projection to 28 strips per worker.
+    assert projections[((64, 128, 512), 2, 144, 7168)] == 1
     assert {o["activation_readers"] for o in convs[1:]} == {1, 2}
     for op in convs[1:]:
         ids = op["noc_transaction_ids"]

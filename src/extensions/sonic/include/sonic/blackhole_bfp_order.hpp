@@ -24,7 +24,10 @@ constexpr unsigned folded_waves(unsigned batch, unsigned kh, unsigned stride,
 constexpr unsigned folded_strip_step(unsigned rows, unsigned kh, unsigned stride,
                                      unsigned channels, unsigned workers) {
   if (kh != 1 || stride != 1 || rows % 64) return 1;
-  return channels >= 512 && rows / 64 >= workers ? 8 : 4;
+  // A whole stripe can add four extra strips on the busiest worker.
+  // Keep it only when the half-stripe schedule has the same peak.
+  const auto half_stripes = (rows / 32 + workers - 1) / workers;
+  return channels >= 512 && rows / 64 >= workers && half_stripes % 2 == 0 ? 8 : 4;
 }
 
 // The folded emitter and its compile-time layout checks agree on the

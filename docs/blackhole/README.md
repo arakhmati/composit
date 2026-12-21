@@ -318,8 +318,10 @@ their existing schedules.
   TRISC2 read alternating channel panels concurrently. Each reader tags
   its two input banks separately. Unpack waits for both readers before
   consuming a bank. Bias transfer overlaps the first reduction. Deep
-  projections split work at 64-pixel stripe boundaries when every worker
-  in the team can take at least one whole stripe.
+  projections use whole 64-pixel stripes when every worker can take at
+  least one and doing so preserves the peak load. In the 28×28 projection
+  from 512 to 256 channels, half stripes reduce the busiest worker's
+  share from 32 to 28 eight-pixel strips.
 * Residuals use local BFP8_B shards. The 3×3 kernels use REPLAY to expand
   a BF16 view in an input bank. Two readers gather alternating rows into
   the halo before the bank is reused. The largest halo borrows 24 KiB
@@ -336,11 +338,19 @@ their existing schedules.
 A resident session keeps the folded parameters across calls. At batch 16,
 the compiler packs two eight-image tiles into one pass through the same
 SRAM arena. Workers reuse their local filter copies across both tiles.
-Of the 52 convolutions after the stem, 39 process the combined batch in
-one wave. The other 13 split the spatial work into two waves to reduce
-NoC contention, keeping the filter and prepared inputs across the barrier.
+Of the 52 convolutions after the stem, 44 process the combined batch in
+one wave. The other eight split the spatial work into two waves, keeping
+the filter and prepared inputs across the barrier. For two-wave 3×3
+convolutions, neighboring channel teams start with opposite halves of the
+batch to spread requests across SRAM owners.
 For odd tile counts the compiler keeps one tile per pass. The plan reports
 `batch_tiles_per_pass` and each convolution's `spatial_waves` after the stem.
+
+The compiler uses the number of images in a pass when it chooses channel
+teams. At 14×14, two teams each produce 128 channels in the 1024→256
+contractions. In the 256→1024 expansions, four teams each reuse their
+input for two 128-column blocks. Each block has its own packed filter
+and bias. The team keeps both blocks' filters in SRAM.
 
 Use the reported `mvmul` field for the matrix instruction count.
 Multiplying every `mma` by two would double count the LoFi average.
@@ -390,27 +400,27 @@ for one Blackhole with 120 workers. The throughput column assumes 1 GHz.
 | Sonic `bfp8_b` at `190ac29` | 6,380,212 | 2,508 | 64,056,832 | 3,910,180,336 |
 | Sonic `bfp8_b_folded` at `ee3b6c3` | 3,950,071 | 4,051 | 65,267,456 | 1,977,630,608 |
 | Sonic `bfp8_b_folded` at `1e79cfd` | 3,066,137 | 5,218 | 65,267,456 | 1,946,506,688 |
-| Sonic `bfp8_b_folded` with paired tiles | 2,522,797 | 6,342 | 65,267,456 | 1,454,413,544 |
+| Sonic `bfp8_b_folded` at `b8b7657` | 2,522,797 | 6,342 | 65,267,456 | 1,454,413,544 |
+| Sonic `bfp8_b_folded` with wider channel groups | 2,430,428 | 6,583 | 65,267,456 | 1,463,546,832 |
 | TTNN v0.84.0 | 2,740,751 | 5,838 | 67,504,128 | 2,103,156,664 |
 
-Pairing tiles raised simulated throughput by 21.5% over `1e79cfd` and
-8.6% over TTNN. It cut the number of grid barriers from 256 to 147 and
-NoC traffic by 25.3% compared with `1e79cfd`. All 32,000 Sonic logits
-were unchanged. The following times sum the intervals between grid
-barriers for a batch of 16, assuming 1 GHz.
+Compared with `b8b7657`, wider channel groups and staggered reads
+raised throughput by 3.8%. This puts Sonic 12.8% ahead of TTNN in this
+simulation. The number of grid barriers fell from 147 to 142. Larger
+filter copies increased total NoC traffic by 0.6%. All 32,000 Sonic
+logits were unchanged.
 
-| Layers | `ee3b6c3` | `1e79cfd` | Paired tiles |
-| --- | ---: | ---: | ---: |
-| 36 pointwise convolutions | 2,322.9 µs | 1,479.5 µs | 1,175.7 µs |
-| 16 spatial convolutions | 1,214.2 µs | 1,173.6 µs | 999.8 µs |
-| 16 residuals | 158.6 µs | 158.6 µs | 106.5 µs |
+The following times sum the intervals between grid barriers for a batch
+of 16. Residual intervals include prefetching the next filter.
 
-Compared with `1e79cfd`, 44 of the 52 convolutions after the stem got
-faster. Six 14×14 expansions and two stride-two spatial convolutions
-took a combined 4.2 µs longer.
+| Layers | `ee3b6c3` | `1e79cfd` | `b8b7657` | Wider groups |
+| --- | ---: | ---: | ---: | ---: |
+| 36 pointwise convolutions | 2,322.9 µs | 1,479.5 µs | 1,175.7 µs | 1,095.0 µs |
+| 16 spatial convolutions | 1,214.2 µs | 1,173.6 µs | 999.8 µs | 968.7 µs |
+| 16 residuals | 158.6 µs | 158.6 µs | 106.5 µs | 126.0 µs |
 
 These estimates exclude compilation and host transfers. Sonic retains
-29,090,016 bytes of folded parameters in L1, reads 4,816,896 bytes of
+29,089,856 bytes of folded parameters in L1, reads 4,816,896 bytes of
 images from DRAM and writes 32,000 bytes of logits per forward. TTNN uses
 L1 input and output tensors and reads 30,181,440 bytes from DRAM. Both
 Sonic batches gave the same cycle count. The TTNN warm timing used the

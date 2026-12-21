@@ -278,6 +278,9 @@ struct alignas(64) ConvStream {
     const unsigned rows = job.rows() / job.waves;
     const unsigned step = folded_strip_step(rows, job.kh, job.sh, job.channels, team_size);
     const auto range = Image::split(rows / (8 * step), worker - team.first, team_size);
+    // Neighboring channel teams can gather opposite halves of the
+    // same halo. The second wave still reuses the prepared banks.
+    if (job.spatial() && job.waves == 2) wave ^= team.id & 1;
     first = wave * (rows / 8) + range.first * step;
     last = wave * (rows / 8) + range.last * step;
     if (job.spatial()) sampled[0].value = 0;

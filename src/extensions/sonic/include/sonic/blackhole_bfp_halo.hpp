@@ -94,17 +94,22 @@ struct BfpHalo {
   void assemble(BfpPort& port, const BfpShard& input, const float* expanded, float* local, unsigned index, unsigned lane) const {
     alignas(64) static constexpr float zero[64 * 8]{};
     const unsigned begin = index * shard / pitch, finish = begin + shard / pitch;
-    local += lane * pitch * 8;
-    for (unsigned i = begin + lane; i < finish; i += 2, local += 2 * pitch * 8) {
+    const unsigned first = begin + lane;
+    unsigned y = first % (h + 1), row = first / (h + 1) * h;
+    for (unsigned i = first; i < finish; i += 2) {
+      auto* dst = local + (i - begin) * pitch * 8;
       if (i > panels * lines + 1) break;
-      unsigned y = i % (h + 1);
       if (!y || i > panels * lines) {
-        port.read_local(zero, local, pitch * 32);
+        port.read_local(zero, dst, pitch * 32);
         port.issue();
       } else {
-        for (unsigned j = 0; j < 8; ++j) local[j] = 0;
-        unsigned row = i / (h + 1) * h + y - 1;
-        port.span<false, true>(input, local + 8, row * w, w, expanded);
+        for (unsigned j = 0; j < 8; ++j) dst[j] = 0;
+        port.span<false, true>(input, dst + 8, (row + y - 1) * w, w, expanded);
+      }
+      y += 2;
+      if (y > h) {
+        y -= h + 1;
+        row += h;
       }
     }
     port.drain();
