@@ -560,6 +560,14 @@ The planner can reduce data movement and divide work across cores in several way
   requirements before using this schedule. With a resident 64×64
   filter at stride one, a single team can unpack one 64-channel tap
   at a time. Math and pack keep the original 128-element reductions.
+* When `vertical_window` is true, both operand banks form one sliding
+  activation buffer. A stride-one filter can reuse the previous right
+  tap as the next kernel row's left tap. The gather hart waits for
+  unpack to release the window, then repairs the first two pixels.
+  It falls back to a fresh gather at image boundaries and at partial
+  rows outside the block. Selection requires a private filter, at least
+  two rows in a block and space for the two-row halo. The traffic
+  model approximates the partial row at each cut as half a row.
 * When a 512-channel stride-two layer has one spatial block per worker,
   the compiler can combine both activation banks into a single window.
   With `staged_filter` set, two 32-channel filter slices alternate in

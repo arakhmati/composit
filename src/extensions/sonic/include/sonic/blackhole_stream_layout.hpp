@@ -82,6 +82,13 @@ struct StreamLayout {
     return ((pixels - 3) / step + 1) / 8 * 8;
   }
 
+  // A private filter leaves both operand banks free. Sliding by two
+  // rows and two pixels must stay within the contiguous allocation.
+  static constexpr bool vertical_window(unsigned channels, unsigned step, unsigned width, unsigned block_rows) {
+    return step == 1 && width >= 3 && width <= block_rows / 2 &&
+           (block_rows + 2 * width + 2) * channels <= 2 * (lhs_words + columns * depth);
+  }
+
   // Transfer a group of K slices together. Groups end on a reduction
   // boundary, except when one group covers the entire kernel.
   static constexpr unsigned input_pitch(unsigned block_rows, unsigned channels, unsigned kh, unsigned kw) {

@@ -27,6 +27,7 @@ struct alignas(64) ConvStream : StreamLayout {
     Image::Divisors divisors{oh, ow, kw * channels};
     bool shift = (channel_teams > 1 || (replicated && channels == 64)) &&
                  shift_window(channels, kh, kw, sh, sw, ph, pw, oc / channel_teams);
+    bool vertical = shift && replicated && vertical_window(channels, sw, w, block_rows);
     bool staged = shift && staged_filter(channels, sw, block_columns);
     unsigned input_pitch = shift ? channels : StreamLayout::input_pitch(block_rows, channels, kh, kw);
     unsigned unpack_pitch = shift ? channels * sw : input_pitch;
@@ -110,6 +111,7 @@ struct alignas(64) ConvStream : StreamLayout {
   // filter leaves both operand banks available as one large window.
   float* activation(unsigned group) {
     if (!shape->shift) return bank(group);
+    if (shape->vertical) return inputs + (group % 9 / 3 * shape->w + group % 3) * shape->channels;
     auto* start = shape->staged ? inputs : bank(group / 3);
     return start + (group % 3) * shape->channels;
   }
@@ -136,7 +138,14 @@ struct alignas(64) ConvStream : StreamLayout {
         Image::zero_aligned(dest + first * channels, (span - first) * channels);
       } else {
         const unsigned source = (batch * s.h + y) * s.w + x * Step + dx - 1 + first;
-        if (first < span) port.read(s.input + source * channels * 4, dest + first * channels, (span - first) * channels * 4);
+        // The previous right tap at (row+1, x-2) is the current left
+        // tap at (row, x). Keep the interior only when that complete
+        // run belonged to this block and to the same image. Repair
+        // both leading pixels, which can cross the previous row seam.
+        const bool reuse = s.vertical && dy && !dx && count >= s.ow + n && row - batch * s.oh + 1 < s.oh;
+        const auto end = reuse ? Image::smaller(span, x < 2 ? 2 - x : 0) : span;
+        if (first < end)
+          port.read(s.input + source * channels * 4, dest + first * channels, (end - first) * channels * 4);
       }
       if (!dx && !x) Image::zero_aligned(dest, channels);
       pixel += n;
@@ -205,7 +214,7 @@ struct alignas(64) ConvStream : StreamLayout {
           activations.publish(++seq);
           continue;
         }
-        if (s.shift && (s.staged || seq % 3)) released.wait(seq);
+        if (s.shift && (s.vertical || s.staged || seq % 3)) released.wait(seq);
         else if (seq >= 2) released.wait(seq - 1);
         port.select(lhs_id(seq));
         auto* lhs = activation(seq);

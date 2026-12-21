@@ -418,7 +418,15 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     const Count centers = times(visits, valid) / height;
     const Count halo = round_up_div(times(reads.blocks * (3 - op.sw), valid), height);
     const Count edges = 1 + (input.dim(2) == (width - 1) * op.sw + 1);
-    lhs = times(plus(times(centers, op.sw), halo), group * 4);
+    Count sampled = plus(times(centers, op.sw), halo);
+    if (StreamLayout::vertical_window(channels, op.sw, width, geometry.rows)) {
+      // Approximate a partial end row by half a row per block. Two
+      // vertical shifts reuse the interior except at image boundaries.
+      const Count tail = round_up_div(3 * width * reads.blocks, 2);
+      const Count interior = 2 * (visits - std::min(visits, tail)) * (width - 2) / width;
+      sampled -= interior * (height - 1) / height;
+    }
+    lhs = times(sampled, group * 4);
     zeroes = times(times(visits * 3 - centers, op.sw) + edges * centers / width, group);
   } else if (image && (op.ph || op.pw)) {
     // ImageBlock::gather synthesizes padding locally. Apply the mean

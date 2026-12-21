@@ -437,12 +437,15 @@ struct Search {
         if (a.sampled_bytes) out << ",\"sampled_input_bytes\":" << a.sampled_bytes;
         if (a.tiled_input) out << ",\"input_tile\":[8,128]";
         const auto& image = plan.kernel(i);
-        const auto block = blocking::block(a.blocking, true);
+        const auto block = a.channel_teams > 1 ? blocking::team_block(plan, i, a.blocking, a.channel_teams)
+                                                : blocking::block(a.blocking, true);
         const auto channels = plan.width(a.args[0]);
         const auto shift = (a.channel_teams > 1 || (a.replica_bytes && channels == 64)) &&
                            StreamLayout::shift_window(channels, image, plan.width(i) / a.channel_teams);
         const auto pitch = shift ? channels * image.sw : StreamLayout::input_pitch(block.rows, channels, image.kh, image.kw);
         if (shift) out << ",\"shift_window\":true";
+        if (shift && a.replica_bytes && StreamLayout::vertical_window(channels, image.sw, image.dim(2), block.rows))
+          out << ",\"vertical_window\":true,\"activation_slots\":1";
         if (shift && !a.replica_bytes) out << ",\"activation_slots\":1,\"staged_filter\":true";
         out << ",\"riscv_cores_per_worker\":5,\"buffer_slots\":2,\"activation_pitch\":" << pitch;
         out << ",\"noc_transaction_ids\":{\"activation\":[" << StreamLayout::lhs_id(0) << "," << StreamLayout::lhs_id(1)

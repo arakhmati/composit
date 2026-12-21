@@ -94,6 +94,11 @@ def test_filter_teams_replace_local_window(tmp_path, channels, width, teams, str
     else:
         assert op["filter_replica_bytes"] == (channels // teams) * 9 * channels * 4
     assert ((op["block"][0] - 1) * stride + 3) * channels <= 65536 // op.get("activation_slots", 2)
+    if stride == 1 and channels >= 128:
+        assert op["vertical_window"] and op["activation_slots"] == 1
+        assert (op["block"][0] + 2 * width + 2) * channels <= 65536
+    else:
+        assert not op.get("vertical_window")
     assert op["patch_cache_bytes"] == 0
     assert op["mma"] == width * width * channels * channels * 9 // 256
     if os.getenv("COMPOSIT_BLACKHOLE_X32_SIMULATOR"):
