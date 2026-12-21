@@ -18,6 +18,12 @@ struct ChannelTeam {
 // Host and device share the bank geometry. A read may cross one 4 KiB
 // page per segment. Never wrap an eight-bit outstanding request count.
 struct StreamLayout {
+  // Small full replicas concentrate all readers on a handful of SRAM
+  // owners. Divide these reads across groups of ten adjacent workers.
+  static constexpr unsigned replica_group(unsigned workers, unsigned teams, unsigned bytes) {
+    return workers >= 80 && workers % 10 == 0 && teams == 1 && bytes >= 16384 && bytes <= 262144 ? 10 : 1;
+  }
+
   // Blackhole has sixteen transaction counters. Give each slot its
   // own ID so a consumer can wait while the next fill is in flight.
   static constexpr unsigned rhs_id(unsigned seq) { return 2 * (seq & 1); }

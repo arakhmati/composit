@@ -561,7 +561,9 @@ class Emitter {
         const bool subset = !actions[i].norm_first && actions[i].workers < Plan.workers[stage];
         if (subset) code << "if(index<" << actions[i].workers << "){\n";
         if (const auto bytes = actions[i].replica_bytes)
-          code << "io.local_rhs=replicate_filter(io,state.grid," << address(actions[i].args[1])
+          code << "io.local_rhs=replicate_filter<"
+               << StreamLayout::replica_group(actions[i].workers, actions[i].channel_teams, bytes)
+               << ">(io,state.grid," << address(actions[i].args[1])
                << ",state.sram+" << (Plan.sram_bytes - bytes) / 4 << "," << bytes << "," << actions[i].channel_teams << ");\n";
         if (actions[i].stream && !running) {
           if constexpr (stem_pool) code << "stem_active() = 0;\n";

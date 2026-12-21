@@ -428,6 +428,8 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
       workers == e.grid && workers % 10 == 0 && p.actions[a.args[1]].preload &&
       (a.convolution < 0 || n < 4096) && span <= 256 * 1024 && p.sram_bytes + span <= p.capacity && rhs >= span * workers * 2) {
     e.replica_bytes = span;
+    if (StreamLayout::replica_group(workers, teams, span) > 1)
+      e.sync_events += 2 * firmware::barrier_levels(workers);
     e.local_bytes = plus(e.local_bytes, span * workers);
   } else {
     e.access(p, a.args[1], times(rhs, pieces));

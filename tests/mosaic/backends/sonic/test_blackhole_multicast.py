@@ -34,6 +34,7 @@ def test_repeated_column_multicast(tmp_path):
     plan = graph.plan
     p = plan["performance"]
     assert [op["filter_replica_bytes"] for op in p["operations"]] == [a.nbytes, b.nbytes]
+    assert all(op["filter_replica_group"] == 10 for op in p["operations"])
     # The two different filters occupy a single 32 KiB slot. The input
     # and output use DRAM once, with no spills or extra filter uploads.
     shared = next(c["sram_bytes_per_core"] for c in p["candidates"] if c["name"] == "baseline")

@@ -428,7 +428,10 @@ struct Search {
         if (a.consume_words) out << ",\"retained_input_bytes\":" << 4 * a.consume_words
                                  << ",\"retained_from\":" << a.args[0];
       }
-      if (a.replica_bytes) out << ",\"filter_replica_bytes\":" << a.replica_bytes;
+      if (a.replica_bytes) {
+        out << ",\"filter_replica_bytes\":" << a.replica_bytes;
+        out << ",\"filter_replica_group\":" << StreamLayout::replica_group(a.workers, a.channel_teams, a.replica_bytes);
+      }
       if (a.sfpu) out << ",\"sfpu\":true";
       if (a.local_residual) {
         out << ",\"local_residual\":true";
