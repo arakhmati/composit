@@ -450,6 +450,32 @@ The planner can reduce data movement and divide work across cores in several way
   unchanged. Both ports draw from the same bank bandwidth. The planner
   reports port 1 reads in `dram_read_bytes_port1_per_bank` and all
   reads in `dram_read_bytes_per_bank`. Other reads and writes use port 0.
+* The [compile-time prefetch pass](../../src/extensions/sonic/include/sonic/blackhole_prefetch.hpp)
+  schedules single-use DRAM operands of the winning single-stage plan.
+  It extends each lifetime back to a safe boundary, after the last
+  overlapping use and after the transaction counter is available. It
+  tries alternate holes for packed weights, preserving address alignment
+  and DRAM port parity. Persistent inputs, live activations and the
+  private replica area stay reserved. An unaligned transfer, a full
+  counter or insufficient room leaves the original blocking load intact.
+  Each of seven counters (8 through 14) tracks one consumer's group of
+  reads. Each worker waits on that counter before the consumer's grid
+  barrier. The earlier requests can overlap work on other counters.
+  See `plan["performance"]["prefetches"]` for the input ID, launch and
+  consumption indices, transaction ID, bytes and both L1 offsets. The
+  schedule adds no staging buffer. It changes when a read happens, so
+  the model still charges its bytes to the original consumer. Multi-stage
+  and collective plans retain their stage-local loading schedule.
+* A [layout pass](../../src/extensions/sonic/include/sonic/blackhole_layout.hpp)
+  checks both ends of an internal tensor. A 128-channel producer team
+  can write complete 8×128 FP32 tiles to striped L1, one page per tile.
+  The logical order is `[C / 128, BHW / 8, 8, 128]`. A 1×1 consumer
+  reads panels straight into its unpack banks. Local residual adds can
+  preserve this layout when both branches and every consumer agree.
+  A visible output, a view consumer, a spatial window or an incompatible
+  team keeps row-contiguous NHWC. The selected operations expose
+  `output_tile` and `input_tile`. This pass runs after candidate scoring.
+  The estimates retain the original row transfer costs.
 * The [row kernel](../../src/extensions/sonic/include/sonic/blackhole_tile.inc)
   (`row_input`) takes eight strided LHS rows, with either a packed or
   plain RHS.
@@ -460,33 +486,25 @@ The planner can reduce data movement and divide work across cores in several way
   the previous matrix operation finishes. Adjacent output columns
   reuse the recorded sequence, LHS base and packer configuration
   across the entire panel. Changing panels preserves K order.
-* A single-stage convolution can
-  [multicast](../../src/extensions/sonic/include/sonic/blackhole_multicast.hpp)
-  an aligned, preloaded filter to every worker in a complete ten-core
-  column. One worker reads the shared copy and sends it to nine peers.
-  The unpacker reads each private copy in place. The planner requires
-  at least two filter reads per worker on average and limits the
-  filter to 256 KiB to keep the unpacker's Z offset in range.
-* A streamed convolution can instead split the output channels among
-  `channel_teams`. Each team computes every pixel for 32, 64 or 128
-  channels and divides eight-row strips among its workers. A team's
-  filter shard must fit in 256 KiB. Each physical column has one
-  sender for each team that intersects it. The sender multicasts
-  just the shard and waits for exactly the recipients in its segment.
-  A single worker in a segment reads its own copy directly. All workers
-  enter the same barrier before using the filters. No reduction is needed.
-  The tuner considers these partitions when the operation averages
-  at least 1,024 tile MMAs per worker and the largest team can assign
-  at least four strips per worker. It accounts for the cost of reading
-  activations once per team, the peak load and the extra synchronization.
-  For both multicast schedules, `filter_replica_bytes` gives the
-  per-worker allocation. The shared arena reserves the largest such
-  allocation once across the graph.
-  For a full-width stream, simultaneous reads of the first filter page
-  can serialize on a single owner. The planner charges that queue once
-  per full depth slice. For normalized 3×3 filters it can also compare
-  the serial sliding window against channel teams with independent
-  activation gathers. The two strategies use separate scratch layouts.
+* A single-stage convolution can reuse a [private filter replica](../../src/extensions/sonic/include/sonic/blackhole_multicast.hpp).
+  Workers start on different pages and issue asynchronous reads from
+  the striped L1 copy, wrapping around once. Each waits for its own
+  shard before unpack. The normal consumer barrier releases the source.
+  Full replicas are limited to 256 KiB. The planner requires at least
+  two filter reads per worker on average for this case.
+* With `channel_teams`, each team computes one set of output channels
+  over all pixels and divides eight-pixel strips among its workers.
+  Cutting channels saves filter storage but adds activation reads.
+  The compiler also considers the busiest worker and the number of
+  transfers. A 3×3 filter can use a 288 KiB shard when the unpacker's
+  column addressing permits it. `filter_replica_bytes` reports the
+  per-worker reservation. The arena reserves the largest such slot
+  once for the entire graph.
+* A streamed 3×3 layer with `shift_window` set holds successive horizontal
+  taps in the same activation bank. The next tap shifts the read base
+  and repairs the edges. The other bank can fill concurrently. The
+  compiler checks the stride, halo and scratch requirements before
+  using this schedule. The regular gather remains available.
 * For a single LHS row, `broadcast_lhs` selects the hardware MVMUL
   broadcast mode. The worker unpacks a single row, packs one row and
   restores the 8-row configuration before the next kernel.
@@ -512,6 +530,12 @@ The planner can reduce data movement and divide work across cores in several way
   It loads the 40 KiB padded filter and 1 KiB of normalization parameters
   once, applies the same two reduction slices, and stores up to 96
   complete output pixels per block.
+  For an eligible private stem followed by 3×3 max pooling,
+  [the paired kernel](../../src/extensions/sonic/include/sonic/blackhole_stem_pool.hpp)
+  splits complete rows across workers, multicasts parameters within
+  a column, and exchanges the halo rows for pooling. The unpooled
+  activation stays in local scratch. `fused_pool_index` identifies
+  the paired pool and `pool_halo_bytes` reports the halo size.
 * For 3×3 stride-one convolutions with one pixel of padding, the
   [row kernel](../../src/extensions/sonic/include/sonic/blackhole_image.hpp)
   can cache eight pixels and two neighbors. All three horizontal taps
@@ -605,7 +629,7 @@ The planner can reduce data movement and divide work across cores in several way
   row interval reuse one gather. The producer waits until the last
   use before overwriting the slot. The planner bounds
   outstanding requests even for gathers that cross pages or kernel rows.
-  For multicast filters, one free filter bank holds the four
+  For replicated filters, private scratch holds the four
   normalization vectors for the worker's channels
   (`resident_norm_bytes` per worker). For fused
   layers with 4,096 or more output channels the parameter stride cannot
