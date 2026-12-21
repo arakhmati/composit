@@ -2,6 +2,7 @@
 
 import ctypes as ct
 import json
+from contextlib import contextmanager
 from functools import cached_property
 from math import prod
 from types import MappingProxyType
@@ -227,7 +228,21 @@ class BlackholeProgram:
         fidelity_phases=4,
         *,
         resident=False,
+        snapshots=None,
     ):
+        self._session_args = (
+            graph,
+            outputs,
+            frozen,
+            path,
+            limit,
+            reuse,
+            fuse,
+            chips,
+            autotune,
+            performance_model,
+            fidelity_phases,
+        )
         self._fidelity_phases = fidelity_phases
         self._limits = _embedding_limits(graph)
         path.mkdir(parents=True, exist_ok=True)
@@ -262,7 +277,11 @@ class BlackholeProgram:
                     raise
         self.plan = MappingProxyType({**plan, **self._layout, "l1_bytes": self.required_bytes})
         self._inputs = {key: graph.nodes[key] for key in self._bindings}
-        self._frozen = {key: self._value(key).copy() for key in self._inputs if key in frozen}
+        self._frozen = (
+            snapshots
+            if snapshots is not None
+            else {key: self._value(key).copy() for key in self._inputs if key in frozen}
+        )
         self._shapes = [tuple(graph.nodes[key]["shapes"][0]) for key in outputs]
 
     def _build(self, profile):
@@ -318,9 +337,9 @@ class BlackholeProgram:
             value = value.reshape(k, n // 16, 16).transpose(1, 0, 2)
         return np.ascontiguousarray(value, dtype="<f4")
 
-    def _uploads(self):
+    def _uploads(self, *, frozen=None):
         for key, (address, ranges, _) in self._bindings.items():
-            if not ranges:
+            if not ranges or (frozen is not None and frozen != (key in self._frozen)):
                 continue
             value = self._frozen[key] if key in self._frozen else self._value(key)
             for (begin, end), readers in ranges.items():
@@ -328,7 +347,7 @@ class BlackholeProgram:
                 part = value if end - begin == value.nbytes else value.reshape(-1)[begin // 4 : end // 4]
                 yield address + begin, readers, part
 
-    def __call__(self, *, out=None, library=None, profile_path=None):
+    def _output_buffers(self, out):
         if out is None:
             outputs = [np.empty(shape, dtype=np.float32) for shape in self._shapes]
         else:
@@ -346,6 +365,44 @@ class BlackholeProgram:
                     raise ValueError(f"Expected a writable, contiguous float32 output of shape {shape}")
                 if any(np.shares_memory(value, other) for other in outputs[:i]):
                     raise ValueError("Blackhole outputs must not overlap")
+        return outputs
+
+    @cached_property
+    def _resident(self):
+        # Preserve compile-time snapshots even if a constant's original
+        # array changed before the first session. Its packed layout must
+        # be identical in the resident variant.
+        run = BlackholeProgram(*self._session_args, resident=True, snapshots=self._frozen)
+        if run._bindings != self._bindings:
+            raise RuntimeError("Resident Blackhole compilation changed the input bindings")
+        return run
+
+    @contextmanager
+    def session(self, *, library=None, profile_path=None):
+        """Keep a single-stage graph's frozen inputs on device across forwards.
+
+        Enter with ``with run.session() as forward:``. Each ``forward(out=...)``
+        reads the current mutable inputs. ``forward.plan`` describes the resident
+        firmware. A profile records initialization and each forward separately.
+        """
+        if self.plan["stages"] != 1:
+            raise ValueError("Blackhole sessions require a single-stage graph")
+        run = self._resident
+        firmware = run.firmware if profile_path is None else run.profile_firmware
+        with blackhole_worker.session(
+            firmware, run.plan, run._uploads(frozen=True), run._outputs, library=library, profile_path=profile_path
+        ) as submit:
+
+            def forward(*, out=None):
+                outputs = run._output_buffers(out)
+                submit(run._uploads(frozen=False), outputs)
+                return outputs[0] if len(outputs) == 1 else outputs
+
+            forward.plan = run.plan
+            yield forward
+
+    def __call__(self, *, out=None, library=None, profile_path=None):
+        outputs = self._output_buffers(out)
         firmware = self.firmware if profile_path is None else self.profile_firmware
         blackhole_worker.run(
             firmware, self.plan, self._uploads(), self._outputs, out=outputs, library=library, profile_path=profile_path
