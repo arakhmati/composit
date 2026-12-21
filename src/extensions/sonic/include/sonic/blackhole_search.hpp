@@ -103,6 +103,7 @@ struct Candidate {
     NormRun<Plan::cores> prep;
     int previous = -1;
     Estimate previous_initial;
+    std::array<Estimate, Plan::size> before_team{};
     for (int i = 0; i < Plan::size; ++i) {
       if (plan.skip[i]) continue;
       auto& a = plan.actions[i];
@@ -235,6 +236,7 @@ struct Candidate {
       // transpose only after selecting its direct planar consumer.
       if (RgbStem::pooled(plan, i) && RgbStem::planar_source(plan, i, a.workers) >= 0)
         plan.skip[a.args[0]] = true;
+      if (a.channel_teams > 1 && winner.replica_bytes) before_team[i] = initial;
       a.defer_stores = winner.defer_stores;
       a.stream = winner.stream;
       if (winner.replica_bytes) {
@@ -250,6 +252,18 @@ struct Candidate {
     select_stream_layout(plan);
     for (int i = 0; i < Plan::size; ++i) {
       if (plan.skip[i]) continue;
+      // Tiling is a graph-wide decision. Revisit the spatial cut
+      // only after all residual branches agree on the layout.
+      auto& a = plan.actions[i];
+      if (a.tiled_input && a.channel_teams > 1 && a.replica_bytes &&
+          plan.width(a.args[0]) == StreamLayout::max_pitch && plan.kernel(i).sh == 1 && plan.kernel(i).sw == 1) {
+        auto& op = operations[i];
+        const auto work = product_work(plan, i, a.workers);
+        const auto previous_trials = op.alternatives;
+        const auto added = try_channel_teams(op, before_team[i], plan, i, work, {}, rates);
+        op.alternatives = previous_trials + added;
+        a.defer_stores = op.defer_stores;
+      }
       if (const auto bytes = plan.actions[i].sampled_bytes) {
         // Compaction precedes the projection and has its own barrier.
         Estimate gather;
@@ -461,11 +475,17 @@ struct Search {
         const auto channels = plan.width(a.args[0]);
         const auto shift = (a.channel_teams > 1 || (a.replica_bytes && channels == 64)) &&
                            StreamLayout::shift_window(channels, image, plan.width(i) / a.channel_teams);
-        const auto pitch = shift ? channels * image.sw : StreamLayout::input_pitch(block.rows, channels, image.kh, image.kw);
+        const auto pitch = shift ? channels * image.sw : StreamLayout::input_pitch(block.rows, channels, image.kh, image.kw, a.tiled_input);
         if (shift) out << ",\"shift_window\":true";
         if (shift && a.replica_bytes && StreamLayout::vertical_window(channels, image.sw, image.dim(2), block.rows))
           out << ",\"vertical_window\":true,\"activation_slots\":1";
-        if (shift && !a.replica_bytes) out << ",\"activation_slots\":1,\"staged_filter\":true";
+        if (shift && a.replica_bytes && !a.tiled_input && !a.sampled_bytes &&
+            StreamLayout::vertical_window(channels, image.sw, image.dim(2), block.rows) &&
+            StreamLayout::halo_window(channels, image.dim(1), image.dim(2), plan.volumes[i] / plan.width(i),
+                                      block.rows, plan.width(i) / a.channel_teams))
+          out << ",\"halo_row_pixels\":8";
+        if (shift && !a.replica_bytes)
+          out << ",\"activation_slots\":1,\"staged_filter\":true,\"filter_slices_in_flight\":1";
         out << ",\"riscv_cores_per_worker\":5,\"buffer_slots\":2,\"activation_pitch\":" << pitch;
         out << ",\"noc_transaction_ids\":{\"activation\":[" << StreamLayout::lhs_id(0) << "," << StreamLayout::lhs_id(1)
             << "],\"filter\":[" << StreamLayout::rhs_id(0) << "," << StreamLayout::rhs_id(1)

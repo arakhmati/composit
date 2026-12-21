@@ -52,6 +52,8 @@ def test_blackhole_generated_tile_instructions(phases):
     last_pair = [0x420200C1] + [0x42888081] * 7 + [0x428200C1]
     rhs = [0x42088081] * 3 + [0x420200C1]
     assert words("bh_record_unpack") == [0x04000161] + pair + last_pair + rhs
+    halo = [0x42888081] * 6
+    assert words("bh_record_halo") == [0x040000F1] + halo + [0x42890081] + halo + [0x420200C1, 0x428200C1]
     assert words("bh_next_rhs_group") == [0x55200200]
     assert words("bh_reset_rhs_group") == [0x502C0000]
     assert words("bh_run_mop") == [0x01800000]

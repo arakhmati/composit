@@ -88,6 +88,30 @@ struct WindowTraffic {
   }
 };
 
+// Channel teams partition complete eight-pixel strips. At most two
+// distinct team sizes occur, including uneven splits of the grid.
+constexpr WindowTraffic halo_traffic(unsigned workers, unsigned teams, Count strips, unsigned block_rows) {
+  WindowTraffic total{0, 12ull * workers};  // Shared zeros initialized once per worker.
+  for (unsigned extra : {0u, 1u}) {
+    const unsigned size = workers / teams + extra;
+    const unsigned copies = extra ? workers % teams : teams - workers % teams;
+    if (!copies) continue;
+    Count first = 0;
+    for (unsigned rank = 0; rank < size; ++rank) {
+      const Count end = first + 8 * (strips / size + (rank < strips % size));
+      for (Count row = first; row < end; row += block_rows) {
+        const Count begin = row / 7, past = round_up_div(std::min(end, row + block_rows), 7);
+        // Each input row is fetched once, plus available top and bottom
+        // neighbors. Crossing an image boundary adds two zero rows.
+        total.pixels += copies * 7 * (past - begin + (begin % 7 != 0) + (past % 7 != 0));
+        total.padding += copies * 7 * (round_up_div(past, 7) - round_up_div(begin, 7) + past / 7 - begin / 7);
+      }
+      first = end;
+    }
+  }
+  return total;
+}
+
 constexpr WindowTraffic window_traffic(Count batch, Count height, Count width) {
   if (width % 8 == 0) {
     const Count reads = batch * (3 * height - 2) * (width + 2 * (width / 8 - 1));

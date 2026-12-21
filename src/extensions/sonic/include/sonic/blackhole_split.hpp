@@ -16,6 +16,8 @@ extern "C" void bh_split_init();
 // slices of one block can retain REPLAY and MOP setup. Use a zero-based
 // slice index and start again at zero after any other kernel or change
 // of strips or columns. Only the last slice may have fewer K tiles.
+// For a padded seven-pixel row, pitch[31:16] holds the one-based
+// starting column for REPLAY. Dense layouts leave these bits zero.
 extern "C" void bh_split_unpack(const float* lhs, const float* rhs, unsigned tiles, unsigned pitch,
                                 unsigned columns, unsigned depth, unsigned strips = 1, unsigned slice = 0);
 extern "C" void bh_split_math(unsigned tiles, unsigned columns, unsigned strips = 1, unsigned slice = 0);

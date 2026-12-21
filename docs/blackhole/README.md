@@ -521,7 +521,13 @@ The planner can reduce data movement and divide work across cores in several way
   preserve this layout when both branches and every consumer agree.
   A visible output, a view consumer, a spatial window or an incompatible
   team keeps row-contiguous NHWC. The selected operations expose
-  `output_tile` and `input_tile`. For a strided projection, each page
+  `output_tile` and `input_tile`. After this graph-wide decision the
+  planner scores spatial cuts again for tiled, stride-one projections
+  with 1,024 input channels. It keeps the same channel teams. A 64-row
+  block can unpack one eight-page panel while the next fills. For
+  2,048 contiguous input channels, eight pixels fit exactly in a 64 KiB
+  activation bank. One gather supplies the entire reduction.
+* For a strided projection, each page
   owner can gather a subset of sampled pixels into its unused second
   filter slot. This takes at least eight channel teams for tiled input.
   For a stride-two 1×1 projection with 256 contiguous channels, four
@@ -589,6 +595,15 @@ The planner can reduce data movement and divide work across cores in several way
   rows outside the block. Selection requires a private filter, at least
   two rows in a block and space for the two-row halo. The traffic
   model approximates the partial row at each cut as half a row.
+* For 7×7 images with 512 channels, one 16-channel filter panel and
+  complete strips, `halo_row_pixels: 8` indicates an internal padded
+  row. Adjacent rows share a zero pixel. BRISC initializes the zeros
+  while NCRISC gathers rows in a different order for each channel
+  team. A seven-entry REPLAY sequence advances the L1 address an
+  extra pixel at each seam, keeping the source registers dense.
+  The three horizontal taps share this window. The planner counts
+  complete rows, image boundaries and the vertical halo at each cut.
+  The logical tensor, reduction order and number of MMAs stay unchanged.
 * When a 512-channel stride-two layer has one spatial block per worker,
   the compiler can combine both activation banks into a single window.
   With `staged_filter` set, two 32-channel filter slices alternate in
@@ -596,6 +611,8 @@ The planner can reduce data movement and divide work across cores in several way
   once and needs no replica. `activation_slots` reports one for this
   schedule. The right tap can repair even positions as soon as the left
   reader releases them, while the center tap reads odd positions.
+  `filter_slices_in_flight` limits the filter stream to one outstanding
+  slice so its page requests leave room for the activation reads.
   Stores wait for the final filter slice to retire.
 * For a single LHS row, `broadcast_lhs` selects the hardware MVMUL
   broadcast mode. The worker unpacks a single row, packs one row and

@@ -66,7 +66,8 @@ bh_split_unpack:
     bh_lhs1
     bh_cfg 59, 64
     bh_cfg 112, 0x00100010
-    srli t3, a3, 4
+    slli t3, a3, 16          # Low half is the row pitch in FP32 words
+    srli t3, t3, 20
     sw t3, 452(t0)
     bh_cfg 57, 1024
     bh_cfg 86, 0x01000100
@@ -84,6 +85,8 @@ bh_split_unpack:
     add a4, a4, t6
     j .Lunpack_group         # Last slice ended with a short group
 .Lrecord_unpack:
+    srli a3, a3, 16          # High half selects the initial halo column
+    bnez a3, .Lrecord_halo
     bh_record_begin
     bh_record_unpack
     bh_record_end
@@ -141,6 +144,39 @@ bh_split_unpack:
     sw t3, 8(t2)
     sw t4, 28(t2)
     sw t4, 32(t2)
+    j .Lrun_unpack
+.Lrecord_halo:
+    bh_record_begin
+    bh_record_halo
+    bh_record_end
+    bh_mop_config
+    li t3, 0x04034010        # Publish one RHS panel [13,14)
+    sw t3, 8(t2)
+    li t3, 0x04038010        # Final LHS row [14,15)
+    sw t3, 12(t2)
+    li t3, 0x54600005        # Reset L1 and Src Z
+    sw t3, 16(t2)
+    # Every seven-row REPLAY crosses exactly one zero. Start at the
+    # first column and repeat until at most seven rows plus publish.
+    addi a3, a3, -1
+    slli a3, a3, 14
+    li t3, 0x04000000
+    add a3, a3, t3
+    addi t3, a3, (7 << 4)
+    sw t3, 20(t2)
+    slli t3, a6, 3
+    addi t3, t3, -2          # Reserve both the tail and the publish
+    li t4, 7
+    divu t5, t3, t4
+    remu t3, t3, t4
+    addi t5, t5, 1
+    sw t5, 4(t2)
+    addi t3, t3, 1
+    slli t3, t3, 4
+    add t3, t3, a3
+    sw t3, 28(t2)
+    sw t3, 32(t2)
+    li a4, 0
 .Lrun_unpack:
     bh_run_mop
     bh_reset_unpack_y

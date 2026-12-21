@@ -39,8 +39,8 @@ struct StreamLayout {
   static constexpr unsigned output_tiles = 208;
   static constexpr unsigned rows = 64, columns = 128, depth = 128;
   // A 64 KiB activation bank holds up to 128 rows of one K slice.
-  // Limit each row to one page, or 64 groups of 16 FP32 words in
-  // the unpacker's eight-bit stride field.
+  // Single-page rows allow up to sixteen pixels per bank. A full
+  // strip of two-page rows still fits if it is gathered as one run.
   static constexpr unsigned lhs_words = 16384, max_pitch = 1024;
 
   static constexpr bool fits(unsigned block_rows, unsigned row_words, unsigned kh, unsigned pitch) {
@@ -93,9 +93,26 @@ struct StreamLayout {
            (block_rows + 2 * width + 2) * channels <= 2 * (lhs_words + columns * depth);
   }
 
+  // A row of seven pixels has one shared zero at each horizontal seam.
+  // REPLAY can skip that slot for any initial column. Only use complete
+  // strips and a single RHS panel with its own private filter.
+  static constexpr bool halo_window(unsigned channels, unsigned height, unsigned width, unsigned pixels,
+                                    unsigned block_rows, unsigned block_columns) {
+    return channels == 512 && height == 7 && width == 7 && pixels % 8 == 0 &&
+           block_columns == 16 && block_rows <= 56;
+  }
+
   // Transfer a group of K slices together. Groups end on a reduction
   // boundary, except when one group covers the entire kernel.
-  static constexpr unsigned input_pitch(unsigned block_rows, unsigned channels, unsigned kh, unsigned kw) {
+  static constexpr unsigned input_pitch(unsigned block_rows, unsigned channels, unsigned kh, unsigned kw,
+                                        bool tiled = false) {
+    // Eight pages contain 64 rows of a tiled depth panel. Start the
+    // next panel while the unpacker consumes the preceding one.
+    if (tiled && block_rows == rows && channels == max_pitch) return depth;
+    // For a deep 1x1 contraction one 8x2048 strip fills the bank.
+    // Its row stride of 128 tiles fits the unpacker's eight-bit field.
+    if (kh == 1 && kw == 1 && channels == 2 * max_pitch && block_rows == 8)
+      return channels;
     const unsigned row_words = kw * channels, k = kh * row_words;
     const unsigned available = lhs_words / (block_rows * depth) * depth;
     const unsigned limit = available < max_pitch ? available : max_pitch;

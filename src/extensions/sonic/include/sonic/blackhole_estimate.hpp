@@ -377,7 +377,7 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
   }
   const bool shift = e.stream && window;
   const bool staged = shift && StreamLayout::staged_filter(p.width(a.args[0]), op.sw, geometry.columns);
-  const auto group = !e.stream ? 0 : shift ? channels : StreamLayout::input_pitch(geometry.rows, channels, op.kh, op.kw);
+  const auto group = !e.stream ? 0 : shift ? channels : StreamLayout::input_pitch(geometry.rows, channels, op.kh, op.kw, a.tiled_input);
   const bool reuse = e.stream && group == k && reads.input_rows;
   if (reuse) lhs = times(reads.input_rows, k * 4);
   const bool rgb = image && row_input && k == 147 && op.kh == 7 && op.kw == 7 && op.sh == 2 && op.sw == 2 &&
@@ -407,6 +407,12 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     }
     // ZEROACC, pack address, PACR pair, completion wait and loop control.
     zeroes = times(e.padding_tiles, 20);
+  } else if (shift && teams > 1 && !staged &&
+             StreamLayout::vertical_window(channels, op.sw, op.dim(2), geometry.rows) &&
+             StreamLayout::halo_window(channels, op.dim(1), op.dim(2), rows, geometry.rows, geometry.columns)) {
+    const auto traffic = blocking::halo_traffic(workers, teams, strips, geometry.rows);
+    lhs = times(traffic.pixels, channels * 4);
+    zeroes = times(traffic.padding, channels);
   } else if (shift) {
     // Center pixels are read once per valid kernel row. Each new
     // block may add a horizontal halo at both ends. Border pixels
@@ -571,14 +577,18 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
       // 8x128 page, plus at most one boundary fragment per block.
       const bool panel = dense && teams > 1 && k == StreamLayout::depth;
       // A full output panel with a resident filter can gather a dense
-      // contraction directly. An 8x128 page needs a single read and
-      // each new block may add one split boundary.
-      const bool contraction = dense && replicated && group == k && k > n &&
-                               n == StreamLayout::columns && k % StreamLayout::depth == 0;
-      const auto commands = contraction ? plus(times(gathers, k / StreamLayout::depth), loads)
+      // contraction directly. This also applies to a two-page 1x1
+      // input when all eight rows fit in the activation bank.
+      const bool contraction = dense && group == k && k % StreamLayout::depth == 0 &&
+          ((replicated && k > n && n == StreamLayout::columns) || (teams > 1 && k == 2 * StreamLayout::max_pitch));
+      // A tiled contraction reads whole 8x128 pages without scalar
+      // row gathers, including when the activation spans many panels.
+      const bool tiled = dense && a.tiled_input && teams > 1;
+      const auto commands = tiled ? times(gathers, k / StreamLayout::depth)
+                                  : contraction ? plus(times(gathers, k / StreamLayout::depth), loads)
                                   : panel ? plus(gathers, loads)
                                   : pages && p.actions[a.args[0]].address % p.stripe ? times(loads, 2) : loads;
-      const auto input = plus(pages || panel || contraction ? 0 : transfer, a.consume_words ? 0 : times(commands, address_cost));
+      const auto input = plus(pages || panel || contraction || tiled ? 0 : transfer, a.consume_words ? 0 : times(commands, address_cost));
       // Stream setup and normalization counts already include issue
       // costs. The serial panel kernel's packing loop is absent.
       const auto math = plus(split.cycles, words);
@@ -707,6 +717,9 @@ constexpr unsigned try_channel_teams(Estimate& winner, const Estimate& initial, 
     if (wide && !shift) continue;
     const unsigned limit = (shift ? 288 : 256) * 1024;
     const unsigned teams = n / width, bytes = k * width * 4;
+    // A second pass may adjust block height without changing the
+    // channel assignment that fixed the residual layout.
+    if (a.tiled_input && teams != a.channel_teams) continue;
     // When even a full replica fits, require lower total filter plus
     // activation traffic before trying additional spatial readers.
     if (k == StreamLayout::depth && Count(k) * n * sizeof(float) <= 256 * 1024 &&
@@ -722,6 +735,10 @@ constexpr unsigned try_channel_teams(Estimate& winner, const Estimate& initial, 
     for (unsigned b : {4u, 7u, 8u, 5u}) {
       const auto rows = blocking::team_block(p, i, b, teams).rows;
       if (rows > 8 && rows / 16 >= peak_rows) continue;
+      // Two-page pointwise rows fit in one bank at a strip per
+      // block. Larger blocks force two separate gathers per pixel.
+      if (op.kh == 1 && op.kw == 1 && op.sh == 1 && op.sw == 1 && !op.ph && !op.pw &&
+          k == 2 * StreamLayout::max_pitch && rows > 8) continue;
       // Keep at most eight input pages in a strided 1x1 gather.
       // Shorter bursts let the other bank start unpacking earlier.
       if (op.kh == 1 && op.kw == 1 && op.sw == 2 && k == 2 * StreamLayout::depth && rows > 32)

@@ -89,6 +89,7 @@ def test_filter_teams_replace_local_window(tmp_path, channels, width, teams, str
     assert op["shift_window"] and op["activation_pitch"] == channels * stride
     if channels == 512 and stride == 2:
         assert op["staged_filter"] and "filter_replica_bytes" not in op
+        assert op["filter_slices_in_flight"] == 1
         assert op["activation_slots"] == 1
         assert op["block"] == [56, 32, 128]
     else:
@@ -101,6 +102,7 @@ def test_filter_teams_replace_local_window(tmp_path, channels, width, teams, str
         assert (op["block"][0] + 2 * width + 2) * channels <= 65536
     else:
         assert not op.get("vertical_window")
+    assert op.get("halo_row_pixels") == (8 if stride == 1 and width == 7 else None)
     assert op["patch_cache_bytes"] == 0
     assert op["mma"] == width * width * channels * channels * 9 // 256
     if os.getenv("COMPOSIT_BLACKHOLE_X32_SIMULATOR"):
@@ -132,9 +134,10 @@ def test_deep_projection_reads_whole_pages(tmp_path):
     run = mosaic.compile(y + cnp.asarray(extra), output_path=tmp_path, backend="sonic", target="galaxy", autotune=True)
     (op,) = (o for o in run.plan["performance"]["operations"] if o.get("conv_norm"))
     assert op["channel_teams"] == 16
-    assert op["block"] == [16, 32, 128]
+    assert op["block"] == [8, 32, 128]
     assert op["filter_replica_bytes"] == 256 * 1024
-    assert op["activation_pitch"] == 1024
+    assert op["activation_pitch"] == 2048
+    assert op["block"][0] * op["activation_pitch"] * 4 == 64 * 1024
     assert op["mma"] == 49 * 32 * 128
     if os.getenv("COMPOSIT_BLACKHOLE_X32_SIMULATOR"):
         product = data @ weight.reshape(512, 2048).T

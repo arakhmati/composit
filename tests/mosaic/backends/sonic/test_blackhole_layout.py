@@ -15,7 +15,9 @@ from composit.nn.layers import batch_norm
     not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),
     reason="requires the RISC-V C++26 cross-compiler",
 )
-@pytest.mark.parametrize("side,depth,stride,channels", [(14, 256, 1, 256), (14, 256, 2, 2048), (28, 128, 1, 128)])
+@pytest.mark.parametrize(
+    "side,depth,stride,channels", [(14, 256, 1, 256), (14, 256, 1, 512), (14, 256, 2, 2048), (28, 128, 1, 128)]
+)
 def test_depth_tiled_stream_handoff(tmp_path, side, depth, stride, channels):
     rng = np.random.default_rng(564)
 
@@ -38,13 +40,26 @@ def test_depth_tiled_stream_handoff(tmp_path, side, depth, stride, channels):
     run = mosaic.compile(q + cnp.asarray(extra), output_path=tmp_path, backend="sonic", target="galaxy", autotune=True)
     plan = run.plan["performance"]
     first, second = (op for op in plan["operations"] if op["method"] == "convolution")
-    assert tuple(first["output_tile"]) == tuple(second["input_tile"]) == (8, 128)
+    if channels == 512:
+        # The larger output shifts the intermediate by half a page in
+        # this two-layer graph. Retain NHWC and the original spatial cut.
+        assert "output_tile" not in first and "input_tile" not in second
+        assert second["block"] == [16, 64, 128]
+        assert second["activation_pitch"] == 1024
+    else:
+        assert tuple(first["output_tile"]) == tuple(second["input_tile"]) == (8, 128)
     assert "input_tile" not in first and "output_tile" not in second
     if depth == 128:
         # A complete filter fits, but four depth-panel replicas across
         # disjoint teams reduce aggregate shared SRAM traffic.
         assert first["channel_teams"] == 4
         assert first["filter_replica_bytes"] == a.nbytes // 4
+    if depth == 256 and stride == 1 and channels == 256:
+        # Start unpacking the first 8-page depth panel while the
+        # next panel fills in the second activation bank.
+        assert second["block"] == [64, 64, 128]
+        assert second["activation_pitch"] == 128
+        assert second["channel_teams"] == channels // 64
     if stride == 2:
         assert second["sampled_input_bytes"] == 8 * 7 * 7 * 1024 * 4
         local = max(second["compute_cycles"], second["dram_cycles"], second["noc_cycles"])
