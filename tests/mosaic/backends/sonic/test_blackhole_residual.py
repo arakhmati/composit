@@ -91,6 +91,8 @@ def test_local_residual_page_tail(tmp_path):
     ops = run.plan["performance"]["operations"]
     (op,) = (op for op in ops if op.get("residual_relu"))
     assert op["local_residual"] and op["sfpu"]
+    # The next operation has no preload barrier to release this output.
+    assert op["sync_events"] == 4
     assert op["workers"] == op["grid_workers"] == 120
     assert op["dram_read_bytes"] == op["dram_write_bytes"] == op["noc_bytes"] == 0
     assert ".equ SONIC_RESIDUAL_LOCAL, 1" in run.assembly_path.read_text()

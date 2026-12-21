@@ -77,6 +77,24 @@ struct Graph {
     return nodes[conv < 0 ? i : conv];
   }
 
+  // Local residuals read and write only this worker's pages. The next
+  // preload also writes only its owner's pages, even when it reuses an
+  // operand slot. Its mandatory barrier can release both operations.
+  // Keep the boundary eligible for issuing tagged prefetches.
+  constexpr bool barrier_after(int i) const {
+    if (actions[i].defer_barrier) return false;
+    if (!actions[i].local_residual || stages != 1 || collective) return true;
+    int next = i + 1;
+    while (next < size && skip[next]) ++next;
+    if (next == size || actions[next].split) return true;
+    for (int arg : actions[next].args) {
+      if (arg < 0) continue;
+      const auto& input = actions[root(arg)];
+      if (input.preload && input.load_before == next && (input.readers & 1u)) return false;
+    }
+    return true;
+  }
+
   // NCHW -> NHWC interleaves C planes, the reverse interleaves H*W
   // planes. Bound the number of source strips to fit a small L1 tile.
   constexpr unsigned interleave(int i) const {

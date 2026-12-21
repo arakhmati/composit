@@ -11,11 +11,12 @@ import composit as cnp
 import mosaic
 from composit.nn.layers import batch_norm
 
-
-@pytest.mark.skipif(
+pytestmark = pytest.mark.skipif(
     not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),
     reason="requires the RISC-V C++26 cross-compiler",
 )
+
+
 def test_stream_worker_lifetime(tmp_path):
     rng = np.random.default_rng(737)
 
@@ -50,6 +51,41 @@ def test_stream_worker_lifetime(tmp_path):
     if os.getenv("TT_METAL_SIMULATOR"):
         expected = compile_graph("reference", False)()
         profile = tmp_path / "profile.json"
+        for actual in (run(), run(profile_path=profile)):
+            np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+        assert json.loads(profile.read_text())["totals"]["mma"] == run.plan["performance"]["mma"]
+
+
+def test_local_residual_preload_barrier(tmp_path):
+    rng = np.random.default_rng(738)
+
+    def tensor(*shape):
+        return cnp.asarray(rng.standard_normal(shape, dtype=np.float32))
+
+    def layer(x):
+        projected = cnp.nn.convolution(x, tensor(64, 1, 1, 64), channels_last=True)
+        variance = cnp.asarray(rng.random(64, dtype=np.float32))
+        return batch_norm(projected, tensor(64), variance, tensor(64), tensor(64))
+
+    # Two complete rounds of pages plus 192 words on the first worker.
+    x = cnp.nn.relu(layer(tensor(1, 63, 61, 64)))
+    hidden = cnp.nn.relu(x + layer(x))
+    z = layer(hidden)
+    options = dict(backend="sonic", target="blackhole")
+    run = mosaic.compile(z + z, output_path=tmp_path / "persistent", autotune=True, **options)
+    source = run.assembly_path.with_suffix(".cpp").read_text()
+    (residual,) = (op for op in run.plan["performance"]["operations"] if op.get("local_residual"))
+    assert residual["sync_events"] == 0
+    before, after = source.split("work.element.residual_local(")
+    assert "io.invalidate();" not in before[before.index("work.stream.launch();") :]
+    release = after[: after.index("work.stream.run(")]
+    assert "io.preload(" in release or "io.wait_preload(" in release
+    assert release.count("state.grid.barrier();") == 1
+    assert "io.invalidate();" not in release
+    if os.getenv("TT_METAL_SIMULATOR"):
+        reference = mosaic.compile(z + z, output_path=tmp_path / "plain", autotune=False, **options)
+        expected = reference()
+        profile = tmp_path / "persistent.json"
         for actual in (run(), run(profile_path=profile)):
             np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
         assert json.loads(profile.read_text())["totals"]["mma"] == run.plan["performance"]["mma"]

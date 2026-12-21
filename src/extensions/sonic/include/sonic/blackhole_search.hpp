@@ -116,7 +116,7 @@ struct Candidate {
       const unsigned cached = preload(initial, i, loaded);
       if (!a.local_residual) initial.access(plan, i, plan.volumes[i] * 4, true);
       const unsigned levels = firmware::barrier_levels(grid);
-      initial.sync_events = 2 * levels * (1 - a.defer_barrier + cached + (t.commands != 0));
+      initial.sync_events = 2 * levels * (plan.barrier_after(i) + cached + (t.commands != 0));
       // GroupNorm preserves the four-way reduction order for FP32 sums.
       if (a.groups) initial.sync_events += 8 * ((std::bit_width(3 * (grid - 1) + 1) - 1) / 2);
       auto& winner = operations[i];

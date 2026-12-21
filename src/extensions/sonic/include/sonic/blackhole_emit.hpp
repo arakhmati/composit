@@ -206,7 +206,8 @@ class Emitter {
       if (task.norm_first) code << "}\n";
       return;
     }
-    code << "io.invalidate();\n";
+    // Streams and local residuals bypass the scalar read cache.
+    if (!task.stream && !task.local_residual) code << "io.invalidate();\n";
     if (RgbStem::pooled(Plan, i)) {
       scratch.insert("StemPool stem_pool");
       if constexpr (streaming) code << "stem_active() = 1;\n";
@@ -557,7 +558,7 @@ class Emitter {
         if (!i || !RgbStem::pooled(Plan, i - 1)) command(i);
         if (actions[i].replica_bytes) code << "io.local_rhs=nullptr;\n";
         if (subset) code << "}\n";
-        if (Plan.workers[stage] > 1 && !actions[i].defer_barrier && !RgbStem::pooled(Plan, i)) code << "state.grid.barrier();\n";
+        if (Plan.workers[stage] > 1 && Plan.barrier_after(i) && !RgbStem::pooled(Plan, i)) code << "state.grid.barrier();\n";
       }
       if (running) code << "harts::stop();\n";
       const bool send = stage + 1 < Plan.stages && crossing(stage, true);
