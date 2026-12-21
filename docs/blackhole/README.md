@@ -614,7 +614,12 @@ The planner can reduce data movement and divide work across cores in several way
   concurrently. TRISC2 checks that a previous store has finished before
   overwriting its result slot. BRISC drains both output IDs before
   returning. Hardware semaphores protect the destination registers.
-  Each 128-word depth slice runs one call per TRISC for the entire block.
+  TRISC1 and TRISC2 each run one call per 128-word depth slice.
+  With a local filter and at most 64 output columns, TRISC0 can
+  unpack several slices in one call. It stops at the end of the
+  contiguous activation group or the end of K, whichever comes first.
+  Tiled inputs require separate calls because the row layout changes
+  at each slice boundary.
   The [matrix kernel](../../src/extensions/sonic/include/sonic/blackhole_split.inc)
   records REPLAY sequences on the first slice. Nested hardware loops
   (MOP) reuse them on later slices, including a shorter final slice.
