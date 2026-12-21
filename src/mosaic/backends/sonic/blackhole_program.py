@@ -57,7 +57,20 @@ def _output_ranges(library, i, stages, size):
 
 
 def _lower(
-    graph, outputs, frozen, path, chips, reuse, fuse, limit, autotune, performance_model, rejected, fidelity_phases
+    graph,
+    outputs,
+    frozen,
+    path,
+    chips,
+    reuse,
+    fuse,
+    limit,
+    autotune,
+    performance_model,
+    rejected,
+    fidelity_phases,
+    *,
+    resident=False,
 ):
     table, _, _, inputs, weights, order = program.expressions(graph, outputs, frozen)
     source = f"""
@@ -75,7 +88,7 @@ namespace {{
 using Base = sonic::blackhole::Graph<model, {chips}, {int(reuse)}, {limit}ULL>;
 struct Graph : Base {{ using Base::Base; }};
 using Search = sonic::blackhole::Search<Graph, {cpp_rates(performance_model, fidelity_phases)},
-                                        {int(autotune)}, {rejected}u>;
+                                        {int(autotune)}, {rejected}u, {int(resident)}>;
 constexpr auto& plan = Search::scheduled;
 }}
 extern "C" unsigned sonic_next_search() {{ return Search::next_search(); }}
@@ -200,7 +213,20 @@ def compile_program(
 
 class BlackholeProgram:
     def __init__(
-        self, graph, outputs, frozen, path, limit, reuse, fuse, chips, autotune, performance_model, fidelity_phases=4
+        self,
+        graph,
+        outputs,
+        frozen,
+        path,
+        limit,
+        reuse,
+        fuse,
+        chips,
+        autotune,
+        performance_model,
+        fidelity_phases=4,
+        *,
+        resident=False,
     ):
         self._fidelity_phases = fidelity_phases
         self._limits = _embedding_limits(graph)
@@ -221,6 +247,7 @@ class BlackholeProgram:
                 performance_model,
                 rejected,
                 fidelity_phases,
+                resident=resident,
             )
             try:
                 self.firmware, self._layout = self._build(False)

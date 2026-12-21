@@ -231,7 +231,7 @@ struct Candidate {
   }
 };
 
-template <class Plan, Rates rates, bool Tune, unsigned Rejected = 0>
+template <class Plan, Rates rates, bool Tune, unsigned Rejected = 0, bool Resident = false>
 struct Search {
   // Placement, operand traffic and scoring are independent constant expressions.
   // Each gets the compiler's normal evaluation budget. Keep alternatives
