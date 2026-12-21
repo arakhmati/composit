@@ -207,6 +207,10 @@ struct Candidate {
           trials += try_channel_teams(winner, initial, plan, i, choices.teams[0].work, t, rates);
         winner.alternatives = trials;
       }
+      // The input's DRAM range has graph lifetime. Drop the private
+      // transpose only after selecting its direct planar consumer.
+      if (RgbStem::pooled(plan, i) && RgbStem::planar_source(plan, i, a.workers) >= 0)
+        plan.skip[a.args[0]] = true;
       a.defer_stores = winner.defer_stores;
       a.stream = winner.stream;
       if (winner.replica_bytes) {
@@ -474,6 +478,8 @@ struct Search {
         out << ",\"block\":[" << b.rows << "," << b.columns << "," << b.depth << "]";
         if (RgbStem::selected(plan, i)) {
           const bool pooled = RgbStem::pooled(plan, i);
+          if (pooled && RgbStem::planar_source(plan, i, a.workers) >= 0)
+            out << ",\"fused_interleave_index\":" << a.args[0];
           if (pooled)
             out << ",\"fused_pool_index\":" << i + 1 << ",\"gather_harts\":2,\"stem_multicast_bytes\":"
                 << RgbStem::multicast_bytes << ",\"pool_halo_bytes\":"

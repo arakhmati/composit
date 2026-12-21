@@ -213,7 +213,8 @@ class Emitter {
       if constexpr (streaming) code << "stem_active() = 1;\n";
       code << "work.stem_pool.run(io,";
       for (int j = 2; j < 6; ++j) code << address(task.args[j]) << ",";
-      code << a << "," << b << "," << address(i + 1) << "," << shape[0]
+      const int source = RgbStem::planar_source(Plan, i, task.workers);
+      code << (source < 0 ? a : address(source)) << "," << b << "," << address(i + 1) << "," << shape[0]
            << ",index," << task.workers << ",state.grid);\n";
       return;
     }

@@ -24,11 +24,15 @@ struct alignas(64) StemPool {
   static constexpr unsigned pitch = RgbStem::pooled_pitch;
   static constexpr unsigned load_id = 6;
   static constexpr unsigned store_id(unsigned slot) { return 6 + slot; }
-  alignas(64) float image[lines + 1][line_words];  // Last line is entirely padding.
+  alignas(64) float image[(lines + 1) * line_words];  // Last line is entirely padding.
   alignas(64) float filter[4 * pitch * 16], params[4 * channels];
   alignas(64) float input[2][pixels * pitch];
   alignas(64) float sums[rows][stride];
+  static constexpr unsigned side = RgbStem::max_width;
+  static constexpr unsigned plane = (lines + 1) * side + 32;
+  static_assert(3 * plane <= (lines + 1) * line_words);
   unsigned start, count;
+  bool planar;
 
   struct Signal {
     volatile unsigned value;
@@ -53,9 +57,22 @@ struct alignas(64) StemPool {
     }
   }
 
+  // Assemble the same [ky, kx, RGB] reduction order from three planes.
+  // Consecutive patches overlap by five columns, exactly as in NHWC.
+  [[gnu::noinline, gnu::optimize("O3")]]
+  static void expand_planes(float* __restrict out, const float* __restrict source) {
+#pragma GCC unroll 7
+    for (unsigned j = 0; j < 7; ++j) {
+#pragma GCC unroll 21
+      for (unsigned c = 0; c < 21; ++c)
+        out[j * pitch + c] = source[(c % 3) * plane + j * 2 + c / 3];
+    }
+  }
+
   // BRISC and NCRISC each fill half of a 56-pixel panel while the
   // TRISCs consume the previous one. Mask y within each image even
   // when the worker's flat range crosses a batch boundary.
+  template <bool Planar>
   void gather(unsigned half) {
     for (unsigned panel = 0; panel < 2 * count; ++panel) {
       if (panel >= 2) released.wait(panel - 1);
@@ -64,9 +81,28 @@ struct alignas(64) StemPool {
       auto* data = input[panel & 1] + half * (pixels / 2) * pitch;
       for (unsigned dy = 0; dy < 7; ++dy) {
         const unsigned line = 2 * y + dy - 3 < RgbStem::max_width ? 2 * row + dy : lines;
-        const auto* source = image[line] + 16 - 3 * 3 + 6 * x;
-        for (unsigned j = 0; j < pixels / 2; j += 7)
-          expand(data + j * pitch + dy * 21, source + j * 6);
+        if constexpr (Planar) {
+          const auto* source = image + line * side + 16 - 3 + 2 * x;
+          auto* dest = data + dy * 21;
+          for (unsigned j = 0; j < pixels / 2; j += 7)
+            expand_planes(dest + j * pitch, source + j * 2);
+          // The planes have contiguous rows. Remove the previous/next
+          // row's pixels from the two leftmost and one rightmost patch.
+          if (x == 0) {
+#pragma GCC unroll 9
+            for (unsigned c = 0; c < 9; ++c) dest[c] = 0;
+#pragma GCC unroll 3
+            for (unsigned c = 0; c < 3; ++c) dest[pitch + c] = 0;
+          }
+          if (x + pixels / 2 == width) {
+#pragma GCC unroll 6
+            for (unsigned c = 15; c < 21; ++c) dest[(pixels / 2 - 1) * pitch + c] = 0;
+          }
+        } else {
+          const auto* source = image + line * line_words + 16 - 3 * 3 + 6 * x;
+          for (unsigned j = 0; j < pixels / 2; j += 7)
+            expand(data + j * pitch + dy * 21, source + j * 6);
+        }
       }
       ready[half].publish(panel + 1);
     }
@@ -113,7 +149,7 @@ struct alignas(64) StemPool {
     if (role == 0) compute<0>();
     if (role == 1) compute<1>();
     if (role == 2) compute<2>();
-    if (role == 3) gather(1);
+    if (role == 3) planar ? gather<true>(1) : gather<false>(1);
     finished[role].publish(1);
     for (;;) harts::pause();
   }
@@ -162,7 +198,9 @@ struct alignas(64) StemPool {
     const auto [first, end] = split(index);
     start = first;
     count = end - first;
-    // Up to 19 two-page rows plus four four-page panels and
+    // Each planar band splits at most once at an image boundary and
+    // once per piece at a bank boundary. The interleaved case has
+    // up to 19 two-page rows. Those plus four four-page panels and
     // four two-page vectors fit the eight-bit transaction counter.
     static_assert(2 * lines + 4 * 4 + 4 * 2 < 256);
     struct AddressSpace {
@@ -171,13 +209,52 @@ struct alignas(64) StemPool {
     } space{io.arena, workers, ((1u << 24) + workers - 1) / workers};
     SramPort<AddressSpace> port(space, 0);
     port.select(load_id);
-    for (unsigned i = 0; i < 2 * count + 5; ++i) {
-      const unsigned row = 2 * first + i - 3;
-      if (row >= batch * RgbStem::max_width) continue;
-      float* data = image[i];
-      port.read(source + row * RgbStem::max_width * 12, data + 16, RgbStem::max_width * 12);
+    planar = source < DeviceIO::sram_base;
+    if (planar) {
+      // Each worker reads only its two input rows per output row.
+      // Neighbor halos are available once the weight broadcast drains.
+      auto* cmd = port.cmd;
+      cmd[5] = port.tile;
+      cmd[7] = 0x2090;
+      for (unsigned c = 0; c < 3; ++c) {
+        auto* dest = image + c * plane + 16;
+        const unsigned end_row = 2 * end;
+        for (unsigned row = 2 * first; row < end_row;) {
+          const unsigned left = side - row % side;
+          const unsigned n = end_row - row < left ? end_row - row : left;
+          const unsigned channel = row / side * 3 + c;
+          const unsigned offset = (channel * side + row % side) * side;
+          DeviceIO::dram<false>(source + 4 * offset, dest + (row - 2 * first + 3) * side,
+              n * side * 4, channel & 1, noc::max_transfer,
+              [&](unsigned target, unsigned address, float* ptr, unsigned size) {
+                cmd[0] = address;
+                cmd[2] = target;
+                cmd[3] = reinterpret_cast<__UINTPTR_TYPE__>(ptr);
+                cmd[8] = size;
+                cmd[16] = 1;
+                while (cmd[16]) {}
+              });
+          row += n;
+        }
+        // Guard the overreads of the three edge patches, including
+        // those on the all-zero padding row. Halos arrive afterward.
+        auto* first_pixel = dest + (first % width ? 0 : 3) * side;
+        auto* past = dest + (2 * count + 3 + (end % width ? 2 : 0)) * side;
+        for (int j = 0; j < 3; ++j) first_pixel[-1 - j] = past[j] = 0;
 #pragma GCC unroll 16
-      for (unsigned j = 0; j < 16; ++j) data[j] = data[line_words - 16 + j] = 0;
+        for (unsigned j = 0; j < side + 6; ++j) dest[lines * side + j - 3] = 0;
+      }
+    } else {
+      for (unsigned i = 0; i < 2 * count + 5; ++i) {
+        const unsigned row = 2 * first + i - 3;
+        if (row >= batch * RgbStem::max_width) continue;
+        float* data = image + i * line_words;
+        port.read(source + row * RgbStem::max_width * 12, data + 16, RgbStem::max_width * 12);
+#pragma GCC unroll 16
+        for (unsigned j = 0; j < 16; ++j) data[j] = data[line_words - 16 + j] = 0;
+      }
+#pragma GCC unroll 16
+      for (unsigned j = 0; j < line_words; ++j) image[lines * line_words + j] = 0;
     }
     // Only the top tile in each physical column loads weights and
     // normalization parameters. Read the panels directly to the
@@ -196,8 +273,6 @@ struct alignas(64) StemPool {
       port.read(bias, params + 3 * channels, channels * 4);
     }
     port.select(0);
-#pragma GCC unroll 16
-    for (float& x : image[lines]) x = 0;
     for (auto& bank : input)
       for (unsigned r = 0; r < pixels; ++r)
 #pragma GCC unroll 16
@@ -211,9 +286,25 @@ struct alignas(64) StemPool {
     port.wait(load_id);
     if (sender && index + 1 < workers) broadcast(index, workers);
     grid.barrier();
+    if (planar) {
+      // Stride two consumes three preceding and two following lines.
+      // A cut exactly between images needs no halo in either direction.
+      for (unsigned c = 0; c < 3; ++c) {
+        auto* dest = image + c * plane + 16;
+        if (first % width) {
+          const auto previous = split(index - 1);
+          noc::transfer<false>(grid::tile(index - 1), reinterpret_cast<__UINTPTR_TYPE__>(dest),
+              reinterpret_cast<__UINTPTR_TYPE__>(dest + 2 * (previous.last - previous.first) * side), 3 * side * 4);
+        }
+        if (end % width) {
+          noc::transfer<false>(grid::tile(index + 1), reinterpret_cast<__UINTPTR_TYPE__>(dest + (2 * count + 3) * side),
+              reinterpret_cast<__UINTPTR_TYPE__>(dest + 3 * side), 2 * side * 4);
+        }
+      }
+    }
     bh_split_init();
     harts::start();
-    gather(0);
+    planar ? gather<true>(0) : gather<false>(0);
     for (auto& signal : finished) signal.wait(1);
     harts::stop();
     io.mma(count * 2 * strips * 40);

@@ -251,11 +251,23 @@ constexpr void stem_cost(Estimate& e, const auto& p, int i, const ProductWork& w
     e.local_bytes -= bytes - bytes / workers;
     const Count rows = op.dim(0) * oh;
     const Count peak = round_up_div(rows, workers);
-    const Count lines = 2 * rows + 5 * (workers - 1);
+    if (const int src = RgbStem::planar_source(p, i, workers); src >= 0) {
+      // Read the image once. Alternate complete planes between DRAM
+      // ports, and exchange five halo rows only at interior cuts.
+      e.access(p, src, p.volumes[src] * 4);
+      const Count plane = h * w * sizeof(float);
+      for (unsigned c = 1; c < op.dim(0) * 3; c += 2) {
+        const auto begin = p.actions[src].address + c * plane;
+        for (unsigned b = 0; b < 8; ++b)
+          e.port1[b] += Estimate::bank_prefix(begin + plane, b) - Estimate::bank_prefix(begin, b);
+      }
+      for (unsigned j = 1; j < workers; ++j)
+        if (RgbStem::range(rows, j, workers).first % oh) e.local_bytes += 5 * w * 12;
+    } else e.local_bytes += (2 * rows + 5 * (workers - 1)) * w * 12;
     // The asynchronous port uses NoC even for pages owned by the
     // local worker. Only column leaders read the original parameters.
     const auto senders = round_up_div(workers, 10);
-    e.local_bytes += lines * w * 12 + senders * (147 + 4) * 64 * sizeof(float);
+    e.local_bytes += senders * (147 + 4) * 64 * sizeof(float);
     e.local_bytes += (workers - senders) * RgbStem::multicast_bytes;
     e.sync_events += 2 * firmware::barrier_levels(workers);
     e.max_mma_per_core = peak * (ow / 8) * 40;

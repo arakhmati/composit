@@ -54,7 +54,8 @@ def test_rgb_stem_ring(tmp_path):
     not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),
     reason="requires the RISC-V C++26 cross-compiler",
 )
-def test_rgb_stem_pool_halos(tmp_path):
+@pytest.mark.parametrize("planar", [True, False], ids=["nchw", "nhwc"])
+def test_rgb_stem_pool_halos(tmp_path, planar):
     rng = np.random.default_rng(5521)
 
     def tensor(*shape):
@@ -62,7 +63,7 @@ def test_rgb_stem_pool_halos(tmp_path):
 
     # At batch 3 some worker cuts cross image boundaries. Make every
     # channel of the first and last image distinct to catch stale halos.
-    image = tensor(3, 224, 224, 3)
+    image = cnp.transpose(tensor(3, 3, 224, 224), (0, 2, 3, 1)) if planar else tensor(3, 224, 224, 3)
     conv = cnp.nn.convolution(image, tensor(64, 7, 7, 3), strides=(2, 2), padding=(3, 3), channels_last=True)
     variance = cnp.asarray(rng.random(64, dtype=np.float32))
     activation = cnp.nn.relu(batch_norm(conv, tensor(64), variance, tensor(64), tensor(64)))
@@ -77,6 +78,10 @@ def test_rgb_stem_pool_halos(tmp_path):
     (stem,) = (op for op in perf["operations"] if op.get("rgb_stem"))
     (pool,) = (op for op in perf["operations"] if op.get("pool_strip_pixels"))
     assert stem["fused_pool_index"] == pool["index"]
+    assert ("fused_interleave_index" in stem) == planar
+    if planar:
+        assert "work.element.interleave<3,50176>" not in run.assembly_path.with_suffix(".cpp").read_text()
+        assert all(op["index"] != stem["fused_interleave_index"] for op in perf["operations"])
     assert stem["pool_halo_bytes"] == 113 * 64 * 4
     assert stem["stem_multicast_bytes"] == stem["resident_filter_bytes"] + stem["resident_norm_bytes"]
     assert stem["patch_cache_bytes"] == 20 * (224 * 3 + 32) * 4
@@ -96,3 +101,4 @@ def test_rgb_stem_pool_halos(tmp_path):
         totals = json.loads(profile.read_text())["totals"]
         for key in ("mma", "dram_read_bytes", "dram_write_bytes"):
             assert totals[key] == perf[key]
+        assert totals["dram_read_bytes_per_bank"] == list(perf["dram_read_bytes_per_bank"])

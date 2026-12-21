@@ -59,6 +59,21 @@ struct RgbStem {
     return selected(plan, i) && pairable(plan, i, plan.actions[i].workers);
   }
 
+  // Called only for a paired stem. Read a private NCHW transpose
+  // directly from the immutable DRAM input range. Two output rows per
+  // worker guarantee its preceding neighbor can supply all three halo rows.
+  static constexpr int planar_source(const auto& plan, int i, unsigned workers) {
+    const int transpose = plan.actions[i].args[0];
+    if (plan.interleave(transpose) != 3 || !plan.private_result(transpose) ||
+        plan.slots[transpose].last_use != unsigned(i) || plan.nodes[transpose].axes.begin()[3] != 1 ||
+        plan.nodes[i].dim(0) * stem_width < workers * 2) return -1;
+    const int source = plan.actions[transpose].args[0];
+    const auto& a = plan.actions[source];
+    if (plan.nodes[source].kind != decltype(plan.nodes[source].kind)::Input ||
+        a.preload || a.address >= plan.local || a.address % 64) return -1;
+    return source;
+  }
+
   static constexpr auto range(unsigned count, unsigned index, unsigned workers) {
     return BlockedProduct<96, 64, 128>::split(count, index, workers);
   }
