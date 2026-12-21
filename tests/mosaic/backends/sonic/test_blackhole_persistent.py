@@ -114,7 +114,9 @@ def test_residual_prefetches_pinned_filter(tmp_path):
     x = cnp.asarray(data)
     hidden = cnp.nn.relu(project(x, 256, 1024) + project(x, 256, 1024))
     y = project(hidden, 1024, 256)
-    run = mosaic.compile(y + y, backend="sonic", target="blackhole", output_path=tmp_path, autotune=True, constants=frozen)
+    run = mosaic.compile(
+        y + y, backend="sonic", target="blackhole", output_path=tmp_path, autotune=True, constants=frozen
+    )
     assert not any("prefetch_filter_for" in op for op in run.plan["performance"]["operations"])
     resident = run._resident
     operations = resident.plan["performance"]["operations"]
