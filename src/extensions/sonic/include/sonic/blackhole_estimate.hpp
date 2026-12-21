@@ -722,6 +722,14 @@ constexpr unsigned try_channel_teams(Estimate& winner, const Estimate& initial, 
     for (unsigned b : {4u, 7u, 8u, 5u}) {
       const auto rows = blocking::team_block(p, i, b, teams).rows;
       if (rows > 8 && rows / 16 >= peak_rows) continue;
+      // Keep at most eight input pages in a strided 1x1 gather.
+      // Shorter bursts let the other bank start unpacking earlier.
+      if (op.kh == 1 && op.kw == 1 && op.sw == 2 && k == 2 * StreamLayout::depth && rows > 32)
+        continue;
+      // In a stride-two window the first tap also fetches the center.
+      // Bound that burst to two strips to overlap the following taps.
+      // Deep staged filters still require one complete block per worker.
+      if (shift && op.sw == 2 && !staged && channels <= 256 && rows > 16) continue;
       if (!StreamLayout::fits(rows, op.kw * channels, op.kh, shift ? channels : StreamLayout::depth)) continue;
       auto blocks = [&](unsigned size) {
         const auto q = work.strips / size, tail = work.strips % size;

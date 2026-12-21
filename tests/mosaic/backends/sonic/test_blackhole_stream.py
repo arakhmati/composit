@@ -155,6 +155,30 @@ def test_streamed_store_budget(tmp_path, batch, channels):
         assert op["max_mma_per_core"] == ((8 * 98 * 31 // cut + 129) // 130) * cut * 16 <= 208 * 16
 
 
+@pytest.mark.parametrize("batch,side", [(8, 33), (9, 33), (8, 65)])
+def test_streamed_row_samples(tmp_path, batch, side):
+    # A page can straddle a row and even a batch boundary. Nine images
+    # leave an incomplete strip. Larger images exceed the free RHS slots.
+    rng = np.random.default_rng(549)
+    data = rng.integers(-2, 3, (batch, side, side, 256)).astype(np.float32)
+    weight = rng.integers(-2, 3, (512, 1, 1, 256)).astype(np.float32)
+    x = cnp.nn.convolution(cnp.asarray(data), cnp.asarray(weight), strides=(2, 2), channels_last=True)
+    zeros = np.zeros(512, dtype=np.float32)
+    ones = np.ones_like(zeros)
+    y = batch_norm(x, *map(cnp.asarray, (zeros, ones - 1e-5, ones, zeros))) + cnp.asarray(ones)
+    run = mosaic.compile(y, output_path=tmp_path, backend="sonic", target="galaxy", autotune=True)
+    (op,) = (o for o in run.plan["performance"]["operations"] if o.get("conv_norm"))
+    assert "input_tile" not in op
+    samples = data[:, ::2, ::2]
+    if batch == 8 and side == 33:
+        assert op["sampled_input_bytes"] == samples.nbytes
+        assert op["activation_pitch"] == 256 and op["channel_teams"] >= 4
+        if os.getenv("COMPOSIT_BLACKHOLE_X32_SIMULATOR"):
+            np.testing.assert_array_equal(run(), samples @ weight[:, 0, 0].T + 1)
+    else:
+        assert "sampled_input_bytes" not in op
+
+
 @pytest.mark.parametrize("pixels", [1031, 1567])
 def test_streamed_channel_teams(tmp_path, pixels):
     # The team boundaries cross physical ten-worker columns. Distinct

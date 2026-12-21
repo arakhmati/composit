@@ -53,8 +53,17 @@ consteval void select_stream_layout(Plan& p) {
     // Many channel teams would otherwise gather the same strided
     // pixels independently. A replicated 1x1 filter leaves the second
     // RHS slot free on every worker until the end-of-operation barrier.
-    if (!a.tiled_input || !a.replica_bytes || a.channel_teams < 8 || a.workers != p.workers[0] ||
-        p.kernel(i).sw == 1 || !p.barrier_after(i)) continue;
+    if (!a.stream || !a.replica_bytes || a.consume_words || a.workers != p.workers[0] || !p.barrier_after(i))
+      continue;
+    const auto& op = p.kernel(i);
+    if (a.tiled_input) {
+      if (a.channel_teams < 8 || op.sw == 1) continue;
+    } else {
+      // Four complete NHWC pixels fill a page. Even a full 64-row
+      // panel fits in one LHS slot, leaving the second RHS slot free.
+      if (a.channel_teams < 4 || p.width(a.args[0]) != 2 * depth ||
+          op.kh != 1 || op.kw != 1 || op.sh != 2 || op.sw != 2 || op.ph || op.pw) continue;
+    }
     const auto pixels = p.volumes[i] / p.width(i);
     const auto words = pixels * p.width(a.args[0]);
     if (pixels % 8 == 0 && words <= a.workers * StreamLayout::columns * depth)

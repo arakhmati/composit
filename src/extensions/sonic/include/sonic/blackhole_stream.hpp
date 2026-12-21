@@ -154,6 +154,13 @@ struct alignas(64) ConvStream : StreamLayout {
     }
   }
 
+  static unsigned sample_pixel(const Geometry& s, unsigned pixel) {
+    const auto y = s.divisors.quotient(pixel, s.ow, s.divisors.columns);
+    const auto batch = s.divisors.quotient(y, s.oh, s.divisors.rows);
+    const auto x = pixel - y * s.ow;
+    return (batch * s.h + (y - batch * s.oh) * s.sh) * s.w + x * s.sw;
+  }
+
   // Each panel is [BHW, depth]. Bring whole 8x128 tiles directly
   // into the unpacker's buffer, preserving the original K order.
   static void gather_tiles(Port& port, float* dest, const Geometry& s, unsigned row, unsigned nr,
@@ -167,13 +174,8 @@ struct alignas(64) ConvStream : StreamLayout {
       } else if (s.sh == 1 && s.sw == 1) {
         port.read(panel + row * depth * 4, dest, nr * depth * 4);
       } else {
-        for (unsigned j = 0; j < nr; ++j) {
-          const unsigned y = s.divisors.quotient(row + j, s.ow, s.divisors.columns);
-          const unsigned batch = s.divisors.quotient(y, s.oh, s.divisors.rows);
-          const unsigned x = row + j - y * s.ow;
-          const unsigned source = (batch * s.h + (y - batch * s.oh) * s.sh) * s.w + x * s.sw;
-          port.read(panel + source * depth * 4, dest + j * depth, depth * 4);
-        }
+        for (unsigned j = 0; j < nr; ++j)
+          port.read(panel + sample_pixel(s, row + j) * depth * 4, dest + j * depth, depth * 4);
       }
       for (unsigned r = nr; r % 8; ++r) Image::zero_aligned(dest + r * depth, depth);
       dest += ((nr + 7) & ~7u) * depth;
@@ -187,8 +189,15 @@ struct alignas(64) ConvStream : StreamLayout {
     port.select(6);
     auto* dest = filter_slot(1);
     for (unsigned page = index; page < pixels / 8 * (s.channels / depth); page += workers) {
-      const unsigned panel = page / (pixels / 8);
-      gather_tiles(port, dest, s, page * 8 - panel * pixels, 8, panel * depth, depth);
+      if (s.tiled_input) {
+        const unsigned panel = page / (pixels / 8);
+        gather_tiles(port, dest, s, page * 8 - panel * pixels, 8, panel * depth, depth);
+      } else {
+        constexpr unsigned words = 2 * depth;
+        static_assert(rows * words <= lhs_words && 4 * words * sizeof(float) == DeviceIO::sram_stripe);
+        for (unsigned j = 0; j < 4; ++j)
+          port.read(s.input + sample_pixel(s, page * 4 + j) * words * 4, dest + j * words, words * 4);
+      }
       dest += 8 * depth;
     }
     Port::wait(6);
@@ -228,7 +237,9 @@ struct alignas(64) ConvStream : StreamLayout {
           activations.publish(++seq);
           continue;
         }
-        if (s.shift) {
+        if (s.sampled_input) {
+          port.copy<false>(DeviceIO::sram_base + row * pitch * 4, lhs, nr * pitch * 4, filter_slot(1));
+        } else if (s.shift) {
           if (s.sw == 1) shift_rows<1>(port, lhs, s, row, nr, seq % 9);
           else shift_rows<2>(port, lhs, s, row, nr, seq % 9);
         } else if (Image::pointwise(s.kh, s.kw, s.sh, s.sw, s.ph, s.pw)) {

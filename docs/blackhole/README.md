@@ -521,9 +521,13 @@ The planner can reduce data movement and divide work across cores in several way
   preserve this layout when both branches and every consumer agree.
   A visible output, a view consumer, a spatial window or an incompatible
   team keeps row-contiguous NHWC. The selected operations expose
-  `output_tile` and `input_tile`. For a strided projection with at least
-  eight channel teams, each page owner can gather a subset of sampled
-  pixels into its unused second filter slot. A grid barrier publishes
+  `output_tile` and `input_tile`. For a strided projection, each page
+  owner can gather a subset of sampled pixels into its unused second
+  filter slot. This takes at least eight channel teams for tiled input.
+  For a stride-two 1×1 projection with 256 contiguous channels, four
+  teams suffice. Four complete NHWC pixels fill each page and a team
+  reads at most eight such pages per burst. This adds one copy of the
+  sampled pixels in exchange for fewer NoC requests. A grid barrier publishes
   the compact tensor to all teams. The compiler checks the per-worker
   capacity and the end barrier before enabling this path. It charges
   `sampled_input_bytes` and the extra synchronization to that candidate.
@@ -571,7 +575,9 @@ The planner can reduce data movement and divide work across cores in several way
 * A streamed 3×3 layer with `shift_window` set holds successive horizontal
   taps in the same activation bank. The next tap shifts the read base
   and repairs the edges. At stride two, one load covers both the left
-  and center taps. The compiler checks the stride, halo and scratch
+  and center taps. For shifted windows with 128 or 256 input channels
+  at stride two, the compiler limits each burst to two eight-pixel
+  strips so that unpack can start earlier. It checks the stride, halo and scratch
   requirements before using this schedule. With a resident 64×64
   filter at stride one, a single team can unpack one 64-channel tap
   at a time. Math and pack keep the original 128-element reductions.

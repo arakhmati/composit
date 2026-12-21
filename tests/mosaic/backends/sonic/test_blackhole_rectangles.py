@@ -93,6 +93,8 @@ def test_filter_teams_replace_local_window(tmp_path, channels, width, teams, str
         assert op["block"] == [56, 32, 128]
     else:
         assert op["filter_replica_bytes"] == (channels // teams) * 9 * channels * 4
+        if stride == 2:
+            assert op["block"][0] <= 16
     assert ((op["block"][0] - 1) * stride + 3) * channels <= 65536 // op.get("activation_slots", 2)
     if stride == 1 and channels >= 128:
         assert op["vertical_window"] and op["activation_slots"] == 1
