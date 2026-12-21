@@ -3,6 +3,7 @@
 #include "blackhole_estimate.hpp"
 #include "blackhole_report.hpp"
 #include "blackhole_prefetch.hpp"
+#include "blackhole_layout.hpp"
 
 namespace sonic::blackhole {
 
@@ -293,7 +294,11 @@ struct Search {
     return winner;
   }();
 
-  static constexpr auto scheduled = prefetch_plan(best.plan);
+  static constexpr auto scheduled = [] consteval {
+    auto plan = prefetch_plan(best.plan);
+    select_stream_layout(plan);
+    return plan;
+  }();
 
   static consteval unsigned next_search() {
     for (const auto* c : options)
@@ -373,7 +378,9 @@ struct Search {
           << ",\"bias_tiles\":" << (a.bias_columns ? "true" : "false");
       if (a.bias_columns) out << ",\"bias_columns\":" << a.bias_columns;
       if (plan.pool_strip(i)) out << ",\"pool_strip_pixels\":4";
+      if (a.tiled_output) out << ",\"output_tile\":[8,128]";
       if (a.stream) {
+        if (a.tiled_input) out << ",\"input_tile\":[8,128]";
         const auto& image = plan.kernel(i);
         const auto block = blocking::block(a.blocking, true);
         const auto channels = plan.width(a.args[0]);

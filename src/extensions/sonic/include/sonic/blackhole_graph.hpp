@@ -30,7 +30,7 @@ struct Action {
   unsigned prefetch_id{};  // Zero keeps the blocking transfer at first use.
   unsigned blocking{};  // Index into the product kernel block shapes.
   bool packed_rhs{}, row_input{}, broadcast_lhs{}, stream{};
-  bool defer_stores{};
+  bool defer_stores{}, tiled_input{}, tiled_output{};
   unsigned retain_words{}, consume_words{};  // Shared tail of a worker's result scratch across two adjacent streams.
   unsigned cut_strips{1};
   unsigned bias_columns{};

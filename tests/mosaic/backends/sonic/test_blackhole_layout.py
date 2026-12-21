@@ -1,0 +1,43 @@
+"""Stream two 1x1 projections through the same tiled L1 result."""
+
+import os
+import shutil
+
+import numpy as np
+import pytest
+
+import composit as cnp
+import mosaic
+from composit.nn.layers import batch_norm
+
+
+@pytest.mark.skipif(
+    not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),
+    reason="requires the RISC-V C++26 cross-compiler",
+)
+def test_depth_tiled_stream_handoff(tmp_path):
+    rng=np.random.default_rng(564)
+    def data(*shape):
+        return rng.integers(-1,2,size=shape).astype(np.float32)
+    x=data(8,14,14,256)
+    a=data(1024,1,1,256)
+    b=data(256,1,1,1024)
+    def project(x,w):
+        y=cnp.nn.convolution(x,cnp.asarray(w),channels_last=True)
+        zeros=np.zeros(w.shape[0],dtype=np.float32)
+        ones=np.ones_like(zeros)
+        return cnp.nn.relu(batch_norm(y,*map(cnp.asarray,(zeros,ones-1e-5,ones,zeros))))
+    p=project(cnp.asarray(x),a)
+    q=project(p,b)
+    extra=data(256)
+    run=mosaic.compile(q+cnp.asarray(extra),output_path=tmp_path,backend="sonic",target="galaxy",autotune=True)
+    plan=run.plan["performance"]
+    first, second = (op for op in plan["operations"] if op["method"] == "convolution")
+    assert tuple(first["output_tile"]) == tuple(second["input_tile"]) == (8, 128)
+    assert "input_tile" not in first and "output_tile" not in second
+    # The second projection's packed weight is in flight during the first.
+    assert any(item["bytes"] == b.nbytes and item["issue_before"] <= first["index"]
+               and item["consume_at"] == second["index"] for item in plan["prefetches"])
+    if os.getenv('COMPOSIT_BLACKHOLE_X32_SIMULATOR'):
+        y=np.maximum(0,x@a[:,0,0,:].T)
+        np.testing.assert_array_equal(run(),np.maximum(0,y@b[:,0,0,:].T)+extra)

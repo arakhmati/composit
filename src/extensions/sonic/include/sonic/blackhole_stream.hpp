@@ -23,6 +23,7 @@ struct alignas(64) ConvStream : StreamLayout {
     unsigned block_rows, block_columns;
     unsigned defer_stores, cut_strips, channel_teams;  // Zero cut_strips selects a rectangular partition.
     unsigned retain_words, consume_words;
+    bool tiled_input{}, tiled_output{};
     Image::Divisors divisors{oh, ow, kw * channels};
     bool shift = shift_window(channel_teams, channels, kh, kw, sh, sw, ph, pw);
     unsigned input_pitch = shift ? channels : StreamLayout::input_pitch(block_rows, channels, kh, kw);
@@ -133,6 +134,29 @@ struct alignas(64) ConvStream : StreamLayout {
     }
   }
 
+  // Each panel is [BHW, depth]. Bring whole 8x128 tiles directly
+  // into the unpacker's buffer, preserving the original K order.
+  static void gather_tiles(Port& port, float* dest, const Geometry& s, unsigned row, unsigned nr,
+                           unsigned start, unsigned count) {
+    const unsigned pixels = s.batch * s.h * s.w;
+    for (unsigned k = start; k < start + count; k += depth) {
+      const unsigned panel = s.input + k * pixels * 4;
+      if (s.sh == 1 && s.sw == 1) {
+        port.read(panel + row * depth * 4, dest, nr * depth * 4);
+      } else {
+        for (unsigned j = 0; j < nr; ++j) {
+          const unsigned y = s.divisors.quotient(row + j, s.ow, s.divisors.columns);
+          const unsigned batch = s.divisors.quotient(y, s.oh, s.divisors.rows);
+          const unsigned x = row + j - y * s.ow;
+          const unsigned source = (batch * s.h + (y - batch * s.oh) * s.sh) * s.w + x * s.sw;
+          port.read(panel + source * depth * 4, dest + j * depth, depth * 4);
+        }
+      }
+      for (unsigned r = nr; r % 8; ++r) Image::zero_aligned(dest + r * depth, depth);
+      dest += ((nr + 7) & ~7u) * depth;
+    }
+  }
+
   void gather() {
     const auto& s = *shape;
     if (s.consume_words) return;
@@ -149,6 +173,11 @@ struct alignas(64) ConvStream : StreamLayout {
         port.select(lhs_id(seq));
         auto* lhs = activation(seq);
         const unsigned count = Image::smaller(pitch, k - start);
+        if (s.tiled_input) {
+          gather_tiles(port, lhs, s, row, nr, start, count);
+          activations.publish(++seq);
+          continue;
+        }
         if (s.shift) {
           if (s.channels == 128) shift_rows<128>(port, lhs, s, row, nr, start / 128);
           else shift_rows<256>(port, lhs, s, row, nr, start / 256);
@@ -212,8 +241,8 @@ struct alignas(64) ConvStream : StreamLayout {
           // A retained row spans the complete pointwise reduction and
           // never uses an activation signal or a gather transaction.
           const float* lhs = s.consume_words ? sums + (output_tiles * 128 - s.consume_words) + (row - first_row) * k
-                                             : activation(group) + offset;
-          bh_split_unpack(lhs, filter, tiles, s.input_pitch, nc, local ? k : depth, strips);
+                                             : activation(group) + offset * (s.tiled_input ? strips * 8 : 1);
+          bh_split_unpack(lhs, filter, tiles, s.tiled_input ? depth : s.input_pitch, nc, local ? k : depth, strips);
           if (!local) consumed.publish(++seq);
           offset += depth;
           if (s.input_pitch != k && (offset >= s.input_pitch || start + depth >= k)) {
@@ -322,7 +351,10 @@ struct alignas(64) ConvStream : StreamLayout {
       port.select(id);
       ++writes;
       const unsigned out = job.output + (row * job.oc + col) * 4;
-      if (nc == job.oc) port.copy<true>(out, data, nr * nc * 4);
+      if (job.tiled_output) {
+        const unsigned words = col * (job.batch * job.oh * job.ow) + row * depth;
+        port.copy<true>(job.output + words * 4, data, nr * depth * 4);
+      } else if (nc == job.oc) port.copy<true>(out, data, nr * nc * 4);
       else for (unsigned r = 0; r < nr; ++r)
         port.copy<true>(out + r * job.oc * 4, data + r * nc, nc * 4);
     };

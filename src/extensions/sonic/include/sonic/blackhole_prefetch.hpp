@@ -25,7 +25,7 @@ consteval auto prefetch_plan(Plan plan) {
   for (int i = 0; i < Plan::size; ++i) {
     if (plan.skip[i]) continue;
     boundary[i] = released;
-    released = !plan.actions[i].defer_barrier && !RgbStem::selected(plan, i);
+    released = !plan.actions[i].defer_barrier && !RgbStem::pooled(plan, i);
   }
   int ready = Plan::size;
   for (int i = Plan::size - 1; i >= 0; --i) {
