@@ -6,9 +6,10 @@
 # Include after blackhole_bfp_reduce.inc for the shared MOP macros.
 # a0 tiles, a1 columns, a2 strips, a3 physical slice width, a4 TTNN
 # partial width, a5 aligned output. Both widths count 16-channel faces.
-.global bh_partial_math
-.type bh_partial_math, @function
-bh_partial_math:
+.macro bh_partial_math_function name, step
+.global \name
+.type \name, @function
+\name:
     addi sp, sp, -32
     sw s0, 0(sp)
     sw s1, 4(sp)
@@ -29,7 +30,7 @@ bh_partial_math:
     .ttinsn 0x5e803c00       # PACR reads one 16-element row
     .ttinsn 0xb2260004       # Step Dst four rows
     .ttinsn 0xb2270020       # Reset Dst after the final PACR
-    bh_reduce_setup
+    bh_reduce_setup \step
 
     # Each physical slice supplies the low 64 columns followed by any
     # remaining panels. Dst holds both halves across slice boundaries.
@@ -41,7 +42,7 @@ bh_partial_math:
 1:  li s0, 0                 # First accumulation overwrites scratch
     mv s1, a4                # K left before the next L1 boundary
     li s7, 0
-.Lpartial_slice:
+.Lpartial_slice\@:
     mv s2, a3
     bleu a3, a0, 1f
     mv s2, a0
@@ -49,7 +50,7 @@ bh_partial_math:
     li s6, 0
     mv t6, a6
     .ttinsn 0xb2010000
-.Lpartial_group:
+.Lpartial_group\@:
     # Drain the MOP expander only when changing its inner trip count.
     beq t6, s7, 1f
     sw zero, 8(a7)
@@ -60,13 +61,13 @@ bh_partial_math:
 1:  mv s3, s2                # Tiles remaining in this source group
     mv s4, s1                # Tiles remaining in the active partial
     mv s5, s0                # Packer L1 accumulation flag
-.Lpartial_segment:
-    bne s4, a4, .Lpartial_reuse
+.Lpartial_segment\@:
+    bne s4, a4, .Lpartial_reuse\@
     bnez s6, 1f
     .ttinsn 0x10100000
-    j .Lpartial_reuse
+    j .Lpartial_reuse\@
 1:  .ttinsn 0x10100001
-.Lpartial_reuse:
+.Lpartial_reuse\@:
     # Stop at whichever boundary comes first. A partial can span
     # several slices and a single slice can contain multiple partials.
     mv t6, s3
@@ -74,10 +75,10 @@ bh_partial_math:
     mv t6, s4
 1:  sub s3, s3, t6
     sub s4, s4, t6
-    bh_reduce_k t6
-    beqz s4, .Lpartial_pack
-    bnez a0, .Lpartial_next_group
-.Lpartial_pack:
+    bh_reduce_k t6, \step
+    beqz s4, .Lpartial_pack\@
+    bnez a0, .Lpartial_next_group\@
+.Lpartial_pack\@:
 
     # Pack the active group contiguously, preserving the 16-column
     # panel and strip order required by the final broadcast bias.
@@ -90,7 +91,7 @@ bh_partial_math:
 1:  bh_pack_address t6
     mul t3, a2, s7
     slli t3, t3, 3           # Two PACRs per 8x16 strip
-    la t4, .Lpartial_done
+    la t4, .Lpartial_done\@
     sub t4, t4, t3
     .ttinsn 0xa2020010
     jr t4
@@ -98,22 +99,22 @@ bh_partial_math:
     .ttinsn 0x41008000
     .endr
     .ttinsn 0x41010001
-.Lpartial_done:
+.Lpartial_done\@:
     bh_wait 8, 1
     li s5, 0x80000           # Subsequent partials accumulate in L1
     mv s4, a4
-    bnez s3, .Lpartial_segment
-.Lpartial_next_group:
-    bnez s6, .Lpartial_next_slice
-    beqz a1, .Lpartial_next_slice
+    bnez s3, .Lpartial_segment\@
+.Lpartial_next_group\@:
+    bnez s6, .Lpartial_next_slice\@
+    beqz a1, .Lpartial_next_slice\@
     li s6, 1
     mv t6, a1
     .ttinsn 0xb2010200
-    j .Lpartial_group
-.Lpartial_next_slice:
+    j .Lpartial_group\@
+.Lpartial_next_slice\@:
     mv s1, s4
     mv s0, s5
-    bnez a0, .Lpartial_slice
+    bnez a0, .Lpartial_slice\@
     .ttinsn 0xb2010000
     bh_cfg 1, 0x20880000
     bh_cfg 12, 0x00400000
@@ -130,6 +131,13 @@ bh_partial_math:
     lw s7, 28(sp)
     addi sp, sp, 32
     ret
-.size bh_partial_math, .-bh_partial_math
+.size \name, .-\name
+.endm
+
+bh_partial_math_function bh_partial_math, BH_REDUCE_STEP
+.ifdef SONIC_BFP8_FOLDED
+bh_partial_math_function bh_partial_math_k16, 1
+.endif
+
 .endif
 .endif

@@ -537,10 +537,14 @@ struct Search {
 #ifdef SONIC_BFP8_FOLDED
         const auto& image = plan.kernel(i);
         const auto partial = bfp_partial_tiles(plan, i);
+        const auto readers = bfp_readers(image.kh, plan.width(a.args[0]));
         const unsigned width = plan.width(i) / a.channel_teams;
         const unsigned columns = plan.actions[a.args[1]].bfp_columns;
         out << ",\"riscv_cores_per_worker\":5,\"buffer_slots\":2"
-            << ",\"noc_transaction_ids\":{\"activation\":[1,3],\"filter\":[6],\"output\":[4,5]}"
+            << ",\"activation_readers\":" << readers
+            << ",\"reduction_step\":" << (image.kh == 1 ? 16 : 32)
+            << ",\"noc_transaction_ids\":{\"activation\":" << (readers == 2 ? "[1,3,7,9]" : "[1,3]")
+            << ",\"filter\":[6],\"bias\":[10],\"output\":[4,5]}"
             << ",\"partial_format\":\"" << (partial ? "bf16" : "bfp8_b") << "\""
             << ",\"partial_channels\":" << (partial ? partial * 16 : plan.width(a.args[0]) * image.kh * image.kw)
             << ",\"resident_norm_bytes\":" << width + width / columns * 16

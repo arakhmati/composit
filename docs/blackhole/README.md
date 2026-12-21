@@ -307,16 +307,25 @@ their existing schedules.
   with a zero in the fourth lane of each pixel. The equivalent 4×4 filter
   covers the padded 7×7 stem. The packer rounds patches and convolution
   results to BFP8_B. Max pooling produces BF16.
-* The matrix unit accumulates into BF16 Dst and pairs two 16-channel
-  faces per fidelity phase. Of the 53 convolutions, 30 pack the signed
+* The matrix unit accumulates into BF16 Dst. The 1×1 kernels run both
+  HiFi2 phases on each 16-channel face before advancing. Spatial kernels
+  process two faces per phase. Of the 53 convolutions, 30 pack the signed
   result as BFP8_B before bias and 23 accumulate BF16 partials in L1.
   The first 56×56 spatial convolution and the later ones at that same
   resolution differ here. The deepest spatial filters consume all nine
   taps for each 64-channel group.
-* Residuals use local BFP8_B shards. Spatial readers expand a BF16 view
-  to gather overlapping rows. A stride-two shortcut preserves the packed
-  input for the main branch. Prefetches use a second filter buffer and
-  a separate completion counter before either buffer is reused.
+* For 1×1 convolutions with at least 256 input channels, NCRISC and
+  TRISC2 read alternating channel panels concurrently. Each reader tags
+  its two input banks separately. Unpack waits for both readers before
+  consuming a bank. Bias transfer overlaps the first reduction. Deep
+  projections split work at 64-pixel stripe boundaries when every worker
+  in the team can take at least one whole stripe.
+* Residuals use local BFP8_B shards. The 3×3 readers expand a BF16 view
+  to gather overlapping rows. For stride-two shortcuts all five RISC-V
+  cores per worker sample disjoint chunks directly from packed BFP8_B
+  data, preserving each selected pixel’s exponent and mantissas and
+  keeping the main branch input intact. Filter prefetches use a second
+  buffer with a separate completion counter.
 * The 7×7 average uses LoFi with BF16 coefficients. The classifier uses
   HiFi2 with BF16 weights, bias and partials. The device writes 32,000
   bytes of BF16 output per batch. Widening the final logits preserves
@@ -343,9 +352,9 @@ python -m tests.mosaic.backends.sonic.compare_imagenet \
   --sonic sonic.npy --ttnn ttnn.npy --reference torch.npy --labels labels.npy
 ```
 
-For a strict reproduction check, append `--require-exact`. This requires
-the same dtype and identical bits for every Sonic and TTNN logit. It
-reports the number of matching logits across all batches.
+The optional `--require-exact` flag checks every logit for identical dtype
+and bits. The optimized 1×1 reduction changes the order of BF16 rounding,
+so use the default accuracy checks to compare it with TTNN.
 
 The command fails if Sonic falls below TTNN in top-1 accuracy, top-5
 accuracy or mean per-image Pearson correlation against the FP32 reference.
@@ -353,14 +362,15 @@ It also reports paired wins and losses and top-1 agreement with FP32.
 Ties favor the lowest class index. A small paired sample is a regression
 check. Use the full ImageNet validation split for an accuracy claim.
 
-On the 32 TTNN demo validation images (IDs 40000–40031, in ascending
-order), the folded path and TTNN v0.84.0 produced 32,000 identical FP32
-logit bit patterns after widening. Both got 27 top-1 and 32 top-5 labels
-right. Mean per-image correlation with FP32 was 0.993692. This used the
-torchvision ImageNet-1K V1 checkpoint `resnet50-0676ba61.pth`, two batches
-of 16 and the same normalized images. The x86 host reproduced PyTorch’s
-vector square root during batch normalization folding. Other math libraries
-and CPU instruction sets may round differently.
+On all 32 TTNN demo validation images (IDs 40000–40031, in ascending
+order), Sonic and TTNN v0.84.0 both got the same 27 top-1 and 32 top-5
+labels right. Mean per-image correlation with FP32 was 0.993734 for
+Sonic and 0.993692 for TTNN. Sonic was slightly higher on the first
+batch and slightly lower on the second. This used the torchvision
+ImageNet-1K V1 checkpoint `resnet50-0676ba61.pth`, two batches of 16
+and the same normalized images. The earlier paired reduction at
+`ee3b6c3` reproduced all 32,000 TTNN logits bit for bit on this x86
+host. The faster 1×1 kernels reproduced 12,061 exactly.
 
 The following warm forward counts came from a cycle-approximate simulator
 for one Blackhole with 120 workers. The throughput column assumes 1 GHz.
@@ -368,8 +378,16 @@ for one Blackhole with 120 workers. The throughput column assumes 1 GHz.
 | Path | Estimated cycles | Images/s | MVMUL | NoC bytes |
 | --- | ---: | ---: | ---: | ---: |
 | Sonic `bfp8_b` at `190ac29` | 6,380,212 | 2,508 | 64,056,832 | 3,910,180,336 |
-| Sonic `bfp8_b_folded` | 3,950,071 | 4,051 | 65,267,456 | 1,977,630,608 |
+| Sonic `bfp8_b_folded` at `ee3b6c3` | 3,950,071 | 4,051 | 65,267,456 | 1,977,630,608 |
+| Sonic `bfp8_b_folded` with optimized 1×1 | 3,066,137 | 5,218 | 65,267,456 | 1,946,506,688 |
 | TTNN v0.84.0 | 2,740,751 | 5,838 | 67,504,128 | 2,103,156,664 |
+
+All 36 pointwise layers took fewer cycles. Summing their intervals
+between grid barriers, the 33 stride-one layers fell from 1,964,698 to
+1,283,188 cycles and the three stride-two projections fell from 358,214
+to 196,352. Together they saved 36.3% of their time and used the same
+33,116,160 MVMUL instructions. Pointwise NoC traffic fell from
+1,047,476,928 to 1,016,350,128 bytes.
 
 These estimates exclude compilation and host transfers. Sonic retains
 29,090,016 bytes of folded parameters in L1, reads 4,816,896 bytes of

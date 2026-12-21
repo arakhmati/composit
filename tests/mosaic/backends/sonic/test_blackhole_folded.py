@@ -110,6 +110,14 @@ def test_folded_resnet50(tmp_path):
     assert all(o["accumulator_format"] == "bf16" and o["fidelity_phases"] == 2 for o in convs)
     assert Counter(o["partial_format"] for o in convs) == {"bf16": 23, "bfp8_b": 30}
     assert Counter(o["input_format"] for o in convs) == {"bf16": 3, "bfp8_b": 50}
+    assert Counter(o["reduction_step"] for o in convs[1:]) == {16: 36, 32: 16}
+    assert {o["activation_readers"] for o in convs[1:]} == {1, 2}
+    for op in convs[1:]:
+        ids = op["noc_transaction_ids"]
+        assert len(ids["activation"]) == 2 * op["activation_readers"]
+        used = [tag for tags in ids.values() for tag in tags]
+        assert len(used) == len(set(used))
+        assert all(0 < tag < 16 for tag in used)
     assert convs[0]["block"] == [8, 64, 256]
     assert convs[0]["pool_halo_bytes"] == 14464
     assert convs[0]["resident_filter_bytes"] == 17408

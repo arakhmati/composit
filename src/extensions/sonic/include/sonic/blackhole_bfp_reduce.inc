@@ -14,9 +14,9 @@
 1:
 .endm
 
-# Shared by the live-Dst and L1-partial reduction loops. Folded HiFi2
-# visits both faces of a K=32 tile before advancing the phase.
-# The generic path completes all fidelity phases on each K=16 face.
+# Shared by the live-Dst and L1-partial reduction loops. Folded 3x3
+# visits both faces of a K=32 tile before advancing the phase. The
+# pointwise and generic paths complete all phases on each K=16 face.
 .set BH_REDUCE_STEP, 1
 .ifdef SONIC_BFP8_FOLDED
 .if SONIC_FIDELITY_PHASES == 2
@@ -24,14 +24,14 @@
 .endif
 .endif
 
-.macro bh_reduce_setup
+.macro bh_reduce_setup step
     bh_math_setup
-.if BH_REDUCE_STEP == 2
+.if \step == 2
     .ttinsn 0xb21d0800      # Restore Dst after face 0, retain fidelity
     .ttinsn 0xb21e2800      # Advance fidelity after face 1
 .endif
     bh_record_begin
-.if BH_REDUCE_STEP == 2
+.if \step == 2
     # Replay up to eight strips, switching both source banks after
     # each face. Only the last panel switches banks.
     .ttinsn 0x04000181
@@ -57,9 +57,9 @@
     sw t3, 20(t2)            # Next column
 .endm
 
-.macro bh_reduce_k count
+.macro bh_reduce_k count, step
 1:
-.if BH_REDUCE_STEP == 2
+.if \step == 2
     .ttinsn 0xb2070003      # Flip banks without clearing data-valid
     bh_run_mop             # Phase 0 on both K faces
     .ttinsn 0xb2070000      # Return banks to unpack as consumed
@@ -68,56 +68,64 @@
 .else
     bh_run_mop
 .endif
-    addi \count, \count, -BH_REDUCE_STEP
+    addi \count, \count, -\step
     bnez \count, 1b
 .endm
 
 # a0 = total K tiles, a1 = columns, a2 = strips, a3 = K tiles per slice.
-.global bh_bfp_reduce_math
-.type bh_bfp_reduce_math, @function
-bh_bfp_reduce_math:
+.macro bh_bfp_reduce_math_function name, step
+.global \name
+.type \name, @function
+\name:
     li t0, 0xffef0000
     bh_cfg 1, 0x0acc0000    # BF16 accumulator, implied source formats
     li t1, 0xffe00000
     li t2, 0xffb80000
     li a7, 0xffe80000
-    bh_reduce_setup
+    bh_reduce_setup \step
     srli a1, a1, 4
     bh_group a1
     mv a6, t6
     sw a6, 4(t2)
     bh_math_low
-    bnez a1, .Lreduce_two
+    bnez a1, .Lreduce_two\@
     # A single SrcA group sees uninterrupted K across all slices.
-    bh_reduce_k a0
+    bh_reduce_k a0, \step
     bh_publish_low
-    j .Lreduce_done
-.Lreduce_two:
+    j .Lreduce_done\@
+.Lreduce_two\@:
     .ttinsn 0xa6ff800a      # SEMWAIT high while full
     .ttinsn 0x10100001      # ZEROACC high half once
-    j .Lreduce_slice
-.Lreduce_more:
+    j .Lreduce_slice\@
+.Lreduce_more\@:
     bh_reduce_panels a6
-.Lreduce_slice:
+.Lreduce_slice\@:
     mv a4, a3
     bgeu a0, a3, 1f
     mv a4, a0
 1:  sub a0, a0, a4
     .ttinsn 0xb2010000      # SETC16 Dst row 0, retain prior low sums
     mv a5, a4
-    bh_reduce_k a5
-    bnez a0, .Lreduce_upper
+    bh_reduce_k a5, \step
+    bnez a0, .Lreduce_upper\@
     bh_publish_low
-.Lreduce_upper:
+.Lreduce_upper\@:
     bh_reduce_panels a1
     .ttinsn 0xb2010200      # SETC16 Dst row 512, retain prior high sums
-    bh_reduce_k a4
-    bnez a0, .Lreduce_more
+    bh_reduce_k a4, \step
+    bnez a0, .Lreduce_more\@
     bh_publish_high
-.Lreduce_done:
+.Lreduce_done\@:
     bh_wait 16, 1
     ret
-.size bh_bfp_reduce_math, .-bh_bfp_reduce_math
+.size \name, .-\name
+.endm
+
+bh_bfp_reduce_math_function bh_bfp_reduce_math, BH_REDUCE_STEP
+.ifdef SONIC_BFP8_FOLDED
+bh_bfp_reduce_math_function bh_bfp_reduce_math_k16, 1
+.endif
+
 
 # TRISC2 widens the final BF16 sum to FP32 in L1 once per output.
 # a0 = result, a1 = columns, a2 = strips.

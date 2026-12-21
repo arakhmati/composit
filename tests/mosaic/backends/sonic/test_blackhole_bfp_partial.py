@@ -13,8 +13,8 @@ import pytest
     reason="requires Blackhole TTSim and a RISC-V C++26 compiler",
 )
 @pytest.mark.parametrize("depth", [32, 96])
-@pytest.mark.parametrize("folded", [False, True])
-def test_partial_accumulates_at_logical_k_boundaries(tmp_path, depth, folded):
+@pytest.mark.parametrize("schedule", ["generic", "paired", "pointwise"])
+def test_partial_accumulates_at_logical_k_boundaries(tmp_path, depth, schedule):
     from mosaic.backends.sonic import blackhole_compiler, ttsim
     from mosaic.backends.sonic.blackhole_bfp import pack_bf16, pack_stream_filter
 
@@ -35,7 +35,7 @@ def test_partial_accumulates_at_logical_k_boundaries(tmp_path, depth, folded):
     x[1, [1, 17]] = 5, 2
     weights[..., [1, 17]] = 260, -520
     expected = x @ weights[:, 0, 0].T
-    expected[1] = 260 if folded else 264
+    expected[1] = 260 if schedule == "paired" else 264
     assert np.all(expected[0] == 259)
     result = pack_bf16(expected.reshape(16, 5, 16).transpose(1, 0, 2))
 
@@ -48,6 +48,9 @@ asm(".equ SONIC_SPLIT, 1");
 asm(".equ SONIC_BFP8_WEIGHTS, 1");
 #ifdef SONIC_BFP8_FOLDED
 asm(".equ SONIC_BFP8_FOLDED, 1");
+#ifdef POINTWISE
+#define bh_partial_math bh_partial_math_k16
+#endif
 #endif
 using namespace sonic::blackhole;
 auto* const finished = reinterpret_cast<volatile unsigned*>(0xf000);
@@ -87,7 +90,9 @@ extern "C" void block() {
         tmp_path / "partial.S",
         source,
         kernels=("blackhole_split.inc", "blackhole_bfp_reduce.inc", "blackhole_bfp_partial.inc"),
-        defines=(f"DEPTH={depth}",) + (("SONIC_BFP8_FOLDED",) if folded else ()),
+        defines=(f"DEPTH={depth}",)
+        + (("SONIC_BFP8_FOLDED",) if schedule != "generic" else ())
+        + (("POINTWISE",) if schedule == "pointwise" else ()),
         fidelity_phases=2,
     )
     output = ttsim.run(

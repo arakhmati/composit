@@ -4,84 +4,120 @@
 
 namespace sonic::blackhole {
 
-// Consecutive whole rows are assigned to each worker. Share the zero
-// column between adjacent rows, and a zero row between adjacent images.
-// A single linear read per panel supplies all nine overlapping taps.
+// A halo shard contains either contiguous BF16 rows for the 3x3 taps
+// or sampled BFP8_B chunks for a stride-two pointwise projection.
+// In both layouts a team reads one linear interval per channel panel.
 struct BfpHalo {
   unsigned w, h, stride, pitch, height, panels;
   unsigned lines, shard, panel;
-  bool shortcut;
 
   template <class Geometry>
   constexpr BfpHalo(const Geometry& s, unsigned count)
-      : w(s.w), h(s.h), stride(s.sh), pitch(w + (s.kh == 3)), height(s.oh),
-        panels(s.channels / 16), lines(s.kh == 1 ? s.batch * height : s.batch * (h + 1)),
-        shard(((panels * lines + (s.kh == 3 ? 2 : 0) + count - 1) / count) * pitch),
-        panel(lines * pitch), shortcut(s.kh == 1) {}
+      : w(s.w), h(s.h), stride(s.sh), pitch(w + 1), height(s.oh),
+        panels(s.channels / 16), lines(s.batch * (h + 1)),
+        shard(s.kh == 1 ? (panels * s.rows() / 8 + count - 1) / count :
+                          ((panels * lines + 2 + count - 1) / count) * pitch),
+        panel(s.kh == 1 ? s.rows() / 8 : lines * pitch) {}
 
   static constexpr unsigned capacity = 64 * 1024;
+  static constexpr unsigned chunk_words = 36;
   constexpr unsigned offset(unsigned pixel) const {
-    if (shortcut) return pixel;
     const unsigned row = pixel / height;
     return pixel * stride + row * (pitch - height) * stride + row / height * pitch;
   }
 
   constexpr unsigned length(unsigned start, unsigned n) const {
-    if (shortcut) return n;
     return offset(start + n - 1) - offset(start) + 2 * pitch + 3;
   }
 
-  void assemble(BfpPort& port, const BfpShard& input, float* local, unsigned index) const {
-    alignas(64) static constexpr float zero[64 * 8]{};
-    auto* base = local;
-    const unsigned begin = index * shard / pitch, end = begin + shard / pitch;
-    const unsigned preserved = shortcut ? panels * lines * w * stride / 8 : 0;
-    for (unsigned i = begin; i < end; ++i, local += pitch * 8) {
-      if (shortcut) {
-        if (i >= panels * lines) break;
-        port.span<false, true>(input, local, i * w * stride, w, preserved);
-      } else {
-        if (i > panels * lines + 1) break;
-        unsigned y = i % (h + 1);
-        if (!y || i > panels * lines) {
-          port.read_local(zero, local, pitch * 32);
-          port.issue();
-        } else {
-          for (unsigned j = 0; j < 8; ++j) local[j] = 0;
-          unsigned row = i / (h + 1) * h + y - 1;
-          port.span<false, true>(input, local + 8, row * w, w);
-        }
-      }
-    }
+  // The flattened output rows span all images and panels. Skipping
+  // alternate input rows does not require padding at either boundary.
+  constexpr unsigned sample_pixel(unsigned pixel) const { return pixel * 2 + pixel / height * w; }
+  constexpr unsigned end(unsigned index) const {
+    const unsigned stop = (index + 1) * shard;
+    return stop < panels * panel ? stop : panels * panel;
+  }
+  constexpr unsigned source_begin(unsigned index) const { return sample_pixel(index * shard * 8) / 8; }
+  constexpr unsigned source_end(unsigned index) const { return sample_pixel(end(index) * 8 - 1) / 8 + 1; }
+
+  consteval bool sample_fits(unsigned bank_words) const {
+    if (shard * chunk_words * sizeof(float) > capacity) return false;
+    for (unsigned i = 0; i * shard < panels * panel; ++i)
+      if ((source_end(i) - source_begin(i)) * chunk_words > bank_words ||
+          source_end(i) > 4 * panels * panel) return false;
+    return true;
+  }
+
+  // Borrow one input bank until all five harts finish sampling. Leave
+  // the original packed activation live for the main residual branch.
+  void read_samples(BfpPort& port, const BfpShard& input, float* bank, unsigned index) const {
+    if (index * shard >= panels * panel) return;
+    const unsigned start = source_begin(index);
+    port.span<false>(input, bank, start, source_end(index) - start);
     port.drain();
-    if (shortcut && begin < panels * lines) {
-      // Each worker compacts a distinct part once, before all channel
-      // teams reuse it. Consecutive source rows are two rows apart.
-      unsigned rows = (end < panels * lines ? end : panels * lines) - begin;
-      for (unsigned i = 0; i < rows * w / 2; ++i) {
-#pragma GCC unroll 8
-        for (unsigned lane = 0; lane < 8; ++lane) base[i * 8 + lane] = base[i * 16 + lane];
+  }
+
+  // Each hart copies disjoint 8x16 chunks. Each selected pixel keeps
+  // its exponent and 16 mantissas unchanged, including across row seams.
+  void compact(const float* bank, float* local, unsigned index, unsigned lane) const {
+    const unsigned first = index * shard, last = end(index), base = source_begin(index) * 8;
+    for (unsigned i = first + lane; i < last; i += 5) {
+      const unsigned row = i * 8 / height;
+      unsigned x = i * 8 - row * height;
+      unsigned pixel = i * 16 + row * w - base;
+      auto* dst = local + (i - first) * chunk_words;
+      for (unsigned j = 0; j < 8; ++j) {
+        const auto* src = bank + pixel / 8 * chunk_words;
+        const unsigned pos = pixel % 8;
+        reinterpret_cast<unsigned char*>(dst)[j] = reinterpret_cast<const unsigned char*>(src)[pos];
+#pragma GCC unroll 4
+        for (unsigned c = 0; c < 4; ++c)
+          dst[4 + j * 4 + c] = src[4 + pos * 4 + c];
+        pixel += 2;
+        if (++x == height) {
+          x = 0;
+          pixel += w;
+        }
       }
     }
   }
 
-  void fetch(BfpPort& port, const float* local, float* dst, unsigned start, unsigned span, unsigned reader) const {
-    const unsigned extent = shortcut ? shard / 2 : shard;
-    const unsigned plane = shortcut ? panel / 2 : panel;
-    const unsigned base = offset(start);
+  // Share a zero column between adjacent 3x3 rows and a zero row
+  // between adjacent images.
+  void assemble(BfpPort& port, const BfpShard& input, float* local, unsigned index) const {
+    alignas(64) static constexpr float zero[64 * 8]{};
+    const unsigned begin = index * shard / pitch, finish = begin + shard / pitch;
+    for (unsigned i = begin; i < finish; ++i, local += pitch * 8) {
+      if (i > panels * lines + 1) break;
+      unsigned y = i % (h + 1);
+      if (!y || i > panels * lines) {
+        port.read_local(zero, local, pitch * 32);
+        port.issue();
+      } else {
+        for (unsigned j = 0; j < 8; ++j) local[j] = 0;
+        unsigned row = i / (h + 1) * h + y - 1;
+        port.span<false, true>(input, local + 8, row * w, w);
+      }
+    }
+    port.drain();
+  }
+
+  template <unsigned Words>
+  void fetch(BfpPort& port, const float* local, float* dst, unsigned base, unsigned span, unsigned reader,
+             unsigned lane = 0, unsigned step = 1) const {
     // Rotate requests so teams need not queue at one panel's owner.
-    for (unsigned i = 0; i < panels; ++i) {
+    for (unsigned i = lane; i < panels; i += step) {
       unsigned p = (i + reader) & (panels - 1);
-      unsigned src = base + p * plane;
-      auto* out = dst + p * span * 8;
-      unsigned owner = src / extent, at = src % extent, left = span;
+      unsigned src = base + p * panel;
+      auto* out = dst + p * span * Words;
+      unsigned owner = src / shard, at = src % shard, left = span;
       while (left) {
-        const unsigned take = left < extent - at ? left : extent - at;
-        port.transfer<false>(grid::tile(owner), reinterpret_cast<__UINTPTR_TYPE__>(local + at * 8),
-                             reinterpret_cast<__UINTPTR_TYPE__>(out), take * 32);
+        const unsigned take = left < shard - at ? left : shard - at;
+        port.transfer<false>(grid::tile(owner), reinterpret_cast<__UINTPTR_TYPE__>(local + at * Words),
+                             reinterpret_cast<__UINTPTR_TYPE__>(out), take * Words * sizeof(float));
         port.issue();
         left -= take;
-        out += take * 8;
+        out += take * Words;
         at = 0;
         ++owner;
       }

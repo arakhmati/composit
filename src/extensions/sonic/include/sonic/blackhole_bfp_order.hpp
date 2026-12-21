@@ -2,10 +2,17 @@
 
 namespace sonic::blackhole {
 
+// The folded emitter and its compile-time layout checks agree on the
+// full Blackhole worker grid. Separate readers own disjoint panels.
+inline constexpr unsigned folded_workers = 120;
+constexpr unsigned bfp_readers(unsigned kh, unsigned channels) {
+  return kh == 1 && channels >= 256 ? 2 : 1;
+}
+
 // Also overlap a full 3x3x512 filter for a 32-column team.
 inline constexpr unsigned folded_alternate_bytes = 9 * 512 * 32 / 16 * 17;
 
-// Match the Blackhole TTNN ResNet-50 HiFi2 schedule. A single K
+// Match TTNN ResNet-50 partial storage boundaries. A single K
 // block packs the signed BFP8_B result before bias. Multiple blocks
 // accumulate their BF16 partials in SRAM. Return the block width in
 // 16-channel faces, or zero for the single-block path.

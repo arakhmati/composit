@@ -13,8 +13,8 @@ import pytest
     reason="requires Blackhole TTSim and a RISC-V C++26 compiler",
 )
 @pytest.mark.parametrize("columns", [48, 80])
-@pytest.mark.parametrize("folded", [False, True])
-def test_bfp_reduce_retains_bf16_across_slices(tmp_path, columns, folded):
+@pytest.mark.parametrize("schedule", ["generic", "paired", "pointwise"])
+def test_bfp_reduce_retains_bf16_across_slices(tmp_path, columns, schedule):
     from mosaic.backends.sonic import blackhole_compiler, ttsim
     from mosaic.backends.sonic.blackhole_bfp import pack_stream_filter
 
@@ -35,7 +35,7 @@ def test_bfp_reduce_retains_bf16_across_slices(tmp_path, columns, folded):
     lhs[1, [1, 17]] = 5, 2
     weights[..., [1, 17]] = 260, -520
     expected = lhs @ weights[:, 0, 0].T
-    expected[1] = 260 if folded else 264
+    expected[1] = 260 if schedule == "paired" else 264
     expected[0] = 256
 
     source = tmp_path / "reduce.cpp"
@@ -47,6 +47,9 @@ asm(".equ SONIC_SPLIT, 1");
 asm(".equ SONIC_BFP8_WEIGHTS, 1");
 #ifdef SONIC_BFP8_FOLDED
 asm(".equ SONIC_BFP8_FOLDED, 1");
+#ifdef POINTWISE
+#define bh_bfp_reduce_math bh_bfp_reduce_math_k16
+#endif
 #endif
 using namespace sonic::blackhole;
 auto* const finished = reinterpret_cast<volatile unsigned*>(0xf000);
@@ -89,7 +92,9 @@ extern "C" void block() {
         tmp_path / "reduce.S",
         source,
         kernels=("blackhole_split.inc", "blackhole_bfp_reduce.inc"),
-        defines=(f"COLUMNS={columns}",) + (("SONIC_BFP8_FOLDED",) if folded else ()),
+        defines=(f"COLUMNS={columns}",)
+        + (("SONIC_BFP8_FOLDED",) if schedule != "generic" else ())
+        + (("POINTWISE",) if schedule == "pointwise" else ()),
         fidelity_phases=2,
     )
     result = ttsim.run(

@@ -9,8 +9,10 @@ namespace sonic::blackhole {
 // before high columns in each slice. Up to eight 8-row strips and eight
 // 16-column panels fit the two BF16 Dst halves. The caller waits
 // for both pipes before reusing Dst or switching the accumulator format.
-// Folded HiFi2 pairs consecutive faces. Both K counts must be even.
+// The folded K=32 path pairs consecutive faces. Both K counts must be even.
 extern "C" void bh_bfp_reduce_math(unsigned tiles, unsigned columns, unsigned strips, unsigned slice_tiles);
+// Complete both HiFi2 phases on each 16-channel face before advancing K.
+extern "C" void bh_bfp_reduce_math_k16(unsigned tiles, unsigned columns, unsigned strips, unsigned slice_tiles);
 
 extern "C" void bh_bfp_reduce_pack(float* out, unsigned columns, unsigned strips);
 

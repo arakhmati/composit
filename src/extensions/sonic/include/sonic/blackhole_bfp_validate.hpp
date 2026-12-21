@@ -76,7 +76,7 @@ constexpr bool storage(const Plan& p) {
 template <class Plan>
 consteval bool valid_folded_plan(const Plan& p) {
   constexpr int input = Plan::batch_input, last = Plan::size - 1;
-  if (!p.fits || std::size(p.workers) != 1 || p.stages != 1 || p.collective || p.cores != 120 ||
+  if (!p.fits || std::size(p.workers) != 1 || p.stages != 1 || p.collective || p.cores != folded_workers ||
       p.workers[0] != p.cores || input < 0 || p.batch_tiles < 2 || p.batch_tiles != Plan::Batch::layout.count ||
       Plan::Batch::layout.width != 8) return false;
 
@@ -157,7 +157,7 @@ consteval bool valid_folded_plan(const Plan& p) {
     // Window expansion is destructive for 3x3. A strided shortcut
     // preserves the original packed input for its sibling projection.
     if (k == 3 && p.slots[src].last_use != std::size_t(i)) return false;
-    if ((k == 3 || stride == 2) && !folded::shard_fits(p, src, k == 3 ? 256 : 400)) return false;
+    if ((k == 3 || stride == 2) && !folded::shard_fits(p, src, k == 3 ? 256 : 144)) return false;
     return folded::shard_fits(p, i, 144);
   };
 

@@ -11,9 +11,12 @@ namespace sonic::blackhole {
 // positive, with up to eight strips and eight 16-column panels.
 // Supply 256 bytes per panel and strip, aligned to 16 bytes. Each 8x16 result
 // is contiguous, in panel then strip order. TRISC0 can call
-// bh_partial_bias after unpack and math return. TRISC2 stays idle.
-// Folded HiFi2 pairs consecutive faces. All three K counts must be even.
+// bh_partial_bias after unpack and math return.
+// The folded K=32 path pairs consecutive faces. All three K counts must be even.
 extern "C" void bh_partial_math(unsigned tiles, unsigned columns, unsigned strips, unsigned slice_tiles,
                                 unsigned partial_tiles, float* partial);
+// Complete both HiFi2 phases on each 16-channel face before advancing K.
+extern "C" void bh_partial_math_k16(unsigned tiles, unsigned columns, unsigned strips, unsigned slice_tiles,
+                                    unsigned partial_tiles, float* partial);
 
 }  // namespace sonic::blackhole

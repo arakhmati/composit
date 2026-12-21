@@ -1,13 +1,13 @@
 #pragma once
 
+#include "blackhole_bfp_order.hpp"
 #include "blackhole_sram_port.hpp"
 
 namespace sonic::blackhole {
 
 // Keep each core's share contiguous. A stripe owns eight 8x16 chunks.
-// Each fits both its 144-byte packed payload and a 256-byte BF16 view
-// inside the original 512-byte allocation. Only the stride-two shortcut
-// needs both at once. The main branch still reads the packed tensor.
+// A 3x3 consumer may widen each 144-byte payload to 256 bytes in
+// place. A stride-two projection preserves the original packed view.
 struct BfpShard {
   unsigned page, group, first;
   BfpShard(const SramSpace& space, unsigned address)
@@ -43,7 +43,7 @@ struct BfpPort : SramPort<SramSpace> {
   // The packed port indexes chunks. Spatial readers index individual
   // 16-channel pixels inside the expanded view of the same stripes.
   template <bool Write, bool Pixels = false>
-  void span(const BfpShard& shard, const float* ptr, unsigned start, unsigned count, unsigned preserved = 0) {
+  void span(const BfpShard& shard, const float* ptr, unsigned start, unsigned count) {
     constexpr unsigned length = Pixels ? 64 : 8, bytes = Pixels ? 32 : 144;
     auto data = reinterpret_cast<__UINTPTR_TYPE__>(ptr);
     while (count) {
@@ -52,8 +52,6 @@ struct BfpPort : SramPort<SramSpace> {
       unsigned owner = shard.first + stripe - round * stream.workers;
       if (owner >= stream.workers) owner -= stream.workers;
       unsigned remote = reinterpret_cast<__UINTPTR_TYPE__>(shard.local(stream, owner));
-      if constexpr (Pixels)
-        if (preserved) remote += shard.owned(stream, owner, preserved) * 144;
       remote += (round * length + inside) * bytes;
       unsigned n = count < length - inside ? count : length - inside;
       transfer<Write>(grid::tile(owner), remote, data, n * bytes);
@@ -63,6 +61,47 @@ struct BfpPort : SramPort<SramSpace> {
       count -= n;
     }
   }
+
+  // A single packed row block occupies at most two stripes.
+  // Each reader issues at most 64 panels and no more than 128 reads.
+  void pointwise(BfpShard src, float* dst, unsigned strips, unsigned panels, unsigned rotate,
+                 unsigned lane, unsigned step, unsigned start, unsigned n) {
+    constexpr unsigned workers = folded_workers, page = DeviceIO::sram_stripe;
+    constexpr unsigned payload = 144, stripe_bytes = 8 * payload;
+    const auto arena = reinterpret_cast<__UINTPTR_TYPE__>(stream.arena);
+    auto* const regs = cmd;
+    regs[5] = tile;
+    regs[7] = 0x2090;
+    for (unsigned i = lane; i < panels; i += step) {
+      const unsigned p = (rotate + i) & (panels - 1);
+      const unsigned chunk = p * strips + start;
+      const unsigned stripe = chunk / 8, inside = chunk & 7;
+      const unsigned round = stripe / workers;
+      unsigned owner = stripe - round * workers + src.first;
+      if (owner >= workers) owner -= workers;
+      const auto target = reinterpret_cast<__UINTPTR_TYPE__>(dst + p * n * 36);
+      const unsigned base = arena + src.group * page + round * stripe_bytes;
+      const unsigned count = n < 8 - inside ? n : 8 - inside;
+      regs[0] = base + (owner < src.first ? page : 0) + inside * payload;
+      regs[2] = grid::tile(owner);
+      regs[3] = target;
+      regs[8] = count * payload;
+      regs[16] = 1;
+      while (regs[16]) {}
+      // Crossing worker zero advances the physical SRAM page. Crossing
+      // the tensor's first owner advances the local packed stripe.
+      if (count != n) {
+        if (++owner == workers) owner = 0;
+        regs[0] = base + (owner < src.first ? page : 0) + (owner == src.first ? stripe_bytes : 0);
+        regs[2] = grid::tile(owner);
+        regs[3] = target + count * payload;
+        regs[8] = (n - count) * payload;
+        regs[16] = 1;
+        while (regs[16]) {}
+      }
+    }
+  }
+
   void gather(unsigned address, float* ptr, unsigned start, unsigned count) {
     span<false>(BfpShard(stream, address), ptr, start, count);
     drain();
