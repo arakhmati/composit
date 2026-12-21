@@ -60,6 +60,10 @@ def test_prepare_norm(tmp_path):
     # All three independent arrays must be ready before the consumers.
     # The two levels of the 12-child tree each need arrival and release.
     assert [op["sync_events"] for op in prep] == [0, 0, 4]
+    first = 0
+    for op in prep:
+        assert op["first_worker"] == first
+        first = (first + op["workers"]) % run.plan["cores_per_stage"][0]
     assert sorted(op["dram_read_bytes"] - op["workers"] * 4 for op in prep) == [80 * 4, 128 * 4, 512 * 4]
     assert p["estimated_cycles"] < separate.plan["performance"]["estimated_cycles"]
     assert not any(op.get("prepare_norm") for op in separate.plan["performance"]["operations"])

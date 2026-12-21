@@ -97,7 +97,7 @@ struct Candidate {
       : plan(placement), policy(policy) {
     if (!plan.fits) return;
     unsigned loaded[Plan::size]{};
-    unsigned next_product = 0, replica_bytes = 0;
+    unsigned next_product = 0, replica_bytes = 0, norm_first = 0;
     int previous = -1;
     Estimate previous_initial;
     for (int i = 0; i < Plan::size; ++i) {
@@ -121,6 +121,11 @@ struct Candidate {
       const auto chips = plan.shard_count(i);
       if (a.prepare_norm) {
         prepare_cost(winner, initial, plan, i, t, rates);
+        // No barrier separates independent vectors. Rotate the first
+        // lane to distribute them over the grid instead of piling
+        // the short vectors onto the first few workers.
+        a.norm_first = norm_first;
+        norm_first = a.defer_barrier ? (norm_first + a.workers) % grid : 0;
       } else if (a.residual_relu) {
         winner = initial;
         residual_cost(winner, plan, i);
@@ -254,6 +259,7 @@ struct Search {
       // small tensors or different rates can favor separate operations.
       if constexpr (Plan::fuse && std::ranges::any_of(Plan::nodes, [](const auto& op) {
         if (op.rank() < 2) return false;
+        if (op.kind == Op::mean) return Plan::nodes[op.input()].kind == Op::transpose;
         if (op.kind == Op::divide) return Plan::nodes[op.input()].kind == Op::subtract;
         if (op.kind == Op::add) return Plan::nodes[op.input()].kind == Op::multiply;
         return (op.kind == Op::relu || op.kind == Op::gelu || op.kind == Op::silu) &&
@@ -374,7 +380,8 @@ struct Search {
       if (a.sfpu) out << ",\"sfpu\":true";
       if (a.local_residual) out << ",\"local_residual\":true";
       if (a.residual_relu) out << ",\"residual_relu\":true,\"fused_ops\":2";
-      if (a.prepare_norm) out << ",\"prepare_norm\":true,\"fused_ops\":2";
+      if (a.prepare_norm) out << ",\"prepare_norm\":true,\"fused_ops\":2,\"first_worker\":" << a.norm_first;
+      if (a.spatial_mean_tile) out << ",\"spatial_mean_tile\":" << a.spatial_mean_tile << ",\"fused_ops\":2";
       if (const auto bytes = op.secondary_reads()) out << ",\"dram_read_bytes_port1\":" << bytes;
       if (op.replay_words) out << ",\"replay_words_per_mma\":" << op.replay_words;
       if (op.padding_tiles) out << ",\"packer_zero_tiles\":" << op.padding_tiles;

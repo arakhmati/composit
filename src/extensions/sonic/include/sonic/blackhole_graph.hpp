@@ -21,6 +21,8 @@ struct Action {
   unsigned stage{}, readers{}, address{}, workers{1};
   bool split{}, distributed{};  // Compute on all ranks, keep the result in slices.
   bool prepare_norm{}, defer_barrier{};
+  unsigned norm_first{};  // Cyclic worker assignment within an independent preparation run.
+  unsigned spatial_mean_tile{};  // Channel strip width for a fused NHWC spatial mean.
   int convolution{-1};  // Execute at the channel consumer, after all its parameters exist.
   unsigned value_workers{};  // Cooperating V workers per eight Flash queries.
   unsigned groups{};  // Nonzero for spatial GroupNorm, before the affine transform.
@@ -98,6 +100,28 @@ struct Graph {
            op.dim(2) % 4 == 0 && actions[actions[i].args[0]].address >= local;
   }
 
+  // Remove a private transpose before spatial averaging. Keep the
+  // original channel order and never elide an observable NCHW result.
+  constexpr void fuse_spatial_mean(int i) {
+    const auto& op = nodes[i];
+    if (skip[i] || steps[i].method != Method::reduction || op.kind != Op::mean || op.axes.size() != 2) return;
+    const int t = actions[i].args[0];
+    const auto& layout = nodes[t];
+    if (skip[t] || layout.kind != Op::transpose || layout.rank() != 4 || !private_result(t)) return;
+    const auto axes = layout.axes.begin();
+    if (axes[0] != 0 || axes[1] != 3 || axes[2] != 1 || axes[3] != 2) return;
+    const auto reduction = op.axes.begin();
+    if (!((reduction[0] == 2 && reduction[1] == 3) || (reduction[0] == 3 && reduction[1] == 2))) return;
+    const unsigned channels = layout.dim(1);
+    if (channels % 16 || volumes[t] / volumes[i] < 4) return;
+    unsigned tile = 16;
+    // Keep at least 3/4 of the grid busy as strips get wider.
+    while (tile < 128 && channels % (2 * tile) == 0 && volumes[i] / (2 * tile) >= cores * 3 / 4) tile *= 2;
+    actions[i].spatial_mean_tile = tile;
+    actions[i].args[0] = layout.input();
+    skip[t] = true;
+  }
+
   constexpr unsigned parallelism(int i) const {
     const auto& op = kernel(i);
     const auto& first = nodes[actions[i].args[0]];
@@ -105,6 +129,8 @@ struct Graph {
     const auto volume = volumes[i];
     // A matrix unit owns a whole 8x16 result tile, Flash a whole strip of
     // eight queries. Never split one softmax denominator across workers.
+    if (actions[i].spatial_mean_tile)
+      return std::min<std::size_t>(cores, volume / actions[i].spatial_mean_tile);
     if (actions[i].layer_norm) return std::min<std::size_t>(cores, volume / n);
     if (actions[i].channel_chain) return std::min<std::size_t>(cores, volume / 16);
     if (actions[i].residual_relu) return std::min<std::size_t>(cores, volume / 64);
@@ -904,6 +930,7 @@ struct Graph {
     if (Model.fused && (channels || policy == Policy::fused_shards)) {
       if (single) for (int i = 0; i < size; ++i) layer_norm(*this, i);
       for (int i = size; i-- > 0;) {
+        if (single) fuse_spatial_mean(i);
         if (single && residual_relu(*this, i)) continue;
         channel_chain(*this, i, !single);
         if (policy == Policy::conv_norm) conv_norm(*this, i);

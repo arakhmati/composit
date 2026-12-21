@@ -192,8 +192,12 @@ class Emitter {
     const Shape shape(node.shape.begin(), node.shape.end());
     if (task.prepare_norm) {
       scratch.insert("Elementwise element");
+      if (task.norm_first)
+        code << "if(const unsigned lane=index>=" << task.norm_first << "?index-" << task.norm_first
+             << ":index+" << Plan.workers[task.stage] - task.norm_first << ";lane<" << task.workers << "){\n";
       code << "work.element.prepare_norm(io," << a << "," << b << "," << out << "," << Plan.volumes[i]
-           << ",index," << task.workers << ");\n";
+           << (task.norm_first ? ",lane," : ",index,") << task.workers << ");\n";
+      if (task.norm_first) code << "}\n";
       return;
     }
     code << "io.invalidate();\n";
@@ -263,6 +267,9 @@ class Emitter {
       } else if (steps[i].method == Method::softmax) {
         code << "work.element.softmax(io," << a << "," << out << "," << Plan.volumes[i] / shape.back()
              << "," << shape.back();
+      } else if (task.spatial_mean_tile) {
+        code << "work.element.spatial_mean<" << source.dim(3) << "," << Plan.volumes[first] / Plan.volumes[i]
+             << "," << task.spatial_mean_tile << ">(io," << a << "," << out << "," << Plan.volumes[i];
       } else if (steps[i].method == Method::reduction) {
         const auto input = strides(source, source.rank());
         Shape keep, reduced, stride;
@@ -513,7 +520,7 @@ class Emitter {
         }
         if ((preload(i) || pending) && Plan.workers[stage] > 1) code << "state.grid.barrier();\n";
         pending = false;
-        const bool subset = actions[i].workers < Plan.workers[stage];
+        const bool subset = !actions[i].norm_first && actions[i].workers < Plan.workers[stage];
         if (subset) code << "if(index<" << actions[i].workers << "){\n";
         if (const auto bytes = actions[i].replica_bytes)
           code << "io.local_rhs=replicate_filter(io,state.grid," << address(actions[i].args[1])

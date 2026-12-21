@@ -840,7 +840,11 @@ constexpr void other_cost(Estimate& e, const auto& p, int i, unsigned workers) {
   }
   if (a.groups || method == Method::softmax)
     e.loop_cycles = times(values, a.groups ? 36 : 86);
-  else if (method == Method::reduction) e.loop_cycles = firmware::reduction(p, i, values);
+  else if (a.spatial_mean_tile) {
+    const Count tile = a.spatial_mean_tile;
+    const Count peak = round_up_div(n / tile, lanes);
+    e.loop_cycles = times(peak, plus(times(input / n, 240 + 5 * tile), 380 + 8 * tile));
+  } else if (method == Method::reduction) e.loop_cycles = firmware::reduction(p, i, values);
   else if (op.kind == Op::transpose) {
     if (const auto planes = p.interleave(i)) {
       const unsigned tile = planes <= 32 ? 512 / planes / 16 * 16 : 512 / planes;

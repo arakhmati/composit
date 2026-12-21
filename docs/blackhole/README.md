@@ -542,10 +542,11 @@ The planner can reduce data movement and divide work across cores in several way
 * With a private `sqrt(variance + epsilon)` feeding a normalized channel
   kernel, a single-stage plan can prepare one reciprocal vector per
   forward pass. The compiler requires a channel vector and a scalar
-  supplied directly as inputs. The `prepare_norm` kernels can share
-  a final barrier when consecutive, and their `prepared_inverse`
-  consumers reuse the values across row teams. Visible or shared
-  intermediate results keep the original computation.
+  supplied directly as inputs. Consecutive `prepare_norm` kernels
+  share a final barrier and rotate `first_worker` across the grid to
+  balance short vectors. The `prepared_inverse` consumers reuse the
+  values across row teams. Visible or shared intermediate results
+  keep the original computation.
 * A private NHWC convolution followed by this inference BatchNorm
   can run as one [output kernel](../../src/extensions/sonic/include/sonic/blackhole_normalized_image.hpp).
   The output channel count must be a multiple of 16 and there must be
@@ -689,6 +690,13 @@ The planner can reduce data movement and divide work across cores in several way
 * Embedding workers whose index stride reaches a cache line read one
   ID word at a time. When converting planar images to interleaved channels,
   workers can take complete cache lines from every plane.
+* A single-stage spatial mean can read NHWC activations directly when
+  the intervening NCHW transpose is private, the channel count is a
+  multiple of 16 and there are at least four spatial positions. Each
+  worker accumulates `spatial_mean_tile` adjacent channels at a time,
+  visiting pixels in the original FP32 reduction order. For ResNet-50
+  at batch eight this avoids writing and rereading a 3,211,264-byte
+  transpose.
 * For evenly distributed activations whose readers agree on the row
   partition, each rank can reserve just its own band plus enough halo
   rows on both sides for all readers. The report records `band_bytes`

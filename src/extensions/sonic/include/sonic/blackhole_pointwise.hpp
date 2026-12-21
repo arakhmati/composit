@@ -284,6 +284,27 @@ struct Elementwise {
     }
   }
 
+  // Reduce a private NHWC -> NCHW transpose in place in the schedule.
+  // Each worker reads contiguous channel strips and visits spatial
+  // positions in the same order as the ordinary FP32 mean reduction.
+  template <unsigned Channels, unsigned Area, unsigned Tile, class IO>
+  void spatial_mean(IO& io, unsigned a, unsigned out, unsigned size, unsigned index, unsigned cores) {
+    static_assert(Tile <= block && Channels % Tile == 0 && Tile % 16 == 0);
+    const float factor = reciprocal(static_cast<float>(Area));
+    float* sums = scratch + block;
+    for (unsigned pos = index * Tile; pos < size; pos += cores * Tile) {
+      for (unsigned c = 0; c < Tile; ++c) sums[c] = 0;
+      const unsigned begin = (pos / Channels) * Channels * Area + pos % Channels;
+      for (unsigned j = 0; j < Area; ++j) {
+        io.read(a + (begin + j * Channels) * 4, scratch, Tile * 4);
+#pragma GCC unroll 8
+        for (unsigned c = 0; c < Tile; ++c) sums[c] += scratch[c];
+      }
+      for (unsigned c = 0; c < Tile; ++c) sums[c] *= factor;
+      io.write(out + pos * 4, sums, Tile * 4);
+    }
+  }
+
   template <class IO>
   void reduce(IO& io, Op op, unsigned a, unsigned out, unsigned size, unsigned rank,
               const unsigned* shape, const unsigned* strides_a, unsigned reduced_size,
