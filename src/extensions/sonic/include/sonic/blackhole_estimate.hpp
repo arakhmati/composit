@@ -344,30 +344,21 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
   if (!a.consume_words) e.access(p, a.args[0], lhs);
   // The upload includes a whole final 16-column panel for a packed RHS.
   const Count rhs = a.packed_rhs ? times(reads.rhs_panels, 64ull * k) : reads.rhs;
-  // A complete column can multicast one packed filter to ten workers.
   // Reserve a local copy only for a repeatedly read, unpadded filter.
-  // Its sender fetches the shared SRAM pages once. Count a delivered
-  // copy at each of the other nine tiles and one extra grid barrier.
+  // Each worker gathers its own shard directly from the striped L1.
+  // One private completion check suffices before the first unpack.
   // The unpacker takes only the low eight Z bits when addressing the
   // 16x16 FP32 panels in place. The cached BatchNorm epilogue also
   // needs its full parameter pitch (N/16) to fit an eight-bit field.
   const Count span = p.volumes[a.args[1]] * 4;
   if (teams > 1) {
-    // One sender on each column plus any team boundary inside it.
-    unsigned senders = workers / 10;
-    for (unsigned j = 1; j < teams; ++j)
-      senders += ChannelTeam::boundary(j, workers, teams) % 10 != 0;
     e.replica_bytes = span / teams;
-    e.access(p, a.args[1], Count(e.replica_bytes) * senders);
-    e.local_bytes = plus(e.local_bytes, Count(e.replica_bytes) * (workers - senders));
-    e.sync_events += 2 * firmware::barrier_levels(workers);
+    e.local_bytes = plus(e.local_bytes, Count(e.replica_bytes) * workers);
   } else if (image && row_input && a.packed_rhs && k % 16 == 0 && n % 16 == 0 && p.stages == 1 &&
       workers == e.grid && workers % 10 == 0 && p.actions[a.args[1]].preload &&
       (a.convolution < 0 || n < 4096) && span <= 256 * 1024 && p.sram_bytes + span <= p.capacity && rhs >= span * workers * 2) {
     e.replica_bytes = span;
-    e.access(p, a.args[1], span * (workers / 10));
-    e.local_bytes = plus(e.local_bytes, span * (workers / 10) * 9);
-    e.sync_events += 2 * firmware::barrier_levels(workers);
+    e.local_bytes = plus(e.local_bytes, span * workers);
   } else {
     e.access(p, a.args[1], times(rhs, pieces));
   }
@@ -569,13 +560,13 @@ constexpr unsigned try_channel_teams(Estimate& winner, const Estimate& initial, 
   auto& a = p.actions[i];
   const auto& op = p.kernel(i);
   const unsigned workers = work.workers, k = work.k, n = work.n;
-  // Below this issue volume a fresh per-team multicast costs more
+  // Below this issue volume a fresh per-team replica costs more
   // than the few filter panels it would replace.
   if (!sustained_stream(winner.mma, workers) || !p.actions[a.args[1]].preload || workers % 10 || workers != initial.grid ||
       k % 16 || k > 2048 || n >= 4096 || p.volumes[a.args[1]] != Count(k) * n) return 0;
   unsigned trials = 0;
   // A single 16-column tile offers no reuse of input rows across
-  // columns. Require enough spatial strips to amortize the multicast.
+  // columns. Require enough spatial strips to amortize replication.
   for (unsigned width : {128u, 64u, 32u}) {
     const unsigned teams = n / width, bytes = k * width * 4;
     if (teams < 2 || teams > workers / 2 || n % width || bytes > 256 * 1024 ||

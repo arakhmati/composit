@@ -4,7 +4,7 @@ namespace sonic::blackhole {
 
 // Workers in one team cover the entire spatial extent of one
 // contiguous range of output channels. Teams differ by at most one
-// worker. The compiler and both sides of the multicast use the same cuts.
+// worker. The compiler and all members of the team use the same cuts.
 struct ChannelTeam {
   unsigned id, first, end;
   static constexpr unsigned boundary(unsigned team, unsigned workers, unsigned teams) {
