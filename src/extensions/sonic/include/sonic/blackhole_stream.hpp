@@ -21,6 +21,7 @@ struct alignas(64) ConvStream : StreamLayout {
     unsigned batch, h, w, channels, oh, ow, oc, kh, kw, sh, sw, ph, pw;
     unsigned block_rows, block_columns;
     unsigned defer_stores, cut_strips, channel_teams;
+    unsigned retain_words, consume_words;
     Image::Divisors divisors{oh, ow, kw * channels};
     unsigned input_pitch = StreamLayout::input_pitch(block_rows, channels, kh, kw);
   };
@@ -30,8 +31,8 @@ struct alignas(64) ConvStream : StreamLayout {
   const float* local;
   float* arena;
 
-  // One writer per sequence number. Release a slot only after draining
-  // all accesses to it. A producer may already be one sequence ahead.
+  // One writer per sequence number. The producer announces acceptance
+  // by the NIU. The consumer checks completion before touching the slot.
   struct Signal {
     volatile unsigned value;
     void publish(unsigned n) {
@@ -43,7 +44,8 @@ struct alignas(64) ConvStream : StreamLayout {
       harts::fence();
     }
   };
-  Signal activations, filters, consumed, released, computed, packed, normalized, stored, finished[4];
+  Signal activations, filters, consumed, released, computed, packed, normalized, stored;
+  Signal issued, finished[4];
 
   struct alignas(64) Operands {
     float lhs[lhs_words], rhs[columns * depth];
@@ -52,19 +54,20 @@ struct alignas(64) ConvStream : StreamLayout {
   alignas(64) float norm[2][columns * 4];
   static_assert(output_tiles * 128 >= 2 * rows * columns);
 
-  // Each issuing hart owns a different NoC0 command buffer and transaction
-  // ID. The address planner guarantees aligned SRAM for both endpoints.
+  // BRISC and NCRISC own independent NoC0 command buffers. Give each
+  // operand and result bank its own transaction ID so waiting for one
+  // never drains traffic for the next. No additional L1 is required.
   struct Port {
+    static volatile unsigned* registers() { return reinterpret_cast<volatile unsigned*>(0xffb20000); }
     const ConvStream& stream;
-    volatile unsigned* const noc = reinterpret_cast<volatile unsigned*>(0xffb20000);
     volatile unsigned* cmd;
-    unsigned id, tile;
+    unsigned tile;
     Port(const ConvStream& s, unsigned port)
-        : stream(s), cmd(noc + port * (0x800 / 4)), id(port), tile(noc[0x148 / 4] & 0xfff) {
+        : stream(s), cmd(registers() + port * (0x800 / 4)), tile(registers()[0x148 / 4] & 0xfff) {
       cmd[1] = 0;
       cmd[4] = 0;
-      cmd[6] = port << 10;
     }
+    void select(unsigned id) { cmd[6] = id << 10; }
     template <bool Write>
     void copy(unsigned address, const float* ptr, unsigned bytes) {
       unsigned offset = address - DeviceIO::sram_base;
@@ -84,6 +87,8 @@ struct alignas(64) ConvStream : StreamLayout {
         cmd[7] = Write ? 0x12 : 0x2090;
         cmd[8] = n;
         cmd[16] = 1;
+        // Read back CMD_CTRL for every request before reprogramming
+        // the initiator or publishing the sequence to another hart.
         while (cmd[16]) {}
         bytes -= n;
         offset += n;
@@ -91,14 +96,23 @@ struct alignas(64) ConvStream : StreamLayout {
       }
     }
     void read(unsigned address, float* dest, unsigned bytes) { copy<false>(address, dest, bytes); }
-    void drain() {
-      while (noc[0x240 / 4 + id] & 255) {}
+    static void wait(unsigned id) {
+      while (registers()[0x240 / 4 + id] & 255) {}
       harts::fence();
     }
   };
 
   template <class Visit>
   void blocks(const Visit& visit) {
+    if (shape->retain_words || shape->consume_words) {
+      // Keep complete eight-pixel strips on the same worker in both
+      // convolutions, regardless of each stream's block dimensions.
+      for (unsigned row = first_row; row < end_row; row += shape->block_rows)
+        for (unsigned col = 0; col < shape->oc; col += shape->block_columns)
+          visit(row, col, Image::smaller(shape->block_rows, end_row - row),
+                Image::smaller(shape->block_columns, shape->oc - col));
+      return;
+    }
     if (shape->channel_teams > 1) {
       for (unsigned row = first_row; row < end_row; row += shape->block_rows)
         visit(row, first_col, Image::smaller(shape->block_rows, end_row - row), team_channels);
@@ -122,6 +136,7 @@ struct alignas(64) ConvStream : StreamLayout {
 
   void gather() {
     const auto& s = *shape;
+    if (s.consume_words) return;
     Port port(*this, 1);
     const unsigned k = s.kh * s.kw * s.channels;
     unsigned seq = 0;
@@ -131,6 +146,7 @@ struct alignas(64) ConvStream : StreamLayout {
       if (pitch == k && previous.reuse(row, nr)) return;
       for (unsigned start = 0; start < k; start += pitch) {
         if (seq >= 2) released.wait(seq - 1);
+        port.select(lhs_id(seq));
         auto* lhs = inputs[seq & 1].lhs;
         const unsigned count = Image::smaller(pitch, k - start);
         if (Image::pointwise(s.kh, s.kw, s.sh, s.sw, s.ph, s.pw)) {
@@ -146,7 +162,6 @@ struct alignas(64) ConvStream : StreamLayout {
         // the padding in the last strip before unpacking it.
         for (unsigned r = nr; r % 8; ++r)
           Image::zero_aligned(lhs + r * pitch, count);
-        port.drain();
         activations.publish(++seq);
       }
     });
@@ -155,20 +170,26 @@ struct alignas(64) ConvStream : StreamLayout {
   template <unsigned Pipe>
   void compute() {
     const auto& s = *shape;
-    unsigned seq = 0, group = 0, block = 0, cursor = 0;
+    unsigned seq = 0, group = 0, block = 0;
+    unsigned cursor = s.retain_words ? output_tiles * 128 - s.retain_words : 0;
     const unsigned k = s.kh * s.kw * s.channels;
     ActivationRows previous;
     blocks([&](unsigned row, unsigned col, unsigned nr, unsigned nc) {
       if constexpr (Pipe == 0) {
         // Keep a complete group until a different row interval starts.
         // The producer has a second bank for prefetching that interval.
-        if (s.input_pitch == k && !previous.reuse(row, nr)) {
+        if (!s.consume_words && s.input_pitch == k && !previous.reuse(row, nr)) {
           if (block) released.publish(++group);
           activations.wait(group + 1);
+          Port::wait(lhs_id(group));
         }
       }
-      if constexpr (Pipe == 2)
-        if (!s.defer_stores && block >= 2) stored.wait(block - 1);
+      if constexpr (Pipe == 2) {
+        if (!s.defer_stores && block >= 2) {
+          stored.wait(block - 1);
+          Port::wait(out_id(block));
+        }
+      }
       const unsigned strips = (nr + 7) / 8;
       auto* result = sums + (s.defer_stores ? cursor : (block & 1) * rows * columns);
       cursor += strips * 8 * nc;
@@ -176,11 +197,20 @@ struct alignas(64) ConvStream : StreamLayout {
       for (unsigned start = 0; start < k; start += depth) {
         const unsigned tiles = Image::smaller(depth, k - start) / 16;
         if constexpr (Pipe == 0) {
-          if (s.input_pitch != k && !offset) activations.wait(group + 1);
-          if (!local) filters.wait(seq + 1);
+          if (s.input_pitch != k && !offset) {
+            activations.wait(group + 1);
+            Port::wait(lhs_id(group));
+          }
+          if (!local) {
+            filters.wait(seq + 1);
+            Port::wait(rhs_id(seq));
+          }
           const float* filter = local ? local + (col - first_col) * k + start * 16 : inputs[seq & 1].rhs;
-          bh_split_unpack(inputs[group & 1].lhs + offset, filter, tiles, s.input_pitch, nc,
-                          local ? k : depth, strips);
+          // A retained row spans the complete pointwise reduction and
+          // never uses an activation signal or a gather transaction.
+          const float* lhs = s.consume_words ? sums + (output_tiles * 128 - s.consume_words) + (row - first_row) * k
+                                             : inputs[group & 1].lhs + offset;
+          bh_split_unpack(lhs, filter, tiles, s.input_pitch, nc, local ? k : depth, strips);
           if (!local) consumed.publish(++seq);
           offset += depth;
           if (s.input_pitch != k && (offset >= s.input_pitch || start + depth >= k)) {
@@ -210,14 +240,24 @@ struct alignas(64) ConvStream : StreamLayout {
     });
   }
 
+  // Share the reset and semaphore initialization across consecutive
+  // convolutions. Only BRISC can publish a job. The mailbox is outside
+  // the per-job signals so no worker can see a partially reset schedule.
+  void launch() {
+    issued.value = 0;
+    for (auto& signal : finished) signal.value = 0;
+    harts::start();
+  }
+
   [[noreturn]] void worker(unsigned role) {
-    harts::fence();
-    if (role == 0) compute<0>();
-    else if (role == 1) compute<1>();
-    else if (role == 2) compute<2>();
-    else gather();
-    finished[role].publish(1);
-    for (;;) harts::pause();
+    for (unsigned epoch = 1;; ++epoch) {
+      issued.wait(epoch);
+      if (role == 0) compute<0>();
+      else if (role == 1) compute<1>();
+      else if (role == 2) compute<2>();
+      else gather();
+      finished[role].publish(epoch);
+    }
   }
 
   template <class IO>
@@ -227,7 +267,7 @@ struct alignas(64) ConvStream : StreamLayout {
     workers = count;
     team_channels = job.oc;
     first_col = 0;
-    if (job.channel_teams > 1) {
+    if (job.channel_teams > 1 || job.retain_words || job.consume_words) {
       const ChannelTeam team(index, count, job.channel_teams);
       team_channels /= job.channel_teams;
       first_col = team.id * team_channels;
@@ -239,7 +279,6 @@ struct alignas(64) ConvStream : StreamLayout {
     arena = io.arena;
     local = io.local_rhs;
     reciprocal = ((1u << 24) + count - 1) / count;
-    for (auto& signal : finished) signal.value = 0;
     activations.value = 0;
     filters.value = 0;
     consumed.value = 0;
@@ -248,26 +287,34 @@ struct alignas(64) ConvStream : StreamLayout {
     packed.value = 0;
     normalized.value = 0;
     stored.value = 0;
-    bh_split_init();
     Port port(*this, 0);
     if (local) {
       // A replicated filter frees both RHS slots. Its K >= 16 and
       // K * oc <= 65536 guarantee room for four complete vectors.
+      port.select(rhs_id(0));
       ConvEpilogue{inputs[0].rhs}.load(port, job.mean, job.inverse, job.gain, job.bias, first_col, team_channels);
-      port.drain();
+      Port::wait(rhs_id(0));
     }
-    harts::start();
+    const unsigned epoch = issued.value + 1;
+    issued.publish(epoch);
     unsigned block = 0, seq = 0;
     const unsigned k = job.kh * job.kw * job.channels;
+    unsigned writes = 0;
     auto store = [&](const float* data, unsigned row, unsigned col, unsigned nr, unsigned nc) {
+      // Each ID carries at most 64 rows crossing at most one page
+      // boundary each. TRISC2 retires streaming stores on slot reuse.
+      // Deferred blocks use unique locations, so BRISC retires the
+      // old ID before reusing it.
+      const auto id = out_id(writes);
+      if (job.defer_stores && writes >= 2) Port::wait(id);
+      port.select(id);
+      ++writes;
       const unsigned out = job.output + (row * job.oc + col) * 4;
       if (nc == job.oc) port.copy<true>(out, data, nr * nc * 4);
       else for (unsigned r = 0; r < nr; ++r)
         port.copy<true>(out + r * job.oc * 4, data + r * nc, nc * 4);
-      port.drain();
     };
-    // When all outputs don't fit, release each slot after the next
-    // block starts and the previous write drains.
+    // Writes can proceed while BRISC is already staging another filter.
     unsigned prev_row = 0, prev_col = 0, prev_nr = 0, prev_nc = 0;
     auto store_previous = [&] {
       if (job.defer_stores || !block) return;
@@ -281,14 +328,17 @@ struct alignas(64) ConvStream : StreamLayout {
       } else {
         // Deferred results never wrap, but the two parameter banks do.
         if (job.defer_stores && block >= 2) normalized.wait(block - 1);
-        ConvEpilogue{norm[block & 1]}.load(port, job.mean, job.inverse, job.gain, job.bias, col, nc);
         for (unsigned start = 0; start < k; start += depth) {
           if (seq >= 2) consumed.wait(seq - 1);
+          port.select(rhs_id(seq));
+          // The first slice's completion covers the four normalization
+          // reads as well. At most eight panels touch three pages each.
+          if (start == 0)
+            ConvEpilogue{norm[block & 1]}.load(port, job.mean, job.inverse, job.gain, job.bias, col, nc);
           auto* rhs = inputs[seq & 1].rhs;
           const unsigned count = Image::smaller(depth, k - start);
           for (unsigned j = 0; j < nc; j += 16)
             port.read(job.weight + ((col + j) * k + start * 16) * 4, rhs + j * depth, count * 64);
-          port.drain();
           filters.publish(++seq);
           if (start == 0) store_previous();
         }
@@ -300,10 +350,10 @@ struct alignas(64) ConvStream : StreamLayout {
       prev_nc = nc;
     });
     store_previous();
-    for (auto& signal : finished) signal.wait(1);
-    harts::stop();
-    if (job.defer_stores) {
+    for (const auto& signal : finished) signal.wait(epoch);
+    if (job.defer_stores && !job.retain_words) {
       // All workers finish reading before the stores compete for NoC bandwidth.
+      port.select(0);
       grid.barrier();
       unsigned cursor = 0;
       blocks([&](unsigned row, unsigned col, unsigned nr, unsigned nc) {
@@ -311,6 +361,10 @@ struct alignas(64) ConvStream : StreamLayout {
         cursor += ((nr + 7) / 8) * 8 * nc;
       });
     }
+    // Grid signaling and ordinary DeviceIO both assume ID zero.
+    if (writes) Port::wait(out_id(0));
+    if (writes > 1) Port::wait(out_id(1));
+    port.select(0);
   }
 };
 

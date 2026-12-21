@@ -98,6 +98,8 @@ struct Candidate {
     if (!plan.fits) return;
     unsigned loaded[Plan::size]{};
     unsigned next_product = 0, replica_bytes = 0;
+    int previous = -1;
+    Estimate previous_initial;
     for (int i = 0; i < Plan::size; ++i) {
       if (plan.skip[i]) continue;
       auto& a = plan.actions[i];
@@ -199,8 +201,16 @@ struct Candidate {
         a.replica_bytes = winner.replica_bytes;
         replica_bytes = std::max(replica_bytes, winner.replica_bytes);
       }
-      total.accumulate(winner);
-      roofline.add(winner, chips, a.workers, rates);
+      if (a.stream && previous >= 0)
+        try_stream_pair(plan, previous, i, operations, previous_initial, initial, rates);
+      previous = a.stream ? i : -1;
+      if (a.stream) previous_initial = initial;
+    }
+    // A local pair can change the schedule of both adjacent streams.
+    for (int i = 0; i < Plan::size; ++i) {
+      if (plan.skip[i]) continue;
+      total.accumulate(operations[i]);
+      roofline.add(operations[i], plan.shard_count(i), plan.actions[i].workers, rates);
     }
     // All replicas share one tail reservation. A barrier separates uses.
     plan.sram_bytes += replica_bytes;
@@ -342,9 +352,15 @@ struct Search {
         const auto block = blocking::block(a.blocking, true);
         const auto pitch = StreamLayout::input_pitch(block.rows, plan.width(a.args[0]), image.kh, image.kw);
         out << ",\"riscv_cores_per_worker\":5,\"buffer_slots\":2,\"activation_pitch\":" << pitch;
+        out << ",\"noc_transaction_ids\":{\"activation\":[" << StreamLayout::lhs_id(0) << "," << StreamLayout::lhs_id(1)
+            << "],\"filter\":[" << StreamLayout::rhs_id(0) << "," << StreamLayout::rhs_id(1)
+            << "],\"output\":[" << StreamLayout::out_id(0) << "," << StreamLayout::out_id(1) << "]}";
         if (a.defer_stores) out << ",\"defer_stores\":true,\"cut_strips\":" << a.cut_strips;
         if (a.replica_bytes) out << ",\"resident_norm_bytes\":" << 16 * (plan.width(i) / a.channel_teams);
         if (a.channel_teams > 1) out << ",\"channel_teams\":" << a.channel_teams;
+        if (a.retain_words) out << ",\"retained_output_bytes\":" << 4 * a.retain_words;
+        if (a.consume_words) out << ",\"retained_input_bytes\":" << 4 * a.consume_words
+                                 << ",\"retained_from\":" << a.args[0];
       }
       if (a.replica_bytes) out << ",\"filter_replica_bytes\":" << a.replica_bytes;
       if (a.sfpu) out << ",\"sfpu\":true";

@@ -18,6 +18,12 @@ struct ChannelTeam {
 // Host and device share the bank geometry. A read may cross one 4 KiB
 // page per segment. Never wrap an eight-bit outstanding request count.
 struct StreamLayout {
+  // Blackhole has sixteen transaction counters. Give each slot its
+  // own ID so a consumer can wait while the next fill is in flight.
+  static constexpr unsigned rhs_id(unsigned seq) { return 2 * (seq & 1); }
+  static constexpr unsigned lhs_id(unsigned seq) { return 2 * (seq & 1) + 1; }
+  static constexpr unsigned out_id(unsigned block) { return 4 + (block & 1); }
+
   // A 104 KiB result bank holds 208 complete 8x16 outputs. It
   // doubles as two 64x128 panels for the pipelined fallback.
   static constexpr unsigned output_tiles = 208;

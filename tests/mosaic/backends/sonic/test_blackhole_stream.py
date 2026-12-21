@@ -30,7 +30,7 @@ def test_streamed_conv_norm_tail(tmp_path):
         variance = cnp.asarray(rng.random(channels, dtype=np.float32))
         return batch_norm(y, mean, variance, gain, bias)
 
-    # Three K slices (128 + 128 + 64) exercise a short final slice. Restart the harts
+    # Three K slices (128 + 128 + 64) exercise a short final slice. Reuse the harts
     # for padded 3x3 gathers and let a regular convolution read the panel
     # with only one valid pixel in the last strip.
     x = cnp.nn.relu(layer(tensor(1, 33, 33, 320), 64, 1))

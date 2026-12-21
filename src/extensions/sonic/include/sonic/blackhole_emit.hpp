@@ -34,6 +34,13 @@ class Emitter {
   static constexpr auto& nodes = Plan.nodes;
   static constexpr auto& steps = Plan.steps;
   static constexpr auto& actions = Plan.actions;
+  // A stream launch persists across jobs. Every worker in the grid
+  // must participate from launch through the final stop.
+  static_assert([] {
+    for (const auto& a : actions)
+      if (a.stream && (a.split || a.workers != Plan.workers[a.stage])) return false;
+    return true;
+  }(), "a stream requires the complete stage grid");
   std::ostringstream code;
   std::set<std::string> scratch;
 
@@ -215,7 +222,8 @@ class Emitter {
       for (auto d : source.shape) code << "," << d;
       for (int j = 1; j < 4; ++j) code << "," << shape[j];
       for (auto d : {node.kh, node.kw, node.sh, node.sw, node.ph, node.pw}) code << "," << d;
-      code << "," << block.rows << "," << block.columns << "," << task.defer_stores << "," << task.cut_strips << "," << task.channel_teams << "};\n"
+      code << "," << block.rows << "," << block.columns << "," << (task.defer_stores || task.retain_words)
+           << "," << task.cut_strips << "," << task.channel_teams << "," << task.retain_words << "," << task.consume_words << "};\n"
            << "work.stream.run(io,convolution_" << i << ",index," << task.workers << ",state.grid);\n";
       return;
     }
@@ -476,8 +484,15 @@ class Emitter {
         return loaded;
       };
       bool pending = (!Plan.collective && preload(-1)) || receive;
+      bool running = false;
       for (int i = 0; i < Plan.size; ++i) {
         if (Plan.skip[i] || actions[i].stage != stage) continue;
+        // BRISC can only push Tensix instructions when the matching
+        // TRISC is in reset. Return ownership before the next kernel.
+        if (running && !actions[i].stream) {
+          code << "harts::stop();\n";
+          running = false;
+        }
         if (actions[i].split) {
           if (pending) code << "state.grid.barrier();\n";
           pending = false;
@@ -493,11 +508,16 @@ class Emitter {
         if (const auto bytes = actions[i].replica_bytes)
           code << "io.local_rhs=replicate_filter(io,state.grid," << address(actions[i].args[1])
                << ",state.sram+" << (Plan.sram_bytes - bytes) / 4 << "," << bytes << "," << actions[i].channel_teams << ");\n";
+        if (actions[i].stream && !running) {
+          code << "bh_split_init();\nwork.stream.launch();\n";
+          running = true;
+        }
         command(i);
         if (actions[i].replica_bytes) code << "io.local_rhs=nullptr;\n";
         if (subset) code << "}\n";
         if (Plan.workers[stage] > 1 && !actions[i].defer_barrier) code << "state.grid.barrier();\n";
       }
+      if (running) code << "harts::stop();\n";
       const bool send = stage + 1 < Plan.stages && crossing(stage, true);
       if (Plan.collective && send) code << "state.grid.barrier();\n";
       code << (Plan.collective ? "}\n" : "break;}\n");

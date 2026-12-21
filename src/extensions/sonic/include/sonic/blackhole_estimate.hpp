@@ -304,7 +304,7 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     const Count filled = times(channels, op.kh * op.kw);
     if (filled > lhs / 4) zeroes = filled - lhs / 4;
   }
-  e.access(p, a.args[0], lhs);
+  if (!a.consume_words) e.access(p, a.args[0], lhs);
   // The upload includes a whole final 16-column panel for a packed RHS.
   const Count rhs = a.packed_rhs ? times(reads.rhs_panels, 64ull * k) : reads.rhs;
   // A complete column can multicast one packed filter to ten workers.
@@ -424,14 +424,14 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
       // row. As above, approximate coincident row and slice boundaries.
       const auto loads = dense && group == k ? round_up_div(reuse ? reads.input_blocks : reads.blocks, workers)
                                             : times(gathers * 8, std::max<Count>(groups, op.kh));
-      const auto input = plus(transfer, times(loads, address_cost));
+      const auto input = plus(transfer, a.consume_words ? 0 : times(loads, address_cost));
       const auto math = plus(issue, packing);
-      const auto output = plus(times(visits, 8 * 180), times(round_up_div(reads.blocks, workers), 1024));
+      const auto output = a.retain_words ? 0 : plus(times(visits, 8 * 180), times(round_up_div(reads.blocks, workers), 1024));
       // A worker can keep its entire interval of padded results
       // locally until all readers finish. Channel teams read the same
       // pixels, so overlapping their stores can block several readers
       // at once. A full per-worker filter has no such team fan-out.
-      if ((!e.replica_bytes || teams > 1) && peak <= StreamLayout::output_tiles) {
+      if (!a.retain_words && (!e.replica_bytes || teams > 1) && peak <= StreamLayout::output_tiles) {
         e.defer_stores = true;
         e.sync_events += 2 * firmware::barrier_levels(workers);
       }
@@ -441,7 +441,11 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
                                           : std::max({input, math, output});
       const auto extra = plus(plus(input, math), output) - longest;
       const auto panels = times(slices, round_up_div(reads.blocks, workers));
-      e.loop_cycles = plus(plus(4000, longest), round_up_div(extra, panels));
+      // The direct handoff skips the producer's store drain and the
+      // consumer's gather startup. Each accounts for half of the fill
+      // and drain charge on an independent stream.
+      const Count startup = a.consume_words ? 0 : 2000, drain = a.retain_words ? 0 : 2000;
+      e.loop_cycles = plus(plus(startup + drain, longest), round_up_div(extra, panels));
       if (!e.replica_bytes && e.defer_stores && sustained_stream(e.mma, workers)) {
         // BRISC stages every 16-column filter panel through the same
         // port that will issue the deferred stores. A depth slice can
@@ -532,6 +536,97 @@ constexpr unsigned try_channel_teams(Estimate& winner, const Estimate& initial, 
     }
   }
   return trials;
+}
+
+// Both halves of a local convolution pair own the same complete strips,
+// even if their block heights differ. Include the shorter final band on
+// every worker and the busiest worker's complete set of channel tiles.
+constexpr void strip_cost(Estimate& e, const auto& p, int i, unsigned index, Rates rates) {
+  const auto& a = p.actions[i];
+  auto work = product_work(p, i, a.workers);
+  const auto b = blocking::block(index, true);
+  const Count q = work.strips / a.workers, tail = work.strips % a.workers;
+  const Count bands = (a.workers - tail) * round_up_div(q, b.rows / 8) + tail * round_up_div(q + 1, b.rows / 8);
+  const Count panels = round_up_div(work.n, b.columns);
+  const Count joined = b.columns == 16 ? 0 : work.nt - (work.n % b.columns == 16);
+  work.peak = (q + (tail != 0)) * work.nt;
+  const blocking::Reads reads{work.rows * panels * work.k * 4, bands * work.n * work.k * 4,
+                              joined * work.strips, panels * work.strips, bands * work.nt, {}, bands * panels};
+  // The initial estimate charges the output access. A retained output
+  // never reaches striped SRAM. Its input and filter transfers still do.
+  if (a.retain_words) e.local_bytes = 0;
+  product_cost(e, p, i, work, reads, index, true);
+  e.finish({}, a.workers, 1, rates);
+}
+
+// Keep a private, single-use feature map at the end of the producer's
+// existing result bank. The next stream reads it in place while using
+// only the disjoint prefix of that bank for its own output.
+constexpr void try_stream_pair(auto& p, int first, int second, auto& operations,
+                               Estimate producer, Estimate consumer, Rates rates) {
+  auto& a = p.actions[first];
+  auto& b = p.actions[second];
+  const auto& conv = p.kernel(second);
+  // Both legs dispatch locally to the same grid. No Ethernet command
+  // or ownership change can intervene between the two scratch uses.
+  if (p.stages != 1 || a.split || b.split || a.stage != b.stage || a.workers != b.workers ||
+      a.workers != p.workers[a.stage] || a.consume_words || a.channel_teams != 1 ||
+      b.channel_teams != 1 || b.args[0] != first ||
+      !p.private_result(first) || p.slots[first].last_use != std::size_t(second) ||
+      conv.kh != 1 || conv.kw != 1 || conv.ph || conv.pw || conv.sh != 1 || conv.sw != 1) return;
+  const unsigned channels = p.width(first);
+  // The producer must pack all channels at once and the consumer
+  // must unpack them in one slice. The last strip can be partial.
+  if (channels > StreamLayout::columns || channels > StreamLayout::depth) return;
+  const Count strips = round_up_div(p.volumes[first] / channels, 8);
+  if (strips < a.workers) return;
+  const Count retained = round_up_div(strips, a.workers) * 8 * channels;
+  constexpr Count capacity = StreamLayout::output_tiles * 128;
+  if (retained >= capacity) return;
+  a.retain_words = b.consume_words = retained;
+  auto choose = [&](int i, Estimate& estimate) {
+    const auto& leg = p.actions[i];
+    Estimate best{};
+    unsigned selected = 0;
+    for (unsigned index : {4u, 7u, 8u, 5u}) {
+      const auto block = blocking::block(index, true);
+      if (blocking::patch_channels(p, i, index, true)) continue;
+      auto trial = estimate;
+      strip_cost(trial, p, i, index, rates);
+      if (!trial.stream || trial.replica_bytes != leg.replica_bytes) continue;
+      if (i == second) {
+        // In pipelined mode, the second output panel starts at a
+        // fixed offset even if the first panel is short.
+        const Count occupied = trial.defer_stores ? round_up_div(strips, b.workers) * 8 * p.width(second)
+            : StreamLayout::rows * StreamLayout::columns + block.rows * block.columns;
+        if (occupied + retained > capacity) continue;
+      }
+      ++operations[i].alternatives;
+      if (!selected || trial.estimated_cycles < best.estimated_cycles) {
+        best = trial;
+        selected = index;
+      }
+    }
+    estimate = best;
+    return selected;
+  };
+  const unsigned source = choose(first, producer), dest = choose(second, consumer);
+  auto& before = operations[first];
+  auto& after = operations[second];
+  if (!source || !dest ||
+      producer.estimated_cycles + consumer.estimated_cycles >= before.estimated_cycles + after.estimated_cycles) {
+    a.retain_words = b.consume_words = 0;
+    return;
+  }
+  a.blocking = source;
+  b.blocking = dest;
+  a.cut_strips = b.cut_strips = 1;
+  a.defer_stores = false;
+  b.defer_stores = consumer.defer_stores;
+  producer.alternatives = before.alternatives;
+  consumer.alternatives = after.alternatives;
+  before = producer;
+  after = consumer;
 }
 
 // Flash workers take every team-th query strip. The worker assigned

@@ -35,7 +35,7 @@ inline void pause() { asm volatile(".word 0x0100000f" ::: "memory"); }
 
 inline volatile unsigned* debug() { return reinterpret_cast<volatile unsigned*>(0xffb12000); }
 
-// BRISC initializes all shared state while the other four harts are in reset.
+// BRISC initializes the shared mailboxes while the other harts are in reset.
 inline void start() {
   auto* regs = debug();
   regs[0x228 / 4] = reinterpret_cast<__UINTPTR_TYPE__>(bh_trisc0);

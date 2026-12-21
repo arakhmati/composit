@@ -510,8 +510,19 @@ The planner can reduce data movement and divide work across cores in several way
   and TRISC2 packs results. TRISC0 applies the SFPU epilogue after the
   matrix and pack queues drain. The compiler emits the geometry and
   indexing reciprocals into the same firmware image as the other layers.
-  `buffer_slots=2` selects two operand slots in the kernel scratch union. Sequence numbers protect slot reuse and
-  hardware semaphores protect the destination registers.
+  Consecutive stream convolutions share a single launch of the four
+  helper processors. BRISC initializes the destination semaphore once,
+  publishes each job with a new sequence number, and waits for all four
+  acknowledgments before reusing the scratch. Before any ordinary
+  kernel runs, BRISC resets the helpers to reclaim the Tensix queues.
+  `buffer_slots=2` selects two operand slots in the kernel scratch union.
+  `noc_transaction_ids` lists the two IDs reserved for each of the
+  activation, filter and output transfers. NCRISC and BRISC publish a
+  sequence number once the NoC accepts a slot's requests. TRISC0 waits
+  for that slot's reads before unpacking, so the next slot can fill
+  concurrently. TRISC2 checks that a previous store has finished before
+  overwriting its result slot. BRISC drains both output IDs before
+  returning. Hardware semaphores protect the destination registers.
   Each 128-word depth slice runs one call per TRISC for the entire block.
   Up to eight strips reuse a single filter unpack at each depth step.
   One semaphore exchange hands all the rows of a 16-column panel to the
@@ -545,6 +556,17 @@ The planner can reduce data movement and divide work across cores in several way
   a complete column of strips. `cut_strips` is the number of tiles in
   one unit of work. An aligned cut can save repeated operand reads,
   at the cost of assigning extra tiles to the busiest worker.
+* Adjacent streamed convolutions can pass a private feature map directly
+  through the same 104 KiB result bank. Both assign the same eight-pixel
+  strips to each worker. The producer leaves up to 128 channels in the
+  tail of the bank. A stride-one, unpadded 1×1 consumer unpacks those
+  rows in place and writes its own results in the disjoint prefix.
+  `retained_output_bytes` and `retained_input_bytes` report the same
+  reservation per worker, including padding on the busiest worker.
+  `retained_from` identifies the producer. This skips the shared SRAM
+  store and gather while keeping the graph's arena layout unchanged.
+  The planner requires a single reader, the same full grid on one chip
+  and a lower combined cost after accounting for uneven strip counts.
 * The [SFPU max-pool kernel](../../src/extensions/sonic/include/sonic/blackhole_image.hpp)
   combines four neighboring outputs (`pool_strip_pixels=4`) for a
   64-channel 3×3 window with stride 2 and padding 1. It reads up to nine
