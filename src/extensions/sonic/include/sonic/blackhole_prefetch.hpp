@@ -36,7 +36,7 @@ consteval auto pin_inputs(Plan p) {
     const auto align = p.packed_input[i] ? 2 * Plan::stripe : 64u;
     const auto start = high + ((a.address - high) & (align - 1));
     const auto end = start + arena::detail::align(p.volumes[i] * 4);
-    if (end > (Plan::capacity - tail) * workers) continue;
+    if (end > ((Plan::capacity - tail) / Plan::stripe * Plan::stripe) * workers) continue;
     a.address = Plan::local + start;
     a.pinned = true;
     a.load_before = -1;
@@ -51,7 +51,7 @@ consteval auto pin_inputs(Plan p) {
 // at its point of use. Extend input lifetimes backwards into holes in that
 // layout, without increasing the peak or moving an activation.
 template <class Plan>
-consteval auto prefetch_plan(Plan plan) {
+consteval auto prefetch_plan(Plan plan, std::size_t arena = 0) {
   // A pipeline can receive into the arena asynchronously. Its transfers
   // and rank-relative halos retain their original stage-local schedule.
   if (plan.stages != 1 || plan.collective) return plan;
@@ -83,7 +83,8 @@ consteval auto prefetch_plan(Plan plan) {
     next[i] = ready;
   }
   next[Plan::size] = Plan::size;
-  const unsigned limit = Plan::local + (plan.sram_bytes - tail) * plan.workers[0];
+  // Appended session storage is exclusive for all forward passes.
+  const unsigned limit = Plan::local + ((arena ? arena : plan.sram_bytes) - tail) * plan.workers[0];
   // Transactions 0..5 are the stream banks. Leave 6, 7 and 15 to kernels.
   // Independent completion counters let one layer start while later
   // layers are still filling. A channel is reused only after a barrier.

@@ -91,6 +91,7 @@ def test_local_residual_page_tail(tmp_path):
     ops = run.plan["performance"]["operations"]
     (op,) = (op for op in ops if op.get("residual_relu"))
     assert op["local_residual"] and op["sfpu"]
+    assert op["reuse_operand"] in (0, 1)
     # The next operation has no preload barrier to release this output.
     assert op["sync_events"] == 4
     assert op["workers"] == op["grid_workers"] == 120

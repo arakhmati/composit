@@ -643,6 +643,26 @@ struct Graph {
         if (packed_input[i] && actions[i].preload)
           padded[2*actions[i].load_before].bytes += stripe - 64;
       }
+      // A local residual reads both pages into Dst before overwriting
+      // either of them. If this is an operand's final reader, extend
+      // that operand's allocation through the result's last use. Keep
+      // any further aliases tied to the original owner of the storage.
+      if constexpr (Reuse) {
+        for (int i = 0; i < size; ++i) {
+          const auto& a = actions[i];
+          if (skip[i] || !a.residual_relu || !align[i] || a.workers != workers[0]) continue;
+          const int lhs = root(a.args[0]), rhs = root(a.args[1]);
+          if (!align[lhs] || !align[rhs]) continue;
+          for (const int src : {lhs, rhs}) {
+            if (slots[src].last_use != std::size_t(i) || slots[src].bytes != slots[i].bytes) continue;
+            int owner = 2 * src + 1;
+            if (padded[owner].reuse_from >= 0) owner = padded[owner].reuse_from;
+            padded[owner].last_use = std::max(padded[owner].last_use, padded[2*i+1].last_use);
+            padded[2*i+1].reuse_from = owner;
+            break;
+          }
+        }
+      }
       const auto trial = arena::plan<~0uz>(padded, 0, true);
       const auto bytes = ((trial.required_bytes + page - 1) / page) * stripe;
       if (bytes <= capacity && (bytes <= std::min(required, sram_bytes) || bytes + 256 * 1024 <= capacity)) {

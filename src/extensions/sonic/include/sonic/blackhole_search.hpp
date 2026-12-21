@@ -296,7 +296,7 @@ struct Search {
 
   static constexpr auto scheduled = [] consteval {
     auto plan = [] consteval {
-      if constexpr (Resident) return prefetch_plan(pin_inputs(best.plan));
+      if constexpr (Resident) return prefetch_plan(pin_inputs(best.plan), best.plan.sram_bytes);
       else return prefetch_plan(best.plan);
     }();
     select_stream_layout(plan);
@@ -419,7 +419,14 @@ struct Search {
       }
       if (a.replica_bytes) out << ",\"filter_replica_bytes\":" << a.replica_bytes;
       if (a.sfpu) out << ",\"sfpu\":true";
-      if (a.local_residual) out << ",\"local_residual\":true";
+      if (a.local_residual) {
+        out << ",\"local_residual\":true";
+        for (int j : {0, 1})
+          if (a.address == plan.actions[a.args[j]].address) {
+            out << ",\"reuse_operand\":" << j;
+            break;
+          }
+      }
       if (a.residual_relu) out << ",\"residual_relu\":true,\"fused_ops\":2";
       if (a.prepare_norm) out << ",\"prepare_norm\":true,\"fused_ops\":2,\"first_worker\":" << a.norm_first;
       if (a.spatial_mean_tile) out << ",\"spatial_mean_tile\":" << a.spatial_mean_tile << ",\"fused_ops\":2";
