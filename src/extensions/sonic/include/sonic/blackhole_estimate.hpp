@@ -286,7 +286,7 @@ constexpr void stem_cost(Estimate& e, const auto& p, int i, const ProductWork& w
   // Every patch word is copied once from the line ring to the two
   // unpack buffers. Both operands' K tails are zeroed once per worker.
   e.scalar_ops = work.strips * 8 * 147 * 2 + workers * 13 * (64 + 8) +
-                 epilogue_cost(blocks, work.strips, 4 * work.strips, p.nodes[i].kind == Op::relu);
+                 epilogue_cost(blocks, work.strips, 4 * work.strips, 4 * work.strips, p.nodes[i].kind == Op::relu);
   const Count bytes = round_up_div(e.local_bytes + e.dram_read_bytes, workers);
   e.loop_cycles = 2800 + peak * (40 * 64 + 2 * 320) + round_up_div(bytes * 5, 16);
 }
@@ -430,7 +430,8 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
       // A private filter frees the RHS bank for permanent parameters.
       const Count norm = e.stream && e.replica_bytes ? times(workers, n / teams * 4) : reads.rhs_panels * 64;
       for (int j = 2; j < 6; ++j) e.access(p, a.args[j], norm);
-      const auto issue = epilogue_cost(reads.blocks, reads.lhs_strips, peak * workers, p.nodes[i].kind == Op::relu);
+      const auto issue = epilogue_cost(reads.blocks, reads.lhs_strips, peak * workers,
+                                       reads.panels.register_tiles, p.nodes[i].kind == Op::relu);
       e.scalar_ops = plus(e.scalar_ops, issue);
     }
   } else {

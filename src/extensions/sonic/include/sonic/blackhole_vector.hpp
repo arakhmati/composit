@@ -31,12 +31,13 @@ constexpr unsigned vector_cost(graph::Op, unsigned count) { return 72 + (8 + 2) 
 constexpr unsigned affine_cost(unsigned count) { return 88 + (12 + 2) * (count / 64); }
 constexpr unsigned normalized_cost(unsigned count) { return 112 + (20 + 2) * (count / 64); }
 
-// Broadcast all four parameter vectors into Dst once for the whole
-// block. Each eight-row strip adds one unpack and completion poll, then
-// the same normalized sequence, REPLAY and PACR per 64 padded values.
+// Each tile issues two groups of 64 values. In a 32-, 64- or
+// 128-channel panel the four vectors stay in LRegs across a batch of
+// strips, saving eight loads per group. Charge their initial loads
+// and address updates to the fixed strip cost.
 constexpr unsigned long long epilogue_cost(unsigned long long blocks, unsigned long long strips,
-                                           unsigned long long tiles, bool relu) {
-  return 112 * blocks + 24 * strips + (22 + (relu ? 6 : 0)) * (2 * tiles);
+                                           unsigned long long tiles, unsigned long long register_tiles, bool relu) {
+  return 112 * blocks + 24 * strips + (22 + (relu ? 6 : 0)) * (2 * tiles) - 16 * register_tiles;
 }
 
 constexpr bool vector_nonlinear(graph::Op op, bool scale, bool normalize) {
