@@ -21,7 +21,7 @@ struct SramPort {
   }
   void select(unsigned id) { cmd[6] = id << 10; }
   template <bool Write>
-  void copy(unsigned address, const float* ptr, unsigned bytes) {
+  void copy(unsigned address, const float* ptr, unsigned bytes, const float* base = nullptr) {
     unsigned offset = address - DeviceIO::sram_base;
     unsigned data = reinterpret_cast<__UINTPTR_TYPE__>(ptr);
     while (bytes) {
@@ -30,7 +30,7 @@ struct SramPort {
       // rounding error < 1/256, less than the smallest nonzero fraction.
       const unsigned group = (page * stream.reciprocal) >> 24;
       const unsigned owner = grid::tile(page - group * stream.workers);
-      const unsigned remote = reinterpret_cast<__UINTPTR_TYPE__>(stream.arena) + group * 4096 + inside;
+      const unsigned remote = reinterpret_cast<__UINTPTR_TYPE__>(base ? base : stream.arena) + group * 4096 + inside;
       const unsigned n = bytes < 4096 - inside ? bytes : 4096 - inside;
       cmd[0] = Write ? data : remote;
       cmd[2] = Write ? tile : owner;

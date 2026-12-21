@@ -250,7 +250,7 @@ class Emitter {
       for (auto d : {node.kh, node.kw, node.sh, node.sw, node.ph, node.pw}) code << "," << d;
       code << "," << block.rows << "," << block.columns << "," << (task.defer_stores || task.retain_words)
            << "," << task.cut_strips << "," << task.channel_teams << "," << task.retain_words << "," << task.consume_words
-           << "," << task.tiled_input << "," << task.tiled_output << "};\n"
+           << "," << task.tiled_input << "," << task.tiled_output << "," << bool(task.sampled_bytes) << "};\n"
            << "work.stream.run(io,convolution_" << i << ",index," << task.workers << ",state.grid);\n";
       return;
     }

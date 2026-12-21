@@ -219,8 +219,18 @@ struct Candidate {
       if (a.stream) previous_initial = initial;
     }
     // A local pair can change the schedule of both adjacent streams.
+    select_stream_layout(plan);
     for (int i = 0; i < Plan::size; ++i) {
       if (plan.skip[i]) continue;
+      if (const auto bytes = plan.actions[i].sampled_bytes) {
+        // Compaction precedes the projection and has its own barrier.
+        Estimate gather;
+        gather.grid = plan.actions[i].workers;
+        gather.local_bytes = bytes;
+        gather.sync_events = 2 * firmware::barrier_levels(gather.grid);
+        gather.finish({}, gather.grid, 1, rates);
+        operations[i].accumulate(gather);
+      }
       total.accumulate(operations[i]);
       roofline.add(operations[i], plan.shard_count(i), plan.actions[i].workers, rates);
     }
@@ -299,7 +309,6 @@ struct Search {
       if constexpr (Resident) return prefetch_plan(pin_inputs(best.plan), best.plan.sram_bytes);
       else return prefetch_plan(best.plan);
     }();
-    select_stream_layout(plan);
     return plan;
   }();
 
@@ -397,6 +406,7 @@ struct Search {
       if (plan.pool_strip(i)) out << ",\"pool_strip_pixels\":4";
       if (a.tiled_output) out << ",\"output_tile\":[8,128]";
       if (a.stream) {
+        if (a.sampled_bytes) out << ",\"sampled_input_bytes\":" << a.sampled_bytes;
         if (a.tiled_input) out << ",\"input_tile\":[8,128]";
         const auto& image = plan.kernel(i);
         const auto block = blocking::block(a.blocking, true);

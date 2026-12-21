@@ -50,6 +50,15 @@ consteval void select_stream_layout(Plan& p) {
     if (p.skip[i]) continue;
     a.tiled_output = !row[root(i)];
     a.tiled_input = a.stream && !row[root(Plan::root(a.args[0]))];
+    // Many channel teams would otherwise gather the same strided
+    // pixels independently. A replicated 1x1 filter leaves the second
+    // RHS slot free on every worker until the end-of-operation barrier.
+    if (!a.tiled_input || !a.replica_bytes || a.channel_teams < 8 || a.workers != p.workers[0] ||
+        p.kernel(i).sw == 1 || !p.barrier_after(i)) continue;
+    const auto pixels = p.volumes[i] / p.width(i);
+    const auto words = pixels * p.width(a.args[0]);
+    if (pixels % 8 == 0 && words <= a.workers * StreamLayout::columns * depth)
+      a.sampled_bytes = words * sizeof(float);
   }
 }
 }  // namespace sonic::blackhole

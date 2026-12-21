@@ -23,7 +23,7 @@ struct alignas(64) ConvStream : StreamLayout {
     unsigned block_rows, block_columns;
     unsigned defer_stores, cut_strips, channel_teams;  // Zero cut_strips selects a rectangular partition.
     unsigned retain_words, consume_words;
-    bool tiled_input{}, tiled_output{};
+    bool tiled_input{}, tiled_output{}, sampled_input{};
     Image::Divisors divisors{oh, ow, kw * channels};
     bool shift = channel_teams > 1 && shift_window(channels, kh, kw, sh, sw, ph, pw, block_columns);
     bool staged = shift && staged_filter(channels, sw, block_columns);
@@ -147,11 +147,14 @@ struct alignas(64) ConvStream : StreamLayout {
   // Each panel is [BHW, depth]. Bring whole 8x128 tiles directly
   // into the unpacker's buffer, preserving the original K order.
   static void gather_tiles(Port& port, float* dest, const Geometry& s, unsigned row, unsigned nr,
-                           unsigned start, unsigned count) {
+                           unsigned start, unsigned count, const float* sampled = nullptr) {
     const unsigned pixels = s.batch * s.h * s.w;
     for (unsigned k = start; k < start + count; k += depth) {
       const unsigned panel = s.input + k * pixels * 4;
-      if (s.sh == 1 && s.sw == 1) {
+      if (sampled) {
+        const unsigned offset = k * (s.batch * s.oh * s.ow) + row * depth;
+        port.copy<false>(DeviceIO::sram_base + offset * 4, dest, nr * depth * 4, sampled);
+      } else if (s.sh == 1 && s.sw == 1) {
         port.read(panel + row * depth * 4, dest, nr * depth * 4);
       } else {
         for (unsigned j = 0; j < nr; ++j) {
@@ -165,6 +168,22 @@ struct alignas(64) ConvStream : StreamLayout {
       for (unsigned r = nr; r % 8; ++r) Image::zero_aligned(dest + r * depth, depth);
       dest += ((nr + 7) & ~7u) * depth;
     }
+  }
+
+  // Each worker gathers at most sixteen aligned pages (128 reads).
+  // Publish the dense panel only after every page owner has finished.
+  void sample_input(Port& port, const Geometry& s, grid::Grid& grid) {
+    const unsigned pixels = s.batch * s.oh * s.ow;
+    port.select(6);
+    auto* dest = filter_slot(1);
+    for (unsigned page = index; page < pixels / 8 * (s.channels / depth); page += workers) {
+      const unsigned panel = page / (pixels / 8);
+      gather_tiles(port, dest, s, page * 8 - panel * pixels, 8, panel * depth, depth);
+      dest += 8 * depth;
+    }
+    Port::wait(6);
+    port.select(0);
+    grid.barrier();
   }
 
   void gather() {
@@ -191,7 +210,7 @@ struct alignas(64) ConvStream : StreamLayout {
         auto* lhs = activation(seq);
         const unsigned count = Image::smaller(pitch, k - start);
         if (s.tiled_input) {
-          gather_tiles(port, lhs, s, row, nr, start, count);
+          gather_tiles(port, lhs, s, row, nr, start, count, s.sampled_input ? filter_slot(1) : nullptr);
           activations.publish(++seq);
           continue;
         }
@@ -350,6 +369,7 @@ struct alignas(64) ConvStream : StreamLayout {
     normalized.value = 0;
     stored.value = 0;
     Port port(*this, 0);
+    if (job.sampled_input) sample_input(port, job, grid);
     if (local) {
       // With a replicated filter, stage the normalization vectors once.
       port.select(rhs_id(0));
