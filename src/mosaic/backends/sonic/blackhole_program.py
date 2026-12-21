@@ -265,11 +265,10 @@ class BlackholeProgram:
                 resident=resident,
             )
             try:
-                self.firmware, self._layout = self._build(False)
-                plan["l1_firmware_bytes"] = (len(self.firmware) + 63) & ~63
-                self.arena_bytes = self.required_bytes = self._layout["reserved"] + plan["l1_firmware_bytes"]
-                if self.required_bytes > limit:
-                    raise MemoryError(f"Blackhole firmware and scratch require {self.required_bytes} L1 bytes")
+                stream = resident and any(
+                    op.get("riscv_cores_per_worker") == 5 for op in plan["performance"]["operations"]
+                )
+                self._fit_firmware(plan, limit, stream)
                 break
             except MemoryError:
                 # Feed the failed policy back to the compile-time search.
@@ -284,7 +283,27 @@ class BlackholeProgram:
         )
         self._shapes = [tuple(graph.nodes[key]["shapes"][0]) for key in outputs]
 
-    def _build(self, profile):
+    def _fit_firmware(self, plan, limit, stream):
+        # A resident image is uploaded once. Spend spare L1 on faster
+        # controller loops, then retry the same schedule at minimum size
+        # before asking the graph planner to choose a different schedule.
+        for optimize in (("-O3", "-Os") if stream else ("-Os",)):
+            try:
+                firmware, layout = self._build(False, optimize)
+                code = (len(firmware) + 63) & ~63
+                required = layout["reserved"] + code
+                if required > limit:
+                    raise MemoryError(f"Blackhole firmware and scratch require {required} L1 bytes")
+            except MemoryError:
+                if optimize == "-Os":
+                    raise
+                continue
+            self.firmware, self._layout = firmware, layout
+            self.arena_bytes = self.required_bytes = required
+            plan.update(l1_firmware_bytes=code, firmware_optimization=optimize)
+            return
+
+    def _build(self, profile, optimize="-Os"):
         path = self.assembly_path
         if profile:
             path = path.with_suffix(".profile.S")
@@ -296,12 +315,12 @@ class BlackholeProgram:
             profile=profile,
             fidelity_phases=self._fidelity_phases,
             kernels=("blackhole_tile.inc", "blackhole_vector.inc", "blackhole_split.inc"),
-            optimize="-Os",
+            optimize=optimize,
         )
 
     @cached_property
     def profile_firmware(self):
-        firmware, layout = self._build(True)
+        firmware, layout = self._build(True, self.plan["firmware_optimization"])
         if layout != self._layout:
             raise RuntimeError("Sonic profiling changed the graph layout")
         return firmware

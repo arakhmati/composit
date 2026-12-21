@@ -291,11 +291,28 @@ struct Elementwise {
   void spatial_mean(IO& io, unsigned a, unsigned out, unsigned size, unsigned index, unsigned cores) {
     static_assert(Tile <= block && Channels % Tile == 0 && Tile % 16 == 0);
     const float factor = reciprocal(static_cast<float>(Area));
-    float* sums = scratch + block;
+    // Reserve the last strip for sums. Accumulate several consecutive
+    // positions in registers before writing each channel back to L1.
+    constexpr unsigned group = 6;
+    float* sums = scratch + 2 * block - Tile;
     for (unsigned pos = index * Tile; pos < size; pos += cores * Tile) {
       for (unsigned c = 0; c < Tile; ++c) sums[c] = 0;
       const unsigned begin = (pos / Channels) * Channels * Area + pos % Channels;
-      for (unsigned j = 0; j < Area; ++j) {
+      unsigned j = 0;
+      if constexpr ((group + 1) * Tile <= 2 * block) {
+        for (; j + group <= Area; j += group) {
+          for (unsigned r = 0; r < group; ++r)
+            io.read(a + (begin + (j + r) * Channels) * 4, scratch + r * Tile, Tile * 4);
+#pragma GCC unroll 4
+          for (unsigned c = 0; c < Tile; ++c) {
+            float sum = sums[c];
+#pragma GCC unroll 8
+            for (unsigned r = 0; r < group; ++r) sum += scratch[r * Tile + c];
+            sums[c] = sum;
+          }
+        }
+      }
+      for (; j < Area; ++j) {
         io.read(a + (begin + j * Channels) * 4, scratch, Tile * 4);
 #pragma GCC unroll 8
         for (unsigned c = 0; c < Tile; ++c) sums[c] += scratch[c];

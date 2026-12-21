@@ -51,6 +51,30 @@ def test_session_rejects_pipeline():
         pytest.fail("A pipeline cannot retain a single-stage arena")
 
 
+@pytest.mark.parametrize("oversize", [None, "linker", "budget"])
+def test_stream_firmware_fits_before_changing_schedule(oversize):
+    run = object.__new__(BlackholeProgram)
+    plan = {}
+    layout = {"reserved": 256}
+    fast, small = (bytes(65), layout), (bytes(64), layout)
+    run._build = Mock(side_effect=[MemoryError() if oversize == "linker" else fast, small])
+    run._fit_firmware(plan, 320 if oversize else 384, stream=True)
+    assert run._build.call_args_list == [call(False, "-O3")] + ([call(False, "-Os")] if oversize else [])
+    assert plan["firmware_optimization"] == ("-Os" if oversize else "-O3")
+    assert run.required_bytes == layout["reserved"] + plan["l1_firmware_bytes"] == (320 if oversize else 384)
+    run.plan = plan
+    run._build = Mock(return_value=(b"profile", layout))
+    assert run.profile_firmware == b"profile"
+    run._build.assert_called_once_with(True, plan["firmware_optimization"])
+
+
+def test_stream_firmware_rejects_both_images():
+    run = object.__new__(BlackholeProgram)
+    run._build = Mock(return_value=(bytes(65), {"reserved": 256}))
+    with pytest.raises(MemoryError, match="384 L1 bytes"):
+        run._fit_firmware({}, 383, stream=True)
+
+
 requires_sim = pytest.mark.skipif(
     not os.getenv("TT_METAL_SIMULATOR")
     or not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),

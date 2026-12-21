@@ -190,6 +190,12 @@ cold traffic under `dram_read_bytes`. Reopening reuses the compilation
 and initializes a new device. One-shot calls, multi-stage programs and
 the one-core GEMM scheduler keep their existing execution paths.
 
+For resident graphs with five-controller convolution streams, Sonic tries
+RISC-V `-O3` first. If the linked program or its aligned reservation would
+exceed the L1 budget, it tries `-Os` on the same schedule before rejecting
+the schedule. The graph plan records the selected `firmware_optimization`.
+The profile build uses the same flag.
+
 ### Matrix fidelity
 
 Pass `fidelity_phases=1`, `2`, `3` or `4` to `mosaic.compile` or
@@ -545,6 +551,15 @@ The planner can reduce data movement and divide work across cores in several way
   finishes. Full replicas require at least two filter reads per worker
   on average. The planner also checks whether splitting a full-depth
   panel cuts total activation and filter traffic.
+* A replicated 1×1 convolution that reduces the channel count to 128
+  can assign all channels of each eight-pixel strip to one worker.
+  When `whole_strips` is set, the worker groups up to four of those
+  strips into a 32×128 panel. The score includes the busiest worker's
+  extra strip when the division is uneven. This avoids splitting output
+  rows across workers and loading the same activation for each piece.
+* Spatial averaging can hold six successive positions in the existing
+  scratch buffer. It accumulates them in registers in the original FP32
+  order and handles leftover positions individually.
 * With `channel_teams`, each team computes one set of output channels
   over all pixels and divides eight-pixel strips among its workers.
   Cutting channels saves filter storage but adds activation reads.
@@ -573,7 +588,9 @@ The planner can reduce data movement and divide work across cores in several way
   With `staged_filter` set, two 32-channel filter slices alternate in
   the unused tail of the result buffer. Each worker reads its filter
   once and needs no replica. `activation_slots` reports one for this
-  schedule. Stores wait for the final filter slice to retire.
+  schedule. The right tap can repair even positions as soon as the left
+  reader releases them, while the center tap reads odd positions.
+  Stores wait for the final filter slice to retire.
 * For a single LHS row, `broadcast_lhs` selects the hardware MVMUL
   broadcast mode. The worker unpacks a single row, packs one row and
   restores the 8-row configuration before the next kernel.
