@@ -74,20 +74,13 @@ def _launch(device, chips, plan, firmware, mode=_COLD):
         device.broadcast_l1(chip, plan["stage_address"], pack("<I", stage), count)
         if mode:
             device.broadcast_l1(chip, done + 8, pack("<I", mode), count)
-        device.start_cores(chip, firmware, done, plan["grid_address"], count)
-    budget = plan["max_cycles"]
-    steps = device.wait(chips, budget, phase=("graph", "forward", "initialize")[mode])
-    if mode:
-        # The controller may finish releasing the final barrier before
-        # its children. Do not reset a worker still polling a grid word.
-        (chip,) = chips
-        for core in range(1, plan["cores_per_stage"][0]):
-            while device.read_l1(chip, done, 4, core) != b"\x01\0\0\0":
-                if steps >= budget:
-                    raise TimeoutError(f"Core {core} did not finish within {budget} simulator steps")
-                step = min(256, budget - steps)
-                device._clock(step)
-                steps += step
+        device.start_cores(chip, firmware, done, plan["grid_address"], count, reuse_program=mode == _FORWARD)
+    device.wait(
+        chips,
+        plan["max_cycles"],
+        phase=("graph", "forward", "initialize")[mode],
+        drain=plan["cores_per_stage"][0] if mode else 0,
+    )
 
 
 def _execute(path, library, profile_path=None, *, requests=None, replies=None):
@@ -102,7 +95,11 @@ def _execute(path, library, profile_path=None, *, requests=None, replies=None):
             if mode and profile_path is not None:
                 # One stage, one host upload per range, even when the
                 # firmware later rereads the same data from DRAM.
-                device.phases[-1]["totals"]["host_upload_bytes"] = sum(size for _, _, size in writes)
+                totals = device.phases[-1]["totals"]
+                totals["host_upload_bytes"] = sum(size for _, _, size in writes)
+                totals["firmware_upload_bytes"] = (
+                    len(firmware) * plan["cores_per_stage"][0] if mode == _INITIALIZE else 0
+                )
 
         with (path / "inputs").open("rb") as source:
             launch(_COLD if requests is None else _INITIALIZE, source, inputs)

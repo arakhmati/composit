@@ -13,7 +13,7 @@ from mosaic.backends.sonic.blackhole_links import ethernet_peer
 from mosaic.backends.sonic.blackhole_cores import CoreDevice
 
 # See bh_profile_header in blackhole_ops.inc and Profile in blackhole_v4.cpp.
-# The entry jump skips this block. Reloading the image resets it on each launch.
+# The entry jump skips this block. Only this block can change in a resident image.
 _HEADER = Struct("<4sB27x19Q")
 # RX and TX ports are one-based. In the streaming protocol both fields
 # include a command count in the upper 24 bits. The two lengths then count
@@ -71,9 +71,13 @@ class SonicDevice(CoreDevice):
         if self.path is not None:
             self._launched[chip] = 1
 
-    def start_cores(self, chip, program, done_address, grid_address, count, *, leader_only=False):
+    def start_cores(self, chip, program, done_address, grid_address, count, *, leader_only=False, reuse_program=False):
         self._check_launch(chip, program)
-        super().start_cores(chip, program, done_address, grid_address, count, leader_only=leader_only)
+        if reuse_program and self.path is not None:
+            self.broadcast_l1(chip, 32, program[32 : 32 + _PROFILE_SIZE], count)
+        super().start_cores(
+            chip, program, done_address, grid_address, count, leader_only=leader_only, reuse_program=reuse_program
+        )
         if self.path is not None:
             self._launched[chip] = count
 
@@ -90,14 +94,30 @@ class SonicDevice(CoreDevice):
                 )
             )
 
-    def wait(self, chips, max_cycles, *, phase="forward"):
+    def _wait_cores(self, chips, max_cycles, drain):
+        steps = super().wait(chips, max_cycles)
+        if drain:
+            # The controller can finish releasing the final barrier before
+            # its children. Wait for all of them before capturing counters
+            # or resetting grid mailboxes for the next single-stage launch.
+            (chip,) = chips
+            for core in range(1, drain):
+                while self.read_l1(chip, self._done[chip], 4, core) != b"\x01\0\0\0":
+                    if steps >= max_cycles:
+                        raise TimeoutError(f"Core {core} did not finish within {max_cycles} simulator steps")
+                    step = min(256, max_cycles - steps)
+                    self._clock(step)
+                    steps += step
+        return steps
+
+    def wait(self, chips, max_cycles, *, phase="forward", drain=0):
         if self.path is None:
-            return super().wait(chips, max_cycles)
+            return self._wait_cores(chips, max_cycles, drain)
         chips = set(chips)
         if chips != self._launched.keys():
             raise ValueError("Profile all chips launched together in one wait")
         start = perf_counter_ns()
-        steps = super().wait(chips, max_cycles)
+        steps = self._wait_cores(chips, max_cycles, drain)
         elapsed = perf_counter_ns() - start
         counters = [[] for _ in range(self.chips)]
         sends, receives = {}, {}

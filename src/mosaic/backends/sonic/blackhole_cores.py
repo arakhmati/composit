@@ -77,11 +77,12 @@ class CoreDevice(Device):
         for core in self._workers(count):
             self._wr(self._core_bar(chip, core) + address, buffer, size)
 
-    def start_cores(self, chip, program, done_address, grid_address, count, *, leader_only=False):
+    def start_cores(self, chip, program, done_address, grid_address, count, *, leader_only=False, reuse_program=False):
         """Install the program on every core, releasing the controller last.
 
         The controller signals completion after the firmware's final barrier.
         For leader_only launches the controller drives worker resets via NoC.
+        A session may reuse the same image after every worker has finished.
         """
         buffer, size = _buffer(program)
         _check_program(size, done_address)
@@ -93,7 +94,8 @@ class CoreDevice(Device):
             reset = bar + _RESET_OFFSET
             self._wr(reset, pack("<I", _ALL_CORES), 4)
             self._read(reset, 4)
-            self._wr(bar, buffer, size)
+            if not reuse_program:
+                self._wr(bar, buffer, size)
             self._wr(bar + grid_address, _GRID.pack(core, count), _GRID.size)
             self._wr(bar + done_address, bytes(4), 4)
             self._read(bar + done_address, 4)

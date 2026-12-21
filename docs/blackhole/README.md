@@ -178,11 +178,12 @@ np.testing.assert_array_equal(second, 2 * first)
 ```
 
 Entering the session builds the resident firmware on first use, uploads
-the constants and runs an initialization entry point to fill the selected
+the code and constants and runs an initialization entry point to fill the selected
 L1 pages. Each forward launches all workers and waits for each to signal
 completion. The stock simulator profile separates `initialize` from every
-`forward` in `phases`. Compare `totals.host_upload_bytes` and
-`totals.dram_read_bytes` separately. For steady-state timing, exclude
+`forward` in `phases`. The profile separates input uploads (`totals.host_upload_bytes`), firmware
+installation (`totals.firmware_upload_bytes`) and device reads
+(`totals.dram_read_bytes`). For steady-state timing, exclude
 initialization and include any remaining per-forward weight loads.
 The plan lists each retained range under `persistent_inputs` and estimates
 cold traffic under `dram_read_bytes`. Reopening reuses the compilation

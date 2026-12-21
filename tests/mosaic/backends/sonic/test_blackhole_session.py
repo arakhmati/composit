@@ -16,19 +16,30 @@ from mosaic.backends.sonic.blackhole_program import BlackholeProgram
 
 
 def test_session_drains_every_worker():
-    device = Mock()
+    device = object.__new__(blackhole_worker.SonicDevice)
+    device.path = None
+    device._done = {0: 128}
+    device._clock = Mock()
+    device.start_cores = Mock()
+    device.broadcast_l1 = Mock()
+    device.read_l1 = Mock()
     plan = dict(max_cycles=512, cores_per_stage=[3], stage_address=256, grid_address=192, done=128)
     # The controller finished, but the final worker still has to
     # acknowledge the barrier before the host can overwrite its grid.
-    device.wait.return_value = 256
     ready = b"\x01\0\0\0"
-    device.read_l1.side_effect = [ready, bytes(4), ready]
+    device.read_l1.side_effect = [ready, ready, bytes(4), ready]
     blackhole_worker._launch(device, [0], plan, b"firmware", mode=1)
     device.broadcast_l1.assert_called_with(0, 136, ready, 3)
-    device._clock.assert_called_once_with(256)
-    assert device.read_l1.call_args_list == [call(0, 128, 4, i) for i in (1, 2, 2)]
+    device.start_cores.assert_called_once_with(0, b"firmware", 128, 192, 3, reuse_program=True)
+    assert device._clock.call_args_list == [call(256), call(256)]
+    assert device.read_l1.call_args_list == [
+        call(0, 128, 4),
+        call(0, 128, 4, 1),
+        call(0, 128, 4, 2),
+        call(0, 128, 4, 2),
+    ]
 
-    device.read_l1.side_effect = [bytes(4), bytes(4)]
+    device.read_l1.side_effect = [ready, bytes(4), bytes(4)]
     with pytest.raises(TimeoutError, match="Core 1"):
         blackhole_worker._launch(device, [0], plan, b"firmware", mode=2)
 
@@ -85,7 +96,9 @@ def test_session_reuses_frozen_weight(tmp_path):
     phases = json.loads(profile.read_text())["phases"]
     assert [p["name"] for p in phases] == ["initialize", "forward", "forward"]
     assert phases[0]["totals"]["host_upload_bytes"] == phases[0]["totals"]["dram_read_bytes"] == original.nbytes
+    assert phases[0]["totals"]["firmware_upload_bytes"] > 0
     for phase in phases[1:]:
+        assert phase["totals"]["firmware_upload_bytes"] == 0
         assert phase["totals"]["dram_read_bytes"] == perf["forward_dram_read_bytes"] == x.nbytes
         assert phase["totals"]["mma"] == perf["mma"]
         assert phase["totals"]["host_upload_bytes"] == x.nbytes
