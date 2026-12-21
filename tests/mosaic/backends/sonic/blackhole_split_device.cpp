@@ -29,9 +29,10 @@ extern "C" [[noreturn]] void bh_worker(unsigned role) {
     auto* out = reinterpret_cast<float*>(0x30000);
     auto panel = [&](unsigned k, unsigned tiles, unsigned pitch, unsigned columns, unsigned depth,
                      unsigned strips, unsigned offset) {
-      if (role == 0) bh_split_unpack(lhs + k, rhs + k * 16, tiles, pitch, columns, depth, strips);
-      if (role == 1) bh_split_math(tiles, columns, strips);
-      if (role == 2) bh_split_pack(out + offset, k != 0, columns, strips);
+      const unsigned slice = k == 0 ? 0 : 1;
+      if (role == 0) bh_split_unpack(lhs + k, rhs + k * 16, tiles, pitch, columns, depth, strips, slice);
+      if (role == 1) bh_split_math(tiles, columns, strips, slice);
+      if (role == 2) bh_split_pack(out + offset, k != 0, columns, strips, slice);
     };
     if (role == 0) wait(3);
     // A full group and a three-panel tail. Accumulate in both Dst halves.
@@ -39,7 +40,9 @@ extern "C" [[noreturn]] void bh_worker(unsigned role) {
     panel(48, 1, 96, 112, 80, 8, 0);
     // Reuse the interleaved MOP across both groups, then change all strides.
     panel(0, 2, 96, 128, 80, 4, 64 * 112);
-    panel(0, 2, 32, 32, 32, 1, 64 * 112 + 32 * 128);
+    // The narrow block uses opposite Dst halves on its two slices.
+    panel(0, 1, 32, 32, 32, 1, 64 * 112 + 32 * 128);
+    panel(16, 1, 32, 32, 32, 1, 64 * 112 + 32 * 128);
   }
   harts::fence();
   finished[role] = 1;

@@ -248,7 +248,7 @@ struct alignas(64) ConvStream : StreamLayout {
                                              : activation(group) + offset * (s.tiled_input ? strips * 8 : 1);
           // A single column tile never advances Z to another panel.
           // Its complete K can exceed the eight-bit stride field.
-          bh_split_unpack(lhs, filter, tiles, s.tiled_input ? depth : s.unpack_pitch, nc, local && nc > 16 ? k : depth, strips);
+          bh_split_unpack(lhs, filter, tiles, s.tiled_input ? depth : s.unpack_pitch, nc, local && nc > 16 ? k : depth, strips, start / depth);
           if (!local) consumed.publish(++seq);
           offset += depth;
           if (s.input_pitch != k && (offset >= s.input_pitch || start + depth >= k)) {
@@ -256,10 +256,10 @@ struct alignas(64) ConvStream : StreamLayout {
             offset = 0;
           }
         } else if constexpr (Pipe == 1) {
-          bh_split_math(tiles, nc, strips);
+          bh_split_math(tiles, nc, strips, start / depth);
           DeviceIO::mma(strips * (nc / 16) * tiles);
         } else {
-          bh_split_pack(result, start != 0, nc, strips);
+          bh_split_pack(result, start != 0, nc, strips, start / depth);
         }
       }
       // BatchNorm needs both the packer and the destination registers.

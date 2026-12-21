@@ -30,7 +30,6 @@ bh_split_init:
 # Type-1 MOP: outer and inner trip counts, optional prologue and two
 # epilogue ops, inner body and alternate last op for final/nonfinal outer.
 .macro bh_mop_config
-    li t2, 0xffb80000
     li t3, 0x02000000
     sw t3, 8(t2)
     sw t3, 12(t2)
@@ -63,6 +62,7 @@ bh_split_init:
 bh_split_unpack:
     li t0, 0xffef0000
     li t1, 0xffe00000
+    li t2, 0xffb80000
     bh_lhs1
     bh_cfg 59, 64
     bh_cfg 112, 0x00100010
@@ -76,11 +76,18 @@ bh_split_unpack:
     sw t3, 260(t0)
     bh_operands a0, a1
     srli a4, a4, 4
+    sw a2, 0(t2)             # K trip count may shrink on the last slice
+    beqz a7, .Lrecord_unpack
+    bh_group a4
+    beqz a4, .Lrun_unpack    # Only one group, already configured
+    beq a4, t6, .Lrun_unpack # Two full groups, same configuration
+    add a4, a4, t6
+    j .Lunpack_group         # Last slice ended with a short group
+.Lrecord_unpack:
     bh_record_begin
     bh_record_unpack
     bh_record_end
     bh_mop_config
-    sw a2, 0(t2)             # Outer K tiles
     li t3, 0x54600005        # SETADCZW reset both operands' L1 and Src Z
     sw t3, 12(t2)
 .Lunpack_group:
@@ -143,6 +150,8 @@ bh_split_unpack:
 .type bh_split_math, @function
 bh_split_math:
     li t1, 0xffe00000
+    li t2, 0xffb80000
+    bnez a3, .Lmath_ready
     bh_math_setup
     bh_record_begin
     bh_record_mma
@@ -157,8 +166,11 @@ bh_split_math:
     sw t3, 28(t2)
     add t3, t3, t4           # Next column [24-strips,24)
     sw t3, 20(t2)
+    # Alternate Dst halves between slices of a single-group block.
+.Lmath_ready:
+    sltiu a4, a1, 65
+    and a4, a4, a3
     srli a1, a1, 4
-    li a4, 0
 .Lmath_group:
     bh_group a1
     sw t6, 4(t2)
@@ -192,7 +204,7 @@ bh_split_math:
 bh_split_pack:
     li t0, 0xffef0000
     li t1, 0xffe00000
-    bh_pack_setup
+    li t2, 0xffb80000
     slli t3, a1, 19
     sw t3, 284(t0)
     bh_pack_address a0
@@ -200,6 +212,8 @@ bh_split_pack:
     sw t3, 56(t0)
     bh_cfg 15, 64
     bh_panel_stride
+    bnez a4, .Lpack_ready
+    bh_pack_setup
     bh_record_begin
     bh_record_pack_strip
     bh_record_end
@@ -211,8 +225,10 @@ bh_split_pack:
     sw t3, 32(t2)
     li t3, 0x04040080        # Final column
     sw t3, 28(t2)
+.Lpack_ready:
+    sltiu t3, a2, 65
+    and a4, a4, t3
     srli a2, a2, 4
-    li a4, 0
 .Lpack_group:
     bh_group a2
     sw t6, 0(t2)
