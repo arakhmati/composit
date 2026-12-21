@@ -349,6 +349,7 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
       if (input < 0 || p.actions[input].address < p.local) e.stream = false;
   }
   const bool shift = e.stream && teams > 1 && StreamLayout::shift_window(p.width(a.args[0]), op);
+  const bool staged = shift && StreamLayout::staged_filter(p.width(a.args[0]), op.sw, geometry.columns);
   const auto group = !e.stream ? 0 : shift ? p.width(a.args[0])
                                             : StreamLayout::input_pitch(geometry.rows, p.width(a.args[0]), op.kh, op.kw);
   const bool reuse = e.stream && group == k && reads.input_rows;
@@ -420,7 +421,7 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
   // 16x16 FP32 panels in place. The cached BatchNorm epilogue also
   // needs its full parameter pitch (N/16) to fit an eight-bit field.
   const Count span = p.volumes[a.args[1]] * 4;
-  if (teams > 1) {
+  if (teams > 1 && !staged) {
     e.replica_bytes = span / teams;
     e.local_bytes = plus(e.local_bytes, Count(e.replica_bytes) * workers);
   } else if (image && row_input && a.packed_rhs && k % 16 == 0 && n % 16 == 0 && p.stages == 1 &&
@@ -557,7 +558,9 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
         // and result drain beyond the compute and NoC floors.
         const auto bands = round_up_div(reads.blocks, workers);
         const auto runs = plus(bands, round_up_div(gathers * 8, op.dim(2)));
-        const auto requests = plus(times(runs, groups), round_up_div(lhs, workers * p.stripe));
+        const Count transfers = staged ? plus(lhs, rhs) : lhs;
+        const Count commands = op.sw == 2 ? 6 : 9;  // Left and center share a load at stride two.
+        const auto requests = plus(times(runs, commands), round_up_div(transfers, workers * p.stripe));
         e.loop_cycles = plus(4000, plus(times(requests, 64), e.defer_stores ? output : 0));
         return;
       }
@@ -660,8 +663,9 @@ constexpr unsigned try_channel_teams(Estimate& winner, const Estimate& initial, 
   for (unsigned width : {128u, 64u, 32u, 16u}) {
     if (width == 16 && k <= 2304) continue;
     const unsigned teams = n / width, bytes = k * width * 4;
-    if (teams < 2 || teams > workers / 2 || n % width || bytes > limit ||
-        p.sram_bytes + bytes > p.capacity || work.strips < 4 * round_up_div(workers, teams)) continue;
+    if (teams < 2 || teams > workers / 2 || n % width || work.strips < 4 * round_up_div(workers, teams)) continue;
+    const bool staged = wide && StreamLayout::staged_filter(p.width(a.args[0]), op.sw, width);
+    if (!staged && (bytes > limit || p.sram_bytes + bytes > p.capacity)) continue;
     const unsigned small = workers / teams, large_teams = workers % teams;
     const auto peak_rows = round_up_div(work.strips, small);
     work.peak = peak_rows * (width / 16);
@@ -676,16 +680,18 @@ constexpr unsigned try_channel_teams(Estimate& winner, const Estimate& initial, 
         return (size - tail) * round_up_div(q, rows / 8) + tail * round_up_div(q + 1, rows / 8);
       };
       const auto count = (teams - large_teams) * blocks(small) + large_teams * blocks(small + 1);
+      // Staging in the output bank requires a single block on every
+      // worker and each RHS slice must be read only once.
+      if (staged && count != workers) continue;
       blocking::Reads reads{Count(work.rows) * k * teams * 4, Count(bytes) * workers,
                             work.strips * work.nt, work.strips * teams,
                             count * (width / 16), {}, count};
       reads.panels = blocking::panel_counts(width / 16, width / 16, work.strips * teams, count);
       auto trial = initial;
       product_cost(trial, p, i, work, reads, b, true, rates.fidelity_phases, teams);
-      if (!trial.stream) continue;
-      // Account for the sender's burst of page reads before the team
-      // can issue any matrix work. The NoC floor charges payload bytes.
-      trial.loop_cycles = plus(trial.loop_cycles, times(round_up_div(bytes, 4096), 320));
+      if (!trial.stream || (staged && !trial.defer_stores)) continue;
+      // Only replicated filters must be fully loaded before compute.
+      if (!staged) trial.loop_cycles = plus(trial.loop_cycles, times(round_up_div(bytes, 4096), 320));
       trial.finish(t, workers, 1, rates);
       ++trials;
       if (trial.estimated_cycles < winner.estimated_cycles) {

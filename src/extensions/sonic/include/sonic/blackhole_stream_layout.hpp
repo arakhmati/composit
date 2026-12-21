@@ -53,9 +53,19 @@ struct StreamLayout {
     return shift_window(channels, op.kh, op.kw, op.sh, op.sw, op.ph, op.pw);
   }
 
+  // Deep stride-two filters can use both operand banks for one
+  // activation window. Stage alternating RHS slices in the unused
+  // result tail. One full block per worker leaves this tail free.
+  static constexpr unsigned staged_columns = 32;
+  static constexpr bool staged_filter(unsigned channels, unsigned step, unsigned width) {
+    return channels == 512 && step == 2 && width == staged_columns;
+  }
+  static_assert((rows + 2 * depth) * staged_columns <= output_tiles * 128);
+
   // A strip of R pixels spans (R-1)*step + 3 input pixels.
-  static constexpr unsigned window_rows(unsigned channels, unsigned step) {
-    const auto pixels = (lhs_words + columns * depth) / channels;
+  static constexpr unsigned window_rows(unsigned channels, unsigned step, unsigned width) {
+    const unsigned banks = staged_filter(channels, step, width) ? 2 : 1;
+    const auto pixels = banks * (lhs_words + columns * depth) / channels;
     return ((pixels - 3) / step + 1) / 8 * 8;
   }
 

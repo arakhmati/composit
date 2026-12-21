@@ -56,13 +56,16 @@ def test_rectangular_worker_bands(tmp_path):
     reason="requires the RISC-V C++26 cross-compiler",
 )
 @pytest.mark.parametrize(
-    "channels, width, teams, stride", [(128, 28, 4, 1), (256, 14, 8, 1), (512, 7, 32, 1), (512, 7, 32, 2)]
+    "channels, width, teams, stride",
+    [(128, 28, 4, 1), (256, 14, 8, 1), (512, 7, 32, 1), (512, 7, 16, 2), (256, 14, 8, 2)],
 )
 def test_filter_teams_replace_local_window(tmp_path, channels, width, teams, stride):
     # The streamed 3x3 window shifts across row and image boundaries.
     # Nonuniform pixels and filters catch stale halo data at either edge.
     rng = np.random.default_rng(491)
-    data = rng.integers(-1, 2, size=(8, width * stride, width * stride, channels)).astype(np.float32)
+    # Exercise right and bottom padding with an odd stride-two input.
+    side = width * stride - int(channels == 256 and stride == 2)
+    data = rng.integers(-1, 2, size=(8, side, side, channels)).astype(np.float32)
     weights = rng.integers(-1, 2, size=(channels, 3, 3, channels)).astype(np.float32)
     product = cnp.nn.convolution(
         cnp.asarray(data), cnp.asarray(weights), padding=(1, 1), strides=(stride, stride), channels_last=True
@@ -75,9 +78,14 @@ def test_filter_teams_replace_local_window(tmp_path, channels, width, teams, str
     run = mosaic.compile(result + fill(1), output_path=tmp_path, backend="sonic", target="galaxy", autotune=True)
     (op,) = (o for o in run.plan["performance"]["operations"] if o.get("conv_norm"))
     assert op["channel_teams"] == teams
-    assert op["filter_replica_bytes"] == (channels // teams) * 9 * channels * 4
     assert op["shift_window"] and op["activation_pitch"] == channels * stride
-    assert ((op["block"][0] - 1) * stride + 3) * channels <= 32768
+    if channels == 512 and stride == 2:
+        assert op["staged_filter"] and "filter_replica_bytes" not in op
+        assert op["activation_slots"] == 1
+        assert op["block"] == [56, 32, 128]
+    else:
+        assert op["filter_replica_bytes"] == (channels // teams) * 9 * channels * 4
+    assert ((op["block"][0] - 1) * stride + 3) * channels <= 65536 // op.get("activation_slots", 2)
     assert op["patch_cache_bytes"] == 0
     assert op["mma"] == width * width * channels * channels * 9 // 256
     if os.getenv("COMPOSIT_BLACKHOLE_X32_SIMULATOR"):

@@ -502,9 +502,15 @@ The planner can reduce data movement and divide work across cores in several way
   once for the entire graph.
 * A streamed 3×3 layer with `shift_window` set holds successive horizontal
   taps in the same activation bank. The next tap shifts the read base
-  and repairs the edges. The other bank can fill concurrently. The
-  compiler checks the stride, halo and scratch requirements before
-  using this schedule. The regular gather remains available.
+  and repairs the edges. At stride two, one load covers both the left
+  and center taps. The compiler checks the stride, halo and scratch
+  requirements before using this schedule.
+* When a 512-channel stride-two layer has one spatial block per worker,
+  the compiler can combine both activation banks into a single window.
+  With `staged_filter` set, two 32-channel filter slices alternate in
+  the unused tail of the result buffer. Each worker reads its filter
+  once and needs no replica. `activation_slots` reports one for this
+  schedule. Stores wait for the final filter slice to retire.
 * For a single LHS row, `broadcast_lhs` selects the hardware MVMUL
   broadcast mode. The worker unpacks a single row, packs one row and
   restores the 8-row configuration before the next kernel.

@@ -404,6 +404,7 @@ struct Search {
         const auto shift = a.channel_teams > 1 && StreamLayout::shift_window(channels, image);
         const auto pitch = shift ? channels * image.sw : StreamLayout::input_pitch(block.rows, channels, image.kh, image.kw);
         if (shift) out << ",\"shift_window\":true";
+        if (shift && !a.replica_bytes) out << ",\"activation_slots\":1,\"staged_filter\":true";
         out << ",\"riscv_cores_per_worker\":5,\"buffer_slots\":2,\"activation_pitch\":" << pitch;
         out << ",\"noc_transaction_ids\":{\"activation\":[" << StreamLayout::lhs_id(0) << "," << StreamLayout::lhs_id(1)
             << "],\"filter\":[" << StreamLayout::rhs_id(0) << "," << StreamLayout::rhs_id(1)
