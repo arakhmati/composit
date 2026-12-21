@@ -534,11 +534,17 @@ The planner can reduce data movement and divide work across cores in several way
   reuse the recorded sequence, LHS base and packer configuration
   across the entire panel. Changing panels preserves K order.
 * A single-stage convolution can reuse a [private filter replica](../../src/extensions/sonic/include/sonic/blackhole_multicast.hpp).
-  Workers start on different pages and issue asynchronous reads from
-  the striped L1 copy, wrapping around once. Each waits for its own
-  shard before unpack. The normal consumer barrier releases the source.
-  Full replicas are limited to 256 KiB. The planner requires at least
-  two filter reads per worker on average for this case.
+  With `filter_replica_group=1`, workers rotate their first page and
+  read the striped L1 copy asynchronously. For a full replica of 16 to
+  256 KiB on at least eight complete columns, the compiler can choose
+  `filter_replica_group=10`. Each worker gathers a share of the filter.
+  A barrier publishes those fragments, then peers in each column pull
+  the remaining fragments from one another. This distributes the reads
+  across more SRAM endpoints while keeping the same private allocation.
+  The normal consumer barrier protects the fragments until every peer
+  finishes. Full replicas require at least two filter reads per worker
+  on average. The planner also checks whether splitting a full-depth
+  panel cuts total activation and filter traffic.
 * With `channel_teams`, each team computes one set of output channels
   over all pixels and divides eight-pixel strips among its workers.
   Cutting channels saves filter storage but adds activation reads.
@@ -591,6 +597,11 @@ The planner can reduce data movement and divide work across cores in several way
   a column, and exchanges the halo rows for pooling. The unpooled
   activation stays in local scratch. `fused_pool_index` identifies
   the paired pool and `pool_halo_bytes` reports the halo size.
+  When a private transpose reads a contiguous NCHW graph input and
+  every worker owns at least two output rows, the two gather harts
+  can read the three original planes directly. Workers exchange edge
+  rows in L1. The plan records the eliminated transpose under
+  `fused_interleave_index`.
 * For 3×3 stride-one convolutions with one pixel of padding, the
   [row kernel](../../src/extensions/sonic/include/sonic/blackhole_image.hpp)
   can cache eight pixels and two neighbors. All three horizontal taps

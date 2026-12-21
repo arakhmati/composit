@@ -15,16 +15,16 @@ from composit.nn.layers import batch_norm
     not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),
     reason="requires the RISC-V C++26 cross-compiler",
 )
-@pytest.mark.parametrize("stride,channels", [(1, 256), (2, 2048)])
-def test_depth_tiled_stream_handoff(tmp_path, stride, channels):
+@pytest.mark.parametrize("side,depth,stride,channels", [(14, 256, 1, 256), (14, 256, 2, 2048), (28, 128, 1, 128)])
+def test_depth_tiled_stream_handoff(tmp_path, side, depth, stride, channels):
     rng = np.random.default_rng(564)
 
     def data(*shape):
         return rng.integers(-1, 2, size=shape).astype(np.float32)
 
-    x = data(8, 14, 14, 256)
-    a = data(1024, 1, 1, 256)
-    b = data(channels, 1, 1, 1024)
+    x = data(8, side, side, depth)
+    a = data(4 * depth, 1, 1, depth)
+    b = data(channels, 1, 1, 4 * depth)
 
     def project(x, w, step=1):
         y = cnp.nn.convolution(x, cnp.asarray(w), strides=(step, step), channels_last=True)
@@ -40,6 +40,11 @@ def test_depth_tiled_stream_handoff(tmp_path, stride, channels):
     first, second = (op for op in plan["operations"] if op["method"] == "convolution")
     assert tuple(first["output_tile"]) == tuple(second["input_tile"]) == (8, 128)
     assert "input_tile" not in first and "output_tile" not in second
+    if depth == 128:
+        # A complete filter fits, but four depth-panel replicas across
+        # disjoint teams reduce aggregate shared SRAM traffic.
+        assert first["channel_teams"] == 4
+        assert first["filter_replica_bytes"] == a.nbytes // 4
     if stride == 2:
         assert second["sampled_input_bytes"] == 8 * 7 * 7 * 1024 * 4
     else:
