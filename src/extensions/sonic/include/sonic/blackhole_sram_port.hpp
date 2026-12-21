@@ -29,6 +29,24 @@ struct SramPort {
   }
   void select(unsigned id) { cmd[6] = id << 10; }
   template <bool Write>
+  void transfer(unsigned owner, unsigned remote, unsigned data, unsigned bytes) {
+    cmd[0] = Write ? data : remote;
+    cmd[2] = Write ? tile : owner;
+    cmd[3] = Write ? remote : data;
+    cmd[5] = Write ? owner : tile;
+    cmd[7] = Write ? 0x12 : 0x2090;
+    cmd[8] = bytes;
+    cmd[16] = 1;
+    // Read back CMD_CTRL before reprogramming the initiator or
+    // publishing the sequence to another hart.
+    while (cmd[16]) {}
+  }
+  // Read a constant in this worker's own firmware through its local
+  // endpoint. The caller must retire the selected transaction ID.
+  void read_local(const float* source, float* dest, unsigned bytes) {
+    transfer<false>(tile, reinterpret_cast<__UINTPTR_TYPE__>(source), reinterpret_cast<__UINTPTR_TYPE__>(dest), bytes);
+  }
+  template <bool Write>
   void copy(unsigned address, const float* ptr, unsigned bytes, const float* base = nullptr) {
     unsigned offset = address - DeviceIO::sram_base;
     unsigned data = reinterpret_cast<__UINTPTR_TYPE__>(ptr);
@@ -40,16 +58,7 @@ struct SramPort {
       const unsigned owner = grid::tile(page - group * stream.workers);
       const unsigned remote = reinterpret_cast<__UINTPTR_TYPE__>(base ? base : stream.arena) + group * 4096 + inside;
       const unsigned n = bytes < 4096 - inside ? bytes : 4096 - inside;
-      cmd[0] = Write ? data : remote;
-      cmd[2] = Write ? tile : owner;
-      cmd[3] = Write ? remote : data;
-      cmd[5] = Write ? owner : tile;
-      cmd[7] = Write ? 0x12 : 0x2090;
-      cmd[8] = n;
-      cmd[16] = 1;
-      // Read back CMD_CTRL for every request before reprogramming
-      // the initiator or publishing the sequence to another hart.
-      while (cmd[16]) {}
+      transfer<Write>(owner, remote, data, n);
       bytes -= n;
       offset += n;
       data += n;

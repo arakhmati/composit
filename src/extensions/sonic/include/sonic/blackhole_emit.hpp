@@ -106,8 +106,12 @@ class Emitter {
   // rank's logical origin once so the effective address lands in its
   // local arena. Arithmetic stays unsigned until DeviceIO decodes it.
   std::string address(int id) const {
-    const auto& a = actions[Plan.root(id)];
+    const auto root = Plan.root(id);
+    const auto& a = actions[root];
     auto base = std::to_string(a.address) + "u";
+    if constexpr (Plan.batch_tiles > 1)
+      if (root == Plan.batch_input || root == Plan.size - 1)
+        return "(" + base + "+batch_index*" + std::to_string(Plan.volumes[root] * 4) + "u)";
     if (a.band_bytes) return "(" + base + "-state.stage*" + std::to_string(a.band_bytes) + "u)";
     return base;
   }
@@ -222,11 +226,18 @@ class Emitter {
     if (RgbStem::pooled(Plan, i)) {
       scratch.insert("StemPool stem_pool");
       if constexpr (streaming) code << "stem_active() = 1;\n";
-      code << "work.stem_pool.run(io,";
-      for (int j = 2; j < 6; ++j) code << address(task.args[j]) << ",";
       const int source = RgbStem::planar_source(Plan, i, task.workers);
-      code << (source < 0 ? a : address(source)) << "," << b << "," << address(i + 1) << "," << shape[0]
-           << ",index," << task.workers << ",state.grid);\n";
+      const unsigned images = shape[0], first = RgbStem::first_wave(images, task.workers);
+      for (unsigned start = 0; start < images;) {
+        const unsigned count = start ? images - start : first;
+        if (start) code << "state.grid.barrier();\n";
+        code << "work.stem_pool.run(io,";
+        for (int j = 2; j < 6; ++j) code << address(task.args[j]) << ",";
+        code << (source < 0 ? a : address(source)) << "+" << start * Plan.volumes[task.args[0]] / images * 4
+             << "u," << b << "," << address(i + 1) << "+" << start * Plan.volumes[i+1] / images * 4
+             << "u," << count << ",index," << task.workers << ",state.grid);\n";
+        start += count;
+      }
       return;
     }
     if (task.channel_chain) {
@@ -501,19 +512,26 @@ class Emitter {
         out << "pipeline::" << (chips == 4 ? "quietbox" : "galaxy") << "[" << i-1 << "],\n";
       out << "};\n";
     }
-    if constexpr (Plan.resident) {
+    if constexpr (Plan.resident || Plan.batch_tiles > 1) {
       // The host sets the third word of the completion line on every
       // launch. 0 runs cold, 1 reuses pinned pages and 2 only fills them.
-      code << "const auto mode=*reinterpret_cast<volatile unsigned*>(done+8);\n"
-              "if(mode!=1){\n";
+      if constexpr (Plan.resident)
+        code << "const auto mode=*reinterpret_cast<volatile unsigned*>(done+8);\n"
+                "if(mode!=1){\n";
       for (int i = 0; i < Plan.size; ++i) {
         const auto& a = actions[i];
         if (!a.pinned) continue;
         code << "io.preload(" << a.address << "u," << a.preload - 1 << "u," << Plan.volumes[i] * 4
              << (Plan.packed_input[i] ? ",true" : "") << ");\n";
       }
-      code << "state.grid.barrier();\n"
-              "if(mode==2){ *reinterpret_cast<volatile unsigned*>(done)=1; return; }\n}\n";
+      code << "state.grid.barrier();\n";
+      if constexpr (Plan.resident)
+        code << "if(mode==2){ *reinterpret_cast<volatile unsigned*>(done)=1; return; }\n}\n";
+    }
+    if constexpr (Plan.batch_tiles > 1) {
+      static_assert(Plan.stages == 1 && !Plan.collective && !actions[Plan.batch_input].preload);
+      static_assert(Plan.barrier_after(Plan.size - 1));
+      code << "for(unsigned batch_index=0;batch_index<" << Plan.batch_tiles << ";++batch_index){\n";
     }
     if (Plan.collective) {
       // A later stage can participate in a shard before its local operations
@@ -535,13 +553,22 @@ class Emitter {
         code << "if(state.stage==" << stage << "){\n";
       } else code << "case " << stage << ":{\n";
       const bool receive = stage && crossing(stage - 1, false);
+      // All tagged reads for one consumer share a transaction ID.
+      // Every stripe owner must drain its own counter before publishing.
+      unsigned waits[Plan.size]{};
+      for (const auto& a : actions)
+        if (a.prefetch_id && (a.readers & (1u << stage))) waits[a.load_before] = a.prefetch_id;
+      auto drain = [&](int op) {
+        if (op < 0 || !waits[op]) return false;
+        code << "io.wait_preload(" << waits[op] << ");\n";
+        waits[op] = 0;
+        return true;
+      };
       auto preload = [&](int op) {
         bool loaded = false;
-        unsigned wait_id = 0;
         for (int i = 0; i < Plan.size; ++i) {
           const auto& a = actions[i];
           if (!a.preload || a.pinned || !(a.readers & (1u << stage))) continue;
-          if (a.load_before == op && a.prefetch_id) wait_id = a.prefetch_id;
           if ((a.prefetch_id ? a.prefetch_at : a.load_before) != op) continue;
           code << "io.preload(" << a.address << "u," << a.preload - 1 << "u," << Plan.volumes[i] * 4;
           if (a.prefetch_id) code << (Plan.packed_input[i] ? ",true," : ",false,") << a.prefetch_id;
@@ -549,8 +576,7 @@ class Emitter {
           code << ");\n";
           loaded |= !a.prefetch_id;
         }
-        if (wait_id) code << "io.wait_preload(" << wait_id << ");\n";
-        return loaded || wait_id;
+        return drain(op) || loaded;
       };
       bool pending = (!Plan.collective && preload(-1)) || receive;
       bool running = false;
@@ -600,7 +626,17 @@ class Emitter {
         if (actions[i].replica_for >= 0) code << "finish_filter();\n";
         if (actions[i].replica_bytes) code << "io.local_rhs=nullptr;\n";
         if (subset) code << "}\n";
-        if (Plan.workers[stage] > 1 && Plan.barrier_after(i) && !RgbStem::pooled(Plan, i)) code << "state.grid.barrier();\n";
+        if (Plan.workers[stage] > 1 && Plan.barrier_after(i) && !RgbStem::pooled(Plan, i)) {
+          // The next operation's tagged reads were issued no later than
+          // this operation's entry. Publish them with its result. Fresh
+          // uploads stay after the barrier, since they can reuse inputs.
+          if constexpr (Plan.stages == 1 && !Plan.collective) {
+            int next = i + 1;
+            while (next < Plan.size && Plan.skip[next]) ++next;
+            if (next < Plan.size) drain(next);
+          }
+          code << "state.grid.barrier();\n";
+        }
       }
       if (running) code << "harts::stop();\n";
       const bool send = stage + 1 < Plan.stages && crossing(stage, true);
@@ -608,6 +644,7 @@ class Emitter {
       code << (Plan.collective ? "}\n" : "break;}\n");
     }
     if (!Plan.collective) code << "}\n";
+    if constexpr (Plan.batch_tiles > 1) code << "}\n";
     out << "union Scratch {\n";
     for (const auto& field : scratch) out << field << ";\n";
     out << "};\nusing Memory = DeviceMemory<Scratch," << std::max<std::size_t>(16, Plan.sram_bytes / 4) << ">;\n";

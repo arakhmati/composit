@@ -225,12 +225,13 @@ consteval auto generate(unsigned phases = 4) {
   issue("UNPACR publish SrcA", unpacr(false, 4));
   end();
 
-  // The seven entries beginning at any offset in [0,6] traverse
-  // exactly one halo slot in L1. SrcB always receives dense rows.
+  // Straddle entry 13 with either 7 or 14 consecutive instructions.
+  // Exactly one L1 halo is skipped, leaving dense rows in SrcB.
   begin("bh_record_halo");
-  issue("REPLAY record padded rows", encode(0x04, (15 << 4) | 1));
-  for (word row = 0; row < 13; ++row)
-    issue("UNPACR LHS row", unpacr(true, row == 6 ? step_z + 1 : step_z, false));
+  issue("REPLAY record padded rows", encode(0x04, (30 << 4) | 1));
+  for (word row = 0; row < 27; ++row)
+    issue("UNPACR LHS row", unpacr(true, row == 13 ? step_z + 1 : step_z, false));
+  issue("UNPACR RHS panel", unpacr(false, step_z, false));
   issue("UNPACR publish SrcA", unpacr(false, 4));
   issue("UNPACR publish SrcB", unpacr(true, 4));
   end();

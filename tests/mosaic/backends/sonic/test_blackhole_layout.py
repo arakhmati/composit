@@ -1,4 +1,4 @@
-"""Stream two 1x1 projections through the same tiled L1 result."""
+"""Stream 1x1 projections through tiled and row-major L1 layouts."""
 
 import os
 import shutil
@@ -10,11 +10,31 @@ import composit as cnp
 import mosaic
 from composit.nn.layers import batch_norm
 
-
-@pytest.mark.skipif(
+pytestmark = pytest.mark.skipif(
     not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),
     reason="requires the RISC-V C++26 cross-compiler",
 )
+
+
+def test_shallow_expansion_reuses_activation_rows(tmp_path):
+    rng = np.random.default_rng(565)
+    x = rng.integers(-1, 2, size=(8, 56, 56, 64)).astype(np.float32)
+    w = rng.integers(-1, 2, size=(256, 1, 1, 64)).astype(np.float32)
+    y = cnp.nn.convolution(cnp.asarray(x), cnp.asarray(w), channels_last=True)
+    zeros = np.zeros(256, dtype=np.float32)
+    ones = np.ones_like(zeros)
+    z = cnp.nn.relu(batch_norm(y, *map(cnp.asarray, (zeros, ones - 1e-5, ones, zeros))))
+    run = mosaic.compile(z + cnp.asarray(ones), output_path=tmp_path, backend="sonic", target="galaxy", autotune=True)
+    (op,) = (o for o in run.plan["performance"]["operations"] if o.get("conv_norm"))
+    # Each worker keeps the same 32 input rows for both 128-channel panels.
+    assert op["whole_strips"] and op["block"] == [32, 128, 128]
+    assert op["activation_pitch"] == 64 and op["filter_replica_bytes"] == w.nbytes
+    strips = (8 * 56 * 56 // 8 + op["workers"] - 1) // op["workers"]
+    assert op["max_mma_per_core"] == strips * (256 // 16) * (64 // 16)
+    if os.getenv("COMPOSIT_BLACKHOLE_X32_SIMULATOR"):
+        np.testing.assert_array_equal(run(), np.maximum(x @ w[:, 0, 0, :].T, 0) + 1)
+
+
 @pytest.mark.parametrize(
     "side,depth,stride,channels", [(14, 256, 1, 256), (14, 256, 1, 512), (14, 256, 2, 2048), (28, 128, 1, 128)]
 )
@@ -54,6 +74,10 @@ def test_depth_tiled_stream_handoff(tmp_path, side, depth, stride, channels):
         # disjoint teams reduce aggregate shared SRAM traffic.
         assert first["channel_teams"] == 4
         assert first["filter_replica_bytes"] == a.nbytes // 4
+        # Four pages per bank. Let the first matrix slice run before
+        # all 512 input channels arrive.
+        assert second["block"] == [32, 128, 128]
+        assert second["activation_pitch"] == 128
     if depth == 256 and stride == 1 and channels == 256:
         # Start unpacking the first 8-page depth panel while the
         # next panel fills in the second activation bank.

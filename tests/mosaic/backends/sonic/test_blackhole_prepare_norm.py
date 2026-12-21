@@ -58,8 +58,8 @@ def test_prepare_norm(tmp_path):
     # uses 98 or 120 workers. The smaller team loads fewer parameters.
     assert any(op["bias_columns"] == 512 and op["workers"] == 98 for op in channels)
     # All three independent arrays must be ready before the consumers.
-    # The two levels of the 12-child tree each need arrival and release.
-    assert [op["sync_events"] for op in prep] == [0, 0, 4]
+    # Two arrival levels are followed by one full-grid multicast release.
+    assert [op["sync_events"] for op in prep] == [0, 0, 3]
     first = 0
     for op in prep:
         assert op["first_worker"] == first

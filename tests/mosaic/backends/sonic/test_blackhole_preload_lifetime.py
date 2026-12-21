@@ -46,6 +46,18 @@ def test_preloads_share_expired_activation_storage(tmp_path):
     baseline = next(candidate for candidate in perf["candidates"] if candidate["name"] == "baseline")
     assert baseline["sram_bytes_per_core"] == 2 * page
     assert plan["sram_bytes_per_core"] == page
+    # B is already in flight. Its stripe owners drain before publishing
+    # the first product. C occupies the first product's storage, so its
+    # upload must stay between the second and third products' barriers.
+    (prefetch,) = perf["prefetches"]
+    source = run.assembly_path.with_suffix(".cpp").read_text()
+    _, first, second, _ = source.split(".run(io,")
+    wait = f"io.wait_preload({prefetch['transaction_id']});"
+    barrier = "state.grid.barrier();"
+    assert source.count(wait) == first.count(barrier) == 1
+    assert first.index(wait) < first.index(barrier)
+    assert second.count(barrier) == 2
+    assert second.index(barrier) < second.index("io.preload(") < second.rindex(barrier)
     if os.getenv("TT_METAL_SIMULATOR"):
         np.testing.assert_array_equal(run(), x @ a @ b @ c)
 
@@ -105,7 +117,8 @@ def test_batched_preload_and_grid_release(tmp_path):
     from mosaic.backends.sonic import blackhole_compiler, blackhole_worker
 
     # Exercise consecutive barriers on either side of the 12-child tree
-    # cutoff. A single worker must drain the 128-request preload window.
+    # cutoff, the two reversed columns and complete multicast rectangles.
+    # A single worker must drain the 128-request preload window.
     source = tmp_path / "preload.cpp"
     source.write_text("""
 #include "blackhole_device.hpp"
@@ -120,7 +133,14 @@ extern "C" void block() {
   constexpr unsigned page = DeviceIO::sram_stripe, bytes = 129 * page + 64;
   for (unsigned pass = 0; pass < 2; ++pass) {
     constexpr unsigned input = DeviceIO::sram_base + 64;
-    io.preload(input, 128 + pass * 4, bytes, true);
+    const unsigned tag = !pass && grid.count > 1 ? 8 : 0;
+    io.preload(input, 128 + pass * 4, bytes, true, tag);
+    if (tag) {
+      // A release may overlap an unrelated asynchronous read. Its
+      // write acknowledgments must be independent of the preload ID.
+      grid.barrier();
+      io.wait_preload(tag);
+    }
     grid.barrier();
     // Read the shared stripes from a different worker on each pass.
     if (grid.index == (pass ? grid.count - 1 : 0)) {
@@ -140,7 +160,7 @@ extern "C" void block() {
     data = np.arange(129 * 1024 + 17, dtype=np.float32)
     outputs = [(i << 20, 0, data.nbytes - 4) for i in (1, 2)]
     # Alternate aligned reads with the four-byte-shifted staging fallback.
-    for cores in (1, 13, 14):
+    for cores in (1, 13, 14, 20, 30, 119, 120):
         plan = dict(
             layout,
             chips=1,

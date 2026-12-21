@@ -93,7 +93,7 @@ def test_local_residual_page_tail(tmp_path):
     assert op["local_residual"] and op["sfpu"]
     assert op["reuse_operand"] in (0, 1)
     # The next operation has no preload barrier to release this output.
-    assert op["sync_events"] == 4
+    assert op["sync_events"] == 3
     assert op["workers"] == op["grid_workers"] == 120
     assert op["dram_read_bytes"] == op["dram_write_bytes"] == op["noc_bytes"] == 0
     assert ".equ SONIC_RESIDUAL_LOCAL, 1" in run.assembly_path.read_text()
@@ -102,3 +102,29 @@ def test_local_residual_page_tail(tmp_path):
         relu = np.where(summed < 0, np.float32(0), summed)
         expected = relu + relu
         np.testing.assert_array_equal(run().view(np.uint32), expected.view(np.uint32))
+
+
+def test_local_residual_before_spilling(tmp_path):
+    # Eight 4 KiB stripes per core. Three live arrays exceed that budget,
+    # but two fit even after reserving a full stripe of alignment per array.
+    rng = np.random.default_rng(420)
+    left, right = (rng.standard_normal((5376, 64), dtype=np.float32) for _ in range(2))
+    x, y = cnp.asarray(left), cnp.asarray(right)
+    hidden = cnp.nn.relu((x + x) + (y + y))
+    run = mosaic.compile(
+        hidden + hidden,
+        backend="sonic",
+        target="blackhole",
+        output_path=tmp_path,
+        autotune=True,
+        memory_limit_bytes=524288 + 8 * 4096,
+        performance_model={"scalar_cycles": 8},
+    )
+    p = run.plan["performance"]
+    (add,) = (op for op in p["operations"] if op.get("residual_relu"))
+    assert add["local_residual"] and add["reuse_operand"] in (0, 1)
+    assert p["dram_write_bytes"] == left.nbytes
+    assert run.plan["l1_arena_bytes"] <= 8 * 4096
+    if os.getenv("TT_METAL_SIMULATOR"):
+        result = np.maximum((left + left) + (right + right), 0)
+        np.testing.assert_array_equal(run(), result + result)

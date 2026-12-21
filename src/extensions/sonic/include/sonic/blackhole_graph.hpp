@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fusion.hpp"
+#include "blackhole_batch.hpp"
 #include "blackhole_channel_plan.hpp"
 #include "blackhole_layer_norm_plan.hpp"
 #include <cstdint>
@@ -47,12 +48,17 @@ struct Action {
 
 // Each policy rebuilds ownership, lifetimes and addresses before scoring.
 // Single-stage and pipeline policies execute all operations locally per stage.
-enum class Policy { baseline, blocked, streaming, single_stage, pipeline, separate_norm, wider_shards, shard_flash, fused_stage, fused_shards, conv_norm };
+enum class Policy { baseline, blocked, streaming, single_stage, pipeline, separate_norm, wider_shards, shard_flash, fused_stage, fused_shards, conv_norm, image_tiles };
 
 template <const auto& Model, unsigned Chips, bool Reuse, std::size_t Limit>
 struct Graph {
   static constexpr bool fuse = Model.fused;
-  static constexpr auto& nodes = Model.nodes;
+  using Batch = ImageBatch<Model>;
+  static constexpr auto& expressions = Model.nodes;
+  const Node (&nodes)[Model.size];
+  static constexpr int batch_input = Batch::layout.input;
+  unsigned batch_tiles;
+  std::size_t batch_arena{};  // Arena before pinning weights shared across tiles.
   static constexpr auto& steps = Model.steps;
   static constexpr int size = Model.size;
   static_assert(Chips == 1 || Chips == 4 || Chips == 32);
@@ -323,7 +329,9 @@ struct Graph {
     return {0, static_cast<unsigned>(volumes[i] * 4)};
   }
   constexpr unsigned input_begin(int i, unsigned rank) const { return input_slice(i, rank).begin; }
-  constexpr unsigned input_end(int i, unsigned rank) const { return input_slice(i, rank).end; }
+  constexpr unsigned input_end(int i, unsigned rank) const {
+    return input_slice(i, rank).end * (i == Batch::layout.input ? batch_tiles : 1);
+  }
   constexpr unsigned output_end(int i, unsigned rank) const {
     const int src = root(i);
     return actions[src].distributed ? result_slice(src, rank).end : 0;
@@ -601,13 +609,99 @@ struct Graph {
       if (a.args[1] >= 0) a.packed_rhs = packed_input[a.args[1]];
   }
 
+  using Ranges = std::array<arena::node, 2 * size>;
+
+  consteval bool pad_residuals(Ranges& ranges, bool (&align)[size]) const {
+    const unsigned page = workers[0] * stripe;
+    // Place all three residual operands at the same phase of the
+    // striped arena. A complete round starts on worker zero. Keep the
+    // compact layout if the alignment would displace a filter replica.
+    bool any = false;
+    for (int i = 0; i < size; ++i) {
+      const auto& a = actions[i];
+      if (!a.residual_relu || skip[i] || a.workers != workers[0] || volumes[i] * 4 < 2 * page) continue;
+      const int x = root(a.args[0]), y = root(a.args[1]);
+      if (ranges[2*i+1].bytes && ranges[2*x+1].bytes && ranges[2*y+1].bytes)
+        any = align[i] = align[x] = align[y] = true;
+    }
+    if (!any) return false;
+    for (int i = 0; i < size; ++i)
+      if (align[i]) ranges[2*i+1].bytes += page - 64;
+    // A local residual reads both pages into Dst before overwriting
+    // either of them. If this is an operand's final reader, extend
+    // that operand's allocation through the result's last use. Keep
+    // any further aliases tied to the original owner of the storage.
+    if constexpr (Reuse) {
+      for (int i = 0; i < size; ++i) {
+        const auto& a = actions[i];
+        if (skip[i] || !a.residual_relu || !align[i] || a.workers != workers[0]) continue;
+        const int lhs = root(a.args[0]), rhs = root(a.args[1]);
+        if (!align[lhs] || !align[rhs]) continue;
+        for (const int src : {lhs, rhs}) {
+          if (slots[src].last_use != std::size_t(i) || slots[src].bytes != slots[i].bytes) continue;
+          int owner = 2 * src + 1;
+          if (ranges[owner].reuse_from >= 0) owner = ranges[owner].reuse_from;
+          ranges[owner].last_use = std::max(ranges[owner].last_use, ranges[2*i+1].last_use);
+          ranges[2*i+1].reuse_from = owner;
+          break;
+        }
+      }
+    }
+    return true;
+  }
+
+  // The initial placement can spill a residual *before* pack_preloads
+  // gets the chance to alias its final read. Try that placement early,
+  // while every activation and prepared normalization vector is eligible.
+  // Accept it atomically, so a spilled value can never share an L1 alias.
+  consteval void avoid_spills(std::array<std::size_t, size>& offsets, const auto& live) const {
+    const auto page = workers[0] * stripe;
+    const auto space = capacity * workers[0];
+    Ranges padded{};
+    bool align[size]{};
+    for (int i = 0; i < size; ++i)
+      if (live[i].bytes) padded[2*i+1] = {live[i].bytes, 2 * live[i].last_use + 1, -1};
+    if (pad_residuals(padded, align)) {
+      const auto trial = arena::plan<~0uz>(padded, 0, true);
+      if (trial.required_bytes <= space) {
+        for (int i = 0; i < size; ++i) {
+          const auto offset = trial.offsets[2*i+1];
+          offsets[i] = align[i] ? (offset + page - 1) / page * page : offset;
+        }
+        return;
+      }
+    }
+    // A small inverse vector in DRAM disables streaming for an entire
+    // convolution. Keep these vectors ahead of oversized activations.
+    auto remaining = live;
+    bool spilled_norm = false;
+    std::size_t prefix = 0;
+    for (int i = 0; i < size; ++i) {
+      if (!actions[i].prepare_norm || !live[i].bytes) continue;
+      const auto bytes = arena::detail::align(live[i].bytes);
+      spilled_norm |= offsets[i] + bytes > space;
+      prefix += bytes;
+      remaining[i].bytes = 0;
+    }
+    if (!spilled_norm || prefix > space) return;
+    const auto layout = arena::plan<~0uz>(remaining, 0, true);
+    std::size_t next = 0;
+    for (int i = 0; i < size; ++i) {
+      if (!live[i].bytes) continue;
+      if (actions[i].prepare_norm) {
+        offsets[i] = next;
+        next += arena::detail::align(live[i].bytes);
+      } else offsets[i] = prefix + layout.offsets[i];
+    }
+  }
+
   // In a single-stage program a one-use preload lives for one operation,
   // including its output write. Try packing it together with the tensors
   // whose lifetimes actually intersect that operation. Multi-stage data
   // and persistent inputs retain their conservative stage-wide ranges.
   consteval void pack_preloads() {
     if (stages != 1 || (!cached_input_bytes && !std::ranges::any_of(actions, [](const auto& a) { return a.residual_relu; }))) return;
-    std::array<arena::node, size * 2> ranges{};
+    Ranges ranges{};
     for (int i = 0; i < size; ++i) {
       const auto& a = actions[i];
       if (a.preload) {
@@ -625,47 +719,12 @@ struct Graph {
     auto layout = arena::plan<~0uz>(ranges, 0, true);
     auto required = ((layout.required_bytes + page - 1) / page) * stripe;
 
-    // Place all three residual operands at the same phase of the
-    // striped arena. A complete round starts on worker zero. Keep the
-    // compact layout if the alignment would displace a filter replica.
-    bool align[size]{}, any = false;
-    for (int i = 0; i < size; ++i) {
-      const auto& a = actions[i];
-      if (!a.residual_relu || skip[i] || a.workers != workers[0] || volumes[i] * 4 < 2 * page) continue;
-      const int x = root(a.args[0]), y = root(a.args[1]);
-      if (ranges[2*i+1].bytes && ranges[2*x+1].bytes && ranges[2*y+1].bytes)
-        any = align[i] = align[x] = align[y] = true;
-    }
-    bool aligned = false;
-    if (any) {
-      auto padded = ranges;
-      // The allocator already aligns every range to 64 bytes. Reserve
-      // enough room to advance each base without touching another range.
-      for (int i = 0; i < size; ++i) {
-        if (align[i]) padded[2*i+1].bytes += page - 64;
+    bool align[size]{}, aligned = false;
+    auto padded = ranges;
+    if (pad_residuals(padded, align)) {
+      for (int i = 0; i < size; ++i)
         if (packed_input[i] && actions[i].preload)
           padded[2*actions[i].load_before].bytes += stripe - 64;
-      }
-      // A local residual reads both pages into Dst before overwriting
-      // either of them. If this is an operand's final reader, extend
-      // that operand's allocation through the result's last use. Keep
-      // any further aliases tied to the original owner of the storage.
-      if constexpr (Reuse) {
-        for (int i = 0; i < size; ++i) {
-          const auto& a = actions[i];
-          if (skip[i] || !a.residual_relu || !align[i] || a.workers != workers[0]) continue;
-          const int lhs = root(a.args[0]), rhs = root(a.args[1]);
-          if (!align[lhs] || !align[rhs]) continue;
-          for (const int src : {lhs, rhs}) {
-            if (slots[src].last_use != std::size_t(i) || slots[src].bytes != slots[i].bytes) continue;
-            int owner = 2 * src + 1;
-            if (padded[owner].reuse_from >= 0) owner = padded[owner].reuse_from;
-            padded[owner].last_use = std::max(padded[owner].last_use, padded[2*i+1].last_use);
-            padded[2*i+1].reuse_from = owner;
-            break;
-          }
-        }
-      }
       const auto trial = arena::plan<~0uz>(padded, 0, true);
       const auto bytes = ((trial.required_bytes + page - 1) / page) * stripe;
       if (bytes <= capacity && (bytes <= std::min(required, sram_bytes) || bytes + 256 * 1024 <= capacity)) {
@@ -725,7 +784,10 @@ struct Graph {
       if (tile.bytes <= room[i]) live[i] = tile;
       else spilled[i] = slots[i];
     }
-    const auto cache = arena::plan<~0uz>(live, 0, Reuse);
+    auto cache = arena::plan<~0uz>(live, 0, Reuse);
+    if constexpr (Reuse)
+      if (compact && stages == 1 && !collective && cache.required_bytes > capacity * workers[0])
+        avoid_spills(cache.offsets, live);
     for (int i = 0; i < size; ++i) {
       if (!live[i].bytes) continue;
       auto end = cache.offsets[i] + arena::detail::align(live[i].bytes);
@@ -923,7 +985,10 @@ struct Graph {
     if (!fits) arena::detail::SONIC_MEMORY_BUDGET_EXCEEDED();
   }
 
-  consteval explicit Graph(Policy policy) {
+  consteval explicit Graph(Policy policy)
+      : nodes(Batch::nodes(policy == Policy::image_tiles)),
+        batch_tiles(policy == Policy::image_tiles ? Batch::layout.count : 1) {
+    if (policy == Policy::image_tiles) policy = Policy::conv_norm;
     const bool single = policy == Policy::single_stage || policy == Policy::fused_stage || policy == Policy::conv_norm;
     const bool shard = !single && policy != Policy::pipeline;
     const bool flash_shards = policy == Policy::shard_flash || policy == Policy::fused_shards;
@@ -1028,7 +1093,15 @@ struct Graph {
     for (int i = 0; i < size; ++i) {
       if (nodes[i].kind != Op::Input) continue;
       actions[i].address = inputs;
-      inputs = arena::detail::add(inputs, arena::detail::align(volumes[i] * sizeof(float)));
+      const auto count = i == Batch::layout.input ? batch_tiles : 1;
+      inputs = arena::detail::add(inputs, arena::detail::align(volumes[i] * sizeof(float) * count));
+    }
+    if (batch_tiles > 1) {
+      // Exclude output slices from the reusable spill ranges. An early
+      // temporary on a later tile must never overwrite a completed image.
+      actions[size - 1].address = inputs;
+      slots[size - 1].bytes = 0;
+      inputs = arena::detail::add(inputs, arena::detail::align(expressions[size - 1].volume() * sizeof(float)));
     }
     allocate(inputs, policy != Policy::baseline);
   }

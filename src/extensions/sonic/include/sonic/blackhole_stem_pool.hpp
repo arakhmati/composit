@@ -192,27 +192,9 @@ struct alignas(64) StemPool {
   void broadcast(unsigned index, unsigned workers) {
     constexpr unsigned bytes = RgbStem::multicast_bytes;
     const unsigned peers = workers - index > 10 ? 9 : workers - index - 1;
-    auto* const noc = reinterpret_cast<volatile unsigned*>(0xffb20000);
     const unsigned tile = grid::coord(index);
     const unsigned targets = ((tile + (1 << 6)) << 12) | (tile + (peers << 6));
-    const auto base = reinterpret_cast<__UINTPTR_TYPE__>(filter);
-    asm volatile("fence iorw, iorw" ::: "memory");
-    noc[2] = tile;
-    noc[5] = targets;
-    noc[6] = 15 << 10;
-    noc[7] = 0x132;  // nonposted write, multicast, reserve path
-    unsigned expected = noc[0x204 / 4];
-    for (unsigned offset = 0; offset < bytes; offset += noc::max_transfer) {
-      const auto left = bytes - offset;
-      noc[0] = base + offset;
-      noc[3] = base + offset;
-      noc[8] = left < noc::max_transfer ? left : noc::max_transfer;
-      noc[16] = 1;
-      while (noc[16]) {}
-      expected += peers;
-      while (noc[0x204 / 4] != expected) {}
-    }
-    noc[6] = 0;
+    noc::broadcast(noc::Broadcast::column, tile, targets, peers, reinterpret_cast<__UINTPTR_TYPE__>(filter), bytes);
   }
 
   template <class IO>

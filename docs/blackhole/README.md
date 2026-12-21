@@ -14,6 +14,7 @@ measure work and data movement.
 * [Follow a Composit graph to Tensix assembly](composit-to-tt.html). Download and open the HTML locally to explore the core heatmap and the Galaxy route.
 * [Run FlashAttention](#compile-and-run-flashattention) and [inspect the compiled plan](#work-distribution-and-memory).
 * [Read core and link counters](#profile-sonic-on-stock-ttsim).
+* [Check the performance model against Tenstorrent hardware documentation and measurements](validation.md).
 * [Run DeepSeek-V4-Pro layer zero](#deepseek-v4-pro-layer-zero-on-four-chips) with [mixed prefill and decode](#prefill-and-decode).
 * [Connect two simulated Galaxies](#two-blackhole-galaxies-with-simulated-ethernet).
 
@@ -311,8 +312,17 @@ eight spatial positions by 16 channels for convolutions, or eight queries
 for attention. The stage launches the maximum number of workers needed
 by any one operation. A [tree barrier](../../src/extensions/sonic/include/sonic/blackhole_grid.hpp)
 synchronizes them over the on-chip network (NoC). Each parent can have
-12 children, so even a 130-worker grid needs just two levels. Parents
-queue the release writes together and wait once for all acknowledgments.
+12 children, so even a 130-worker grid needs just two arrival levels.
+For three or more complete columns of ten workers, the root releases the
+grid with one multicast. It waits for one acknowledgment from each peer.
+The [NoC helper](../../src/extensions/sonic/include/sonic/blackhole_noc.hpp)
+uses separate static virtual channels for the grid and the stem's disjoint
+column broadcasts to avoid overlapping path reservations. Worker writes
+drain before a broadcast starts. Prefetch reads may continue because
+they use separate counters. Transaction ID 15 is reserved for multicast
+because its outstanding count decrements once per recipient.
+Partial columns and smaller grids use batched tree releases. The first
+two columns are numbered in reverse physical order.
 GroupNorm keeps its four-way tree to preserve the FP32 summation order.
 
 At each stage boundary the [pipeline](../../src/extensions/sonic/include/sonic/blackhole_pipeline.hpp)
@@ -338,6 +348,13 @@ Inspect the general graph schedule in `run.plan`.
   it across workers in 4 KiB blocks, reserving up to 1 MiB of each core's
   1.5 MiB L1. It reuses storage after last use and preloads shared matrix
   inputs when space permits. Workers read remote stripes over the NoC.
+  Before spilling an intermediate, the tuned single-stage allocator tries
+  aligning the two inputs of a local residual and reusing one at its final
+  read. It extends that slot through the result's last use and accepts the
+  placement only if the entire trial fits. If it still overflows, the
+  allocator reserves space for the prepared normalization vectors first.
+  Moving even one small vector to DRAM can disqualify its convolution
+  from the five-processor pipeline.
 * `cached_input_bytes` sums the sizes of inputs selected for preloading.
   A preloaded input used by several operations stays resident for its
   consuming stage. With the default `reuse_buffers=True`, workers preload
@@ -506,8 +523,11 @@ The planner can reduce data movement and divide work across cores in several way
   private replica area stay reserved. An unaligned transfer, a full
   counter or insufficient room leaves the original blocking load intact.
   Each of seven counters (8 through 14) tracks one consumer's group of
-  reads. Each worker waits on that counter before the consumer's grid
-  barrier. The earlier requests can overlap work on other counters.
+  reads. When the previous operation ends with a grid barrier, each
+  worker drains the counter before that barrier. This publishes both
+  the result and the prefetched operands. Otherwise the consumer keeps
+  its own barrier. Blocking uploads stay after the previous barrier
+  because their destinations may reuse the previous operation's inputs.
   See `plan["performance"]["prefetches"]` for the input ID, launch and
   consumption indices, transaction ID, bytes and both L1 offsets. The
   schedule adds no staging buffer. It changes when a read happens, so
@@ -595,6 +615,10 @@ The planner can reduce data movement and divide work across cores in several way
   requirements before using this schedule. With a resident 64×64
   filter at stride one, a single team can unpack one 64-channel tap
   at a time. Math and pack keep the original 128-element reductions.
+  For padding runs of at least 512 words, NCRISC queues a read from
+  an aligned 2 KiB zero block in its own firmware. This uses the same
+  NoC transaction ID as the activation reads, so unpack waits for
+  both before consuming the bank. Shorter edges use scalar stores.
 * When `vertical_window` is true, both operand banks form one sliding
   activation buffer. A stride-one filter can reuse the previous right
   tap as the next kernel row's left tap. The gather hart waits for
@@ -603,12 +627,14 @@ The planner can reduce data movement and divide work across cores in several way
   rows outside the block. Selection requires a private filter, at least
   two rows in a block and space for the two-row halo. The traffic
   model approximates the partial row at each cut as half a row.
-* For 7×7 images with 512 channels, one 16-channel filter panel and
-  complete strips, `halo_row_pixels: 8` indicates an internal padded
-  row. Adjacent rows share a zero pixel. BRISC initializes the zeros
-  while NCRISC gathers rows in a different order for each channel
-  team. A seven-entry REPLAY sequence advances the L1 address an
-  extra pixel at each seam, keeping the source registers dense.
+* With complete strips, a 7×7 image with 512 channels uses an
+  eight-pixel row for one 16-channel filter panel. A 14×14 image with
+  256 channels can use a 15-pixel row for two panels. The plan reports
+  this width as `halo_row_pixels`. Adjacent rows share a zero pixel.
+  BRISC initializes the zeros while NCRISC gathers rows in a different
+  order for each channel team. A seven- or fourteen-entry REPLAY
+  advances the L1 address an extra pixel at each seam, keeping the
+  source registers dense.
   The three horizontal taps share this window. The planner counts
   complete rows, image boundaries and the vertical halo at each cut.
   The logical tensor, reduction order and number of MMAs stay unchanged.
@@ -622,6 +648,11 @@ The planner can reduce data movement and divide work across cores in several way
   `filter_slices_in_flight` limits the filter stream to one outstanding
   slice so its page requests leave room for the activation reads.
   Stores wait for the final filter slice to retire.
+  On 14×14 inputs with complete strips, `halo_row_pixels` is 16.
+  A single gather brings in all three horizontal taps. The row starts
+  with a zero, followed by 14 contiguous pixels and one unused slot.
+  The seven-step REPLAY skips the seam and publishes two filter panels.
+  Odd input widths keep the ordinary edge repairs.
 * For a single LHS row, `broadcast_lhs` selects the hardware MVMUL
   broadcast mode. The worker unpacks a single row, packs one row and
   restores the 8-row configuration before the next kernel.
@@ -653,6 +684,11 @@ The planner can reduce data movement and divide work across cores in several way
   a column, and exchanges the halo rows for pooling. The unpooled
   activation stays in local scratch. `fused_pool_index` identifies
   the paired pool and `pool_halo_bytes` reports the halo size.
+  If the batch exceeds seven convolution rows per worker, the compiler
+  can split it into two waves at an image boundary. Each wave reuses
+  the same row cache after its neighbors finish reading the halos.
+  The waves can differ by one image. On 130 workers this covers up to
+  16 images with a 112-row convolution result per image.
   When a private transpose reads a contiguous NCHW graph input and
   every worker owns at least two output rows, the two gather harts
   can read the three original planes directly. Workers exchange edge
@@ -868,6 +904,21 @@ The planner can reduce data movement and divide work across cores in several way
   worker and resident operands. The final panel may be partial. Each
   256-element dot-product slice rounds at the same boundary as the
   ordinary product. A shared or requested mean keeps its normal storage.
+* With autotuning and fusion enabled, an [image classifier](../../src/extensions/sonic/include/sonic/blackhole_batch.hpp)
+  can compete with a single-stage `image_tiles` schedule. The compiler
+  checks that every operation on the image path preserves independent
+  batch rows. It requires a single planar image input followed by a
+  transpose, shared weights, and one final rank-two output. Reducing
+  over the batch axis, moving it in a transpose, using per-image
+  parameters or exposing an intermediate disables this schedule.
+  The largest aligned divisor of the batch size between two and eight
+  defines the tile. If it wins, `batch_tiles` and `batch_tile_size`
+  describe a loop in one firmware launch. For example, two tiles of
+  eight can reuse the same SRAM and frozen preloads for 16 images.
+  The report counts those preloads once in `batch_shared_input_bytes`.
+  Input and output addresses advance by a tile while the spill arena
+  stays private to each iteration. Traffic and matrix counts cover the
+  complete batch, including partial DRAM stripes and shared reads.
 * For evenly distributed activations whose readers agree on the row
   partition, each rank can reserve just its own band plus enough halo
   rows on both sides for all readers. The report records `band_bytes`
@@ -917,15 +968,20 @@ It uses the emitted loop structure, shapes and placement. No simulator
 or runtime profiling step is required.
 
 * Grid dispatch includes tag invalidation, partition setup and the
-  arrival and batched release at each level of the grid barrier.
+  arrival and release levels of the grid barrier. A full 130-worker
+  grid has three events per barrier, two arrivals followed by one
+  multicast release. Candidate scores count preload barriers before
+  the winning schedule merges tagged waits.
 * Products pay for panel packing, blocking transfers and depth slices.
   An implicit convolution also gathers image patches. Reusing a window
   avoids repeated address calculations for individual pixels. For packed
   filters, the model estimates a local SRAM copy on the busiest worker.
   With direct row unpacking, the worker handling a short final strip
   must also zero all its missing rows before the next barrier.
-  For the five-processor schedule the model takes the longest of
-  input, compute and output work, then adds startup and drain costs.
+  The local search compares five-processor block shapes using the
+  longest of input, compute and output work plus startup and drain.
+  Once adjacent layers agree on a layout, the compiler revises each
+  policy's score before choosing the winner.
   The compiler counts expanded instructions on each TRISC after worker
   cuts and rounds the busiest queue's words per tile MMA up. For example,
   one 32×128 by 128×128 block has 256 tile MMAs. At four phases,
@@ -933,8 +989,18 @@ or runtime profiling step is required.
   TRISC1 issues 1,024 MVMULs and TRISC2 issues 256 PACRs.
   This gives `replay_words_per_mma=4`. Each of the 64 filter panels
   needs 16 transfer beats, which sets a separate throughput floor.
-  With deferred stores only the inputs and compute can overlap.
-  The estimate adds a grid barrier and the output cost in full.
+  For 1×1 and stride-one sliding windows with private filters, the
+  policy score counts the matrix pipeline once in the compute limit.
+  It estimates controller work at 64 cycles per SRAM command, using
+  pages for contiguous transfers and rows for scattered stores.
+  Gathers can overlap the local work after filling the first window
+  row. Pipelined stores pay for the last block. Deferred stores pay
+  for a grid barrier and the full drain. For streamed filters the
+  two input ports can overlap up to half the transfer budget, bounded
+  by the exposed input time. A staged filter with only one slice in
+  flight instead pays for serialized endpoint service. These are
+  estimates of available overlap. Queue contention or late operands
+  can prevent a kernel from achieving it.
   For sustained streams (at least 1,024 tile MMAs per worker on average),
   the model also charges for issuing staged filter requests. It counts
   one command per 4 KiB of each 16-column panel, rounding up, and four

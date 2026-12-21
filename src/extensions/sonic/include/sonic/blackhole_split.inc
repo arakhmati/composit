@@ -95,7 +95,7 @@ bh_split_unpack:
     add a4, a4, t6
     j .Lunpack_group         # Last slice ended with a short group
 .Lrecord_unpack:
-    srli a3, a3, 16          # High half selects the initial halo column
+    srli a3, a3, 16          # High half selects the halo width and column
     bnez a3, .Lrecord_halo
     bh_record_begin
     bh_record_unpack
@@ -160,25 +160,29 @@ bh_split_unpack:
     bh_record_halo
     bh_record_end
     bh_mop_config
-    li t3, 0x04034010        # Publish one RHS panel [13,14)
+    bh_mop_suffix 29, a4     # One or two RHS panels [27,29)
     sw t3, 8(t2)
-    li t3, 0x04038010        # Final LHS row [14,15)
+    li t3, 0x04074010        # Final LHS row [29,30)
     sw t3, 12(t2)
     li t3, 0x54600005        # Reset L1 and Src Z
     sw t3, 16(t2)
-    # Every seven-row REPLAY crosses exactly one zero. Start at the
-    # first column and repeat until at most seven rows plus publish.
-    addi a3, a3, -1
+    # Start at 14 - width + column. A full REPLAY crosses one
+    # horizontal seam regardless of the starting column.
+    srli a5, a3, 8
+    andi a3, a3, 255
+    li t3, 14
+    sub t3, t3, a5
+    add a3, a3, t3
     slli a3, a3, 14
     li t3, 0x04000000
     add a3, a3, t3
-    addi t3, a3, (7 << 4)
+    slli t3, a5, 4
+    add t3, a3, t3
     sw t3, 20(t2)
     slli t3, a6, 3
     addi t3, t3, -2          # Reserve both the tail and the publish
-    li t4, 7
-    divu t5, t3, t4
-    remu t3, t3, t4
+    divu t5, t3, a5
+    remu t3, t3, a5
     addi t5, t5, 1
     sw t5, 4(t2)
     addi t3, t3, 1

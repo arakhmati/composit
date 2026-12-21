@@ -20,6 +20,9 @@ struct Estimate : Cost {
   Count loop_cycles{}, first_page_bytes{};
   Count shared_read_bytes{}, streaming_wait{};
   Count replay_words{};
+  // Per-worker stream counts survive the local search. The graph
+  // can still change the layout of both endpoints afterwards.
+  Count stream_strips{}, stream_blocks{}, stream_reads{}, stream_overlap{};
   bool stream{}, defer_stores{};
   Count padding_tiles{};  // Zero-filled 8x16 blocks, no matrix multiply.
   Count local_bytes{};  // Worker-to-worker SRAM reads and writes.
@@ -109,8 +112,12 @@ struct Estimate : Cost {
     busiest_noc_bytes = std::max({round_up_div(noc_bytes, lanes), busiest_link_bytes, busiest_noc_bytes});
     scalar_ops = round_up_div(scalar_ops, lanes);
     idle_mma_slots = std::max(mma, times(grid * chips, max_mma_per_core)) - mma;
-    const auto control = plus(firmware::exchange(t), firmware::dispatch(sync_events, rates));
     const auto copies = lanes == 1 ? times(first_page_bytes, 2) : 0;
+    score_kernel(rates, plus(firmware::exchange(t), copies));
+  }
+
+  constexpr void score_kernel(Rates rates, Count serial = 0) {
+    const auto control = plus(serial, firmware::dispatch(sync_events, rates));
     // Simultaneous reads of one page serialize at its owner. Only
     // charge pressure beyond the endpoint already in the NoC floor.
     const auto queue = shared_read_bytes > busiest_noc_bytes
@@ -118,7 +125,7 @@ struct Estimate : Cost {
     // Blocking DRAM loads wait for those same transfers. The endpoint
     // service and the worker's wait window run concurrently.
     const auto overlap = std::min(streaming_wait, round_up_div(busiest_noc_bytes, rates.noc_bytes_per_cycle));
-    score(rates, replay_words * rates.scalar_cycles, plus(plus(loop_cycles - overlap, copies), plus(control, queue)));
+    score(rates, replay_words * rates.scalar_cycles, plus(loop_cycles - overlap, plus(control, queue)));
   }
 
   constexpr void accumulate(const Estimate& op) {
@@ -249,44 +256,46 @@ constexpr void stem_cost(Estimate& e, const auto& p, int i, const ProductWork& w
     // The paired pool reads these rows directly in scratch instead.
     const Count bytes = p.volumes[i] * 4;
     e.local_bytes -= bytes - bytes / workers;
-    const Count rows = op.dim(0) * oh;
-    const Count peak = round_up_div(rows, workers);
-    // The two gather harts share 57 loads and 147 stores for each
-    // group of seven horizontal patches in a kernel row.
-    constexpr Count expand = 57 + 147;
-    e.scalar_ops = rows * ow * expand / 2;
-    if (const int src = RgbStem::planar_source(p, i, workers); src >= 0) {
-      // Read the image once. Alternate complete planes between DRAM
-      // ports, and exchange five halo rows only at interior cuts.
-      e.access(p, src, p.volumes[src] * 4);
-      const Count plane = h * w * sizeof(float);
-      for (unsigned c = 1; c < op.dim(0) * 3; c += 2) {
-        const auto begin = p.actions[src].address + c * plane;
-        for (unsigned b = 0; b < 8; ++b)
-          e.port1[b] += Estimate::bank_prefix(begin + plane, b) - Estimate::bank_prefix(begin, b);
-      }
-      Count rebuilds = op.dim(0);
-      for (unsigned j = 1; j < workers; ++j)
-        if (RgbStem::range(rows, j, workers).first % oh) {
-          e.local_bytes += 5 * w * 12;
-          ++rebuilds;
+    const unsigned images = op.dim(0), first = RgbStem::first_wave(images, workers);
+    const int src = RgbStem::planar_source(p, i, workers);
+    if (src >= 0) e.access(p, src, p.volumes[src] * 4);
+    for (unsigned start = 0; start < images;) {
+      const unsigned count = start ? images - start : first;
+      const unsigned rows = count * oh;
+      // The two gather harts share 57 loads and 147 stores for each
+      // group of seven horizontal patches in a kernel row.
+      constexpr Count expand = 57 + 147;
+      if (src >= 0) {
+        // Each wave starts on port zero even after an odd image count.
+        const Count plane = h * w * sizeof(float);
+        for (unsigned c = 1; c < count * 3; c += 2) {
+          const auto begin = p.actions[src].address + (3 * start + c) * plane;
+          for (unsigned b = 0; b < 8; ++b)
+            e.port1[b] += Estimate::bank_prefix(begin + plane, b) - Estimate::bank_prefix(begin, b);
         }
-      // Build seven rows at each new image or worker, two otherwise.
-      // Only the first local row uses the pre-zeroed tail.
-      const Count groups = (rows * 2 + rebuilds * 5) * (ow / 7);
-      e.scalar_ops = (groups * expand + (rows - workers) * ow * (RgbStem::pooled_pitch - 147)) / 2;
-    } else e.local_bytes += (2 * rows + 5 * (workers - 1)) * w * 12;
-    // The asynchronous port uses NoC even for pages owned by the
-    // local worker. Only column leaders read the original parameters.
-    const auto senders = round_up_div(workers, 10);
-    e.local_bytes += senders * (147 + 4) * 64 * sizeof(float);
-    e.local_bytes += (workers - senders) * RgbStem::multicast_bytes;
-    e.sync_events += 2 * firmware::barrier_levels(workers);
-    e.max_mma_per_core = peak * (ow / 8) * 40;
+        Count rebuilds = count;
+        for (unsigned j = 1; j < workers; ++j)
+          if (RgbStem::range(rows, j, workers).first % oh) {
+            e.local_bytes += 5 * w * 12;
+            ++rebuilds;
+          }
+        // Build seven rows at each new image or worker, two otherwise.
+        const Count groups = (rows * 2 + rebuilds * 5) * (ow / 7);
+        e.scalar_ops += (groups * expand + (rows - workers) * ow * (RgbStem::pooled_pitch - 147)) / 2;
+      } else {
+        e.scalar_ops += rows * ow * expand / 2;
+        e.local_bytes += (2 * rows + 5 * (workers - 1)) * w * 12;
+      }
+      const auto senders = round_up_div(workers, 10);
+      e.local_bytes += senders * (147 + 4) * 64 * sizeof(float);
+      e.local_bytes += (workers - senders) * RgbStem::multicast_bytes;
+      // The first wave already has its ordinary stem and pool barriers.
+      e.sync_events += (start ? 3 : 1) * firmware::barrier_events(workers);
+      e.max_mma_per_core += round_up_div(rows, workers) * (ow / 8) * 40;
+      e.loop_cycles += 6000;
+      start += count;
+    }
     e.replay_words = 11 + phases;
-    // Initialization and the column broadcast precede the overlapped
-    // gather/compute loop. Account for startup once per worker.
-    e.loop_cycles = 6000;
     return;
   }
   const Count peak = round_up_div(work.strips, workers);
@@ -416,16 +425,18 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     }
     // ZEROACC, pack address, PACR pair, completion wait and loop control.
     zeroes = times(e.padding_tiles, 20);
+  } else if (staged && !a.tiled_input && !a.sampled_bytes &&
+             StreamLayout::staged_halo(p.nodes[a.args[0]].dim(1), p.nodes[a.args[0]].dim(2), rows, geometry.rows)) {
+    lhs = times(blocking::halo_pixels(workers, teams, strips, geometry.rows, op.dim(2), true), channels * 4);
   } else if (shift && teams > 1 && !staged &&
              StreamLayout::vertical_window(channels, op.sw, op.dim(2), geometry.rows) &&
              StreamLayout::halo_window(channels, op.dim(1), op.dim(2), rows, geometry.rows, geometry.columns)) {
-    const auto traffic = blocking::halo_traffic(workers, teams, strips, geometry.rows);
-    lhs = times(traffic.pixels, channels * 4);
-    zeroes = times(traffic.padding, channels);
+    lhs = times(blocking::halo_pixels(workers, teams, strips, geometry.rows, op.dim(2), false), channels * 4);
+    zeroes = times(StreamLayout::halo_seams(op.dim(2)) * workers, channels);
   } else if (shift) {
     // Center pixels are read once per valid kernel row. Each new
     // block may add a horizontal halo at both ends. Border pixels
-    // and missing kernel rows are produced by scalar stores.
+    // and missing kernel rows use local zero reads for long runs.
     const Count height = op.dim(1), width = op.dim(2);
     const auto& input = p.nodes[a.args[0]];
     const Count valid = valid_taps(input.dim(1), height, 3, op.sh, 1);
@@ -441,8 +452,12 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
       const Count interior = 2 * (visits - std::min(visits, tail)) * (width - 2) / width;
       sampled -= interior * (height - 1) / height;
     }
-    lhs = times(sampled, group * 4);
-    zeroes = times(times(visits * 3 - centers, op.sw) + edges * centers / width, group);
+    // Price a missing row as one contiguous run, ignoring short
+    // fragments at the ends of a worker's interval.
+    const Count missing = times(visits * 3 - centers, op.sw), border = edges * centers / width;
+    const Count copied = (width * op.sw * group >= 512 ? missing : 0) + (group >= 512 ? border : 0);
+    lhs = times(sampled + copied, group * 4);
+    zeroes = times(missing + border - copied, group);
   } else if (image && (op.ph || op.pw)) {
     // ImageBlock::gather synthesizes padding locally. Apply the mean
     // valid tap fraction to reads, preserving all packing work and MMAs.
@@ -467,7 +482,7 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
   } else if (replicated) {
     e.replica_bytes = span;
     if (StreamLayout::replica_group(workers, teams, span) > 1)
-      e.sync_events += 2 * firmware::barrier_levels(workers);
+      e.sync_events += firmware::barrier_events(workers);
     e.local_bytes = plus(e.local_bytes, span * workers);
   } else {
     e.access(p, a.args[1], times(rhs, pieces));
@@ -573,6 +588,8 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
       }
       const auto visits = round_up_div(reads.lhs_strips, workers);
       const auto gathers = reuse ? round_up_div(reads.input_strips, workers) : visits;
+      e.stream_strips = visits;
+      e.stream_blocks = round_up_div(reads.blocks, workers);
       // A grouped gather must still start a segment at every kernel
       // row. As above, approximate coincident row and slice boundaries.
       const auto loads = dense && group == k ? round_up_div(reuse ? reads.input_blocks : reads.blocks, workers)
@@ -597,6 +614,7 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
                                   : contraction ? plus(times(gathers, k / StreamLayout::depth), loads)
                                   : panel ? plus(gathers, loads)
                                   : pages && p.actions[a.args[0]].address % p.stripe ? times(loads, 2) : loads;
+      e.stream_reads = a.consume_words ? 0 : std::max(commands, round_up_div(lhs, workers * p.stripe));
       const auto input = plus(pages || panel || contraction || tiled ? 0 : transfer, a.consume_words ? 0 : times(commands, address_cost));
       // Stream setup and normalization counts already include issue
       // costs. The serial panel kernel's packing loop is absent.
@@ -608,7 +626,7 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
       // at once. A full per-worker filter has no such team fan-out.
       if (!a.retain_words && (!e.replica_bytes || teams > 1) && peak <= StreamLayout::output_tiles) {
         e.defer_stores = true;
-        e.sync_events += 2 * firmware::barrier_levels(workers);
+        e.sync_events += firmware::barrier_events(workers);
       }
       // Deferred writes follow a grid barrier and cannot overlap
       // the earlier loads or matrix work.
@@ -621,11 +639,19 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
         const Count transfers = staged ? plus(lhs, rhs) : lhs;
         const Count commands = op.sw == 2 ? 6 : 9;  // Left and center share a load at stride two.
         const auto requests = plus(times(runs, commands), round_up_div(transfers, workers * p.stripe));
+        e.stream_reads = requests;
         e.loop_cycles = plus(4000, plus(times(requests, 64), e.defer_stores ? output : 0));
         return;
       }
       const auto longest = e.defer_stores ? plus(std::max(input, math), output)
                                           : std::max({input, math, output});
+      if (!e.replica_bytes) {
+        // Independent BRISC and NCRISC ports can hide up to half
+        // the serial transfer budget. Cap this at the part of the
+        // input path exceeding both concurrent queues.
+        const auto concurrent = e.defer_stores ? math : std::max(math, output);
+        if (input > concurrent) e.stream_overlap = std::min(input - concurrent, transfer / 2);
+      }
       const auto extra = plus(plus(input, math), output) - longest;
       const auto panels = times(slices, round_up_div(reads.blocks, workers));
       // The direct handoff skips the producer's store drain and the
@@ -667,6 +693,52 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     // Set up row unpack and restore the packer for every depth slice.
     e.loop_cycles = plus(e.loop_cycles, times(peak * slices, 320));
   }
+}
+
+// Rank local block cuts conservatively until the graph has selected its
+// layouts. In the policy score, price the actual five-hart pipeline. The
+// compute floor already includes replay, unpack, pack and normalization.
+// NCRISC does not copy activation bytes in a scalar loop, and BRISC may
+// store an entire depth panel with a single sequence of page commands.
+constexpr void finalize_stream_cost(Estimate& e, const auto& p, int i, const auto& a, Rates rates) {
+  const auto& op = p.kernel(i);
+  const auto columns = p.width(i);
+  const auto channels = p.width(a.args[0]);
+  const bool pointwise = op.kh == 1 && op.kw == 1 && !op.ph && !op.pw;
+  const bool shift = (a.channel_teams > 1 || (a.replica_bytes && channels == 64)) &&
+                     StreamLayout::shift_window(channels, op, columns / a.channel_teams);
+  if (!a.replica_bytes) {
+    if (shift) {
+      // A staged filter can issue only one slice ahead. Its transfers
+      // serialize at the shared activation window.
+      e.loop_cycles = plus(e.loop_cycles, e.noc_cycles);
+    } else {
+      e.loop_cycles -= e.stream_overlap;
+    }
+  } else if (pointwise || (shift && op.sw == 1)) {
+    constexpr Count command = 64;  // SramPort page setup and acceptance.
+    const auto pages = round_up_div(p.volumes[i] * 4, a.workers * p.stripe);
+    const bool contiguous = a.tiled_output ||
+                            (a.channel_teams == 1 && columns <= blocking::block(a.blocking, true).columns);
+    const auto writes = a.retain_words ? 0 : contiguous ? pages : times(e.stream_strips, 8);
+    // A deferred drain waits for every reader. Otherwise only the
+    // final block remains after the compute pipeline retires.
+    const auto drain = times(a.defer_stores ? writes : round_up_div(writes, e.stream_blocks), command);
+    // gather_tiles can combine adjacent pixels into pages. A strided
+    // input needs one command per pixel and panel until compacted.
+    const bool strided = a.tiled_input && !a.sampled_bytes && (op.sh != 1 || op.sw != 1);
+    const auto burst = strided ? StreamLayout::depth * sizeof(float) : p.stripe;
+    const auto reads = a.tiled_input || a.sampled_bytes
+        ? round_up_div(times(p.volumes[i] / columns, times(channels * 4ull, a.channel_teams)), a.workers * burst)
+        : e.stream_reads;
+    const auto gather = times(reads, command);
+    const auto local = std::max({e.compute_cycles, e.dram_cycles, e.noc_cycles});
+    // The first of three window rows fills before horizontal reuse
+    // can start. Dense streams have an independent second input bank.
+    const auto fill = shift ? plus(4000, round_up_div(gather, 3)) : 0;
+    e.loop_cycles = plus(drain, std::max(fill, gather - std::min(gather, local)));
+  } else return;
+  e.score_kernel(rates);
 }
 
 // A linear worker interval can split its first and last columns.
@@ -801,6 +873,13 @@ constexpr void strip_cost(Estimate& e, const auto& p, int i, unsigned index, Rat
   work.peak = (q + (tail != 0)) * work.nt;
   blocking::Reads reads{work.rows * panels * work.k * 4, bands * work.n * work.k * 4,
                         joined * work.strips, panels * work.strips, bands * work.nt, {}, bands * panels};
+  // ConvStream gathers each spatial band just once when all of K
+  // fits in the bank, even if several output panels consume it.
+  if (panels > 1 && !a.consume_words) {
+    reads.input_rows = work.rows;
+    reads.input_strips = work.strips;
+    reads.input_blocks = bands;
+  }
   reads.panels = blocking::panel_counts(work.nt, b.columns / 16, work.strips, bands);
   // The initial estimate charges the output access. A retained output
   // never reaches striped SRAM. Its input and filter transfers still do.
@@ -933,7 +1012,7 @@ constexpr void flash_cost(Estimate& e, const auto& p, int i) {
 // Split V by columns where a single long head leaves many idle workers.
 // The producer and consumers overlap across key blocks. Every worker
 // participates in each barrier, including those with no active panels.
-constexpr void try_flash_teams(Estimate& winner, auto& p, int i, const Traffic& t, Rates rates, unsigned levels) {
+constexpr void try_flash_teams(Estimate& winner, auto& p, int i, const Traffic& t, Rates rates, unsigned barrier) {
   auto& a = p.actions[i];
   const auto [q, k, v, scale, mask, unused] = a.args;
   const Count chips = p.shard_count(i), width = p.width(i), rows = p.nodes[i].dim(p.nodes[i].rank() - 2);
@@ -950,7 +1029,7 @@ constexpr void try_flash_teams(Estimate& winner, auto& p, int i, const Traffic& 
     const Count panels = round_up_div(vt, peers), columns = 16 * panels;
     const Count packet = sizeof(FlashTile::Packet) * kt;
     trial.local_bytes = plus(trial.local_bytes, times(rows / 8, packet * peers));
-    trial.sync_events = plus(trial.sync_events, kt * 2 * levels);
+    trial.sync_events = plus(trial.sync_events, kt * barrier);
     trial.max_mma_per_core = std::max(dt, panels) * kt;
     // Charge the longest role on every step, plus pipeline fill/drain
     // and final normalization. Unlike an average over the full grid,
@@ -1033,13 +1112,19 @@ constexpr void other_cost(Estimate& e, const auto& p, int i, unsigned workers) {
   const Count lanes = workers * p.shard_count(i);
   const Count values = round_up_div(n, lanes);
   if (p.pool_strip(i) && RgbStem::pooled(p, a.args[0])) {
-    const unsigned rows = op.dim(0) * RgbStem::stem_width;
+    const unsigned images = op.dim(0), first_wave = RgbStem::first_wave(images, workers);
     Count halos = 0, peak = 0;
-    for (unsigned j = 0; j < workers; ++j) {
-      const auto [first, end] = RgbStem::range(rows, j, workers);
-      if (!(first & 1) && first % RgbStem::stem_width) ++halos;
-      if (end & 1) ++halos;
-      peak = std::max<Count>(peak, (end + 1) / 2 - (first + 1) / 2);
+    for (unsigned start = 0; start < images;) {
+      const unsigned count = start ? images - start : first_wave;
+      Count local_peak = 0;
+      for (unsigned j = 0; j < workers; ++j) {
+        const auto [first, end] = RgbStem::range(count * RgbStem::stem_width, j, workers);
+        if (!(first & 1) && first % RgbStem::stem_width) ++halos;
+        if (end & 1) ++halos;
+        local_peak = std::max<Count>(local_peak, (end + 1) / 2 - (first + 1) / 2);
+      }
+      peak += local_peak;
+      start += count;
     }
     // The pool writes through an asynchronous port, including pages
     // at its own endpoint omitted by the generic write estimate.
@@ -1050,7 +1135,7 @@ constexpr void other_cost(Estimate& e, const auto& p, int i, unsigned workers) {
     // SFPU operations, plus five setup/restore instructions per strip.
     // Double-buffered output writes overlap the next row's reduction.
     e.scalar_ops = n / (4 * 64) * (8 * 65 + 5);
-    e.loop_cycles = 2000 + peak * (14 * 300 + 400);
+    e.loop_cycles = (first_wave == images ? 2000 : 4000) + peak * (14 * 300 + 400);
     return;
   }
   Count reads = input;

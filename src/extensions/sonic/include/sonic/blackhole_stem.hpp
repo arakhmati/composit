@@ -35,12 +35,19 @@ struct RgbStem {
 
   // Each worker retains complete convolution rows until its neighbors
   // have read their pooling halos. Fuse only private, adjacent results on
-  // a full grid, with one to seven complete rows per worker.
+  // a full grid, with one to seven complete rows per worker per wave.
   static constexpr unsigned stem_width = 112, pooled_rows = 7;
   static constexpr unsigned lines = 2 * (pooled_rows - 1) + 7;
   static constexpr unsigned pooled_pitch = 160;
   static constexpr unsigned multicast_bytes = (pooled_pitch + 4) * channels * sizeof(float);
   static constexpr unsigned pooled_cache_bytes = (lines + 1) * row_words * sizeof(float);
+  // Split only at image boundaries. Two balanced waves let the RGB
+  // stem keep its small private scratch even for an uneven batch. The
+  // first wave must finish all halo reads before the second reuses it.
+  static constexpr unsigned first_wave(unsigned images, unsigned workers) {
+    return images * stem_width <= pooled_rows * workers ? images : images / 2;
+  }
+
   static constexpr bool pairable(const auto& plan, int i, unsigned workers) {
     if (i + 1 >= plan.size || plan.skip[i + 1] || !plan.pool_strip(i + 1) ||
         !plan.private_result(i) || plan.nodes[i].kind != decltype(plan.nodes[i].kind)::relu) return false;
@@ -52,7 +59,8 @@ struct RgbStem {
            src.dim(1) == max_width && src.dim(2) == max_width &&
            op.dim(1) == stem_width && op.dim(2) == stem_width &&
            plan.nodes[i + 1].dim(1) == stem_width / 2 && plan.nodes[i + 1].dim(2) == stem_width / 2 &&
-           workers <= rows && rows <= pooled_rows * workers;
+           workers <= rows && op.dim(0) <= 2 * (pooled_rows * workers / stem_width) &&
+           (rows <= pooled_rows * workers || workers >= stem_width);
   }
 
   static constexpr bool pooled(const auto& plan, int i) {

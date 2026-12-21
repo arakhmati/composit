@@ -1,6 +1,7 @@
 #pragma once
 
 #include "blackhole_cost.hpp"
+#include "blackhole_grid.hpp"
 #include "graph_op.hpp"
 #include <algorithm>
 
@@ -11,16 +12,16 @@ namespace sonic::blackhole::firmware {
 // worker, never the sum of concurrently executing worker clocks.
 using graph::Op;
 
-// The device releases up to twelve children at once. With at most
-// 130 workers a second level suffices for every supported grid.
-constexpr unsigned barrier_levels(unsigned workers) {
-  return workers <= 1 ? 0 : workers <= 13 ? 1 : 2;
+// Arrival traverses at most two levels. A complete rectangle can
+// publish the release to every worker in one multicast.
+constexpr unsigned barrier_events(unsigned workers) {
+  const unsigned levels = workers <= 1 ? 0 : workers <= grid::Grid::fanout + 1 ? 1 : 2;
+  return levels + (grid::multicast_release(workers) ? 1 : levels);
 }
 
 constexpr Count dispatch(Count events, Rates rates) {
   // DeviceIO::invalidate clears 96 tags/victims, then the kernel sets up
-  // its partition. Grid::barrier sends one arrival and up to twelve batched
-  // releases per level. sync_cycles already covers part of each event.
+  // its partition. sync_cycles already covers part of each grid event.
   const auto signal = round_up_div(216ull * rates.sync_cycles, Rates{}.sync_cycles);
   return plus(960, times(events, signal));
 }

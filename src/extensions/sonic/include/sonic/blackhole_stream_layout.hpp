@@ -77,6 +77,11 @@ struct StreamLayout {
   static constexpr bool staged_filter(unsigned channels, unsigned step, unsigned width) {
     return channels == 512 && step == 2 && width == staged_columns;
   }
+  // The staged filter leaves room for eight 16-pixel rows. The
+  // leading pixel is zero and the final pixel is skipped by REPLAY.
+  static constexpr bool staged_halo(unsigned h, unsigned w, unsigned pixels, unsigned block_rows) {
+    return h == 14 && w == 14 && pixels % 8 == 0 && block_rows <= 56;
+  }
   static_assert((rows + 2 * depth) * staged_columns <= output_tiles * 128);
 
   // A strip of R pixels spans (R-1)*step + 3 input pixels.
@@ -93,22 +98,29 @@ struct StreamLayout {
            (block_rows + 2 * width + 2) * channels <= 2 * (lhs_words + columns * depth);
   }
 
-  // A row of seven pixels has one shared zero at each horizontal seam.
-  // REPLAY can skip that slot for any initial column. Only use complete
-  // strips and a single RHS panel with its own private filter.
+  // The padded row REPLAY supports seven or fourteen pixels, and at
+  // most two RHS panels. Each supported row contains 3,584 words.
   static constexpr bool halo_window(unsigned channels, unsigned height, unsigned width, unsigned pixels,
                                     unsigned block_rows, unsigned block_columns) {
-    return channels == 512 && height == 7 && width == 7 && pixels % 8 == 0 &&
-           block_columns == 16 && block_rows <= 56;
+    if (height != width || pixels % 8) return false;
+    return (channels == 512 && width == 7 && block_columns == 16 && block_rows <= 56) ||
+           (channels == 256 && width == 14 && block_columns == 32 && block_rows <= rows);
+  }
+
+  static constexpr unsigned halo_seams(unsigned width) {
+    // Up to nine (six) rows intersect a block of 56 (64) pixels. Allow
+    // two extra vertical neighbors and one final shared zero pixel.
+    return width == 7 ? 12 : 9;
   }
 
   // Transfer a group of K slices together. Groups end on a reduction
   // boundary, except when one group covers the entire kernel.
   static constexpr unsigned input_pitch(unsigned block_rows, unsigned channels, unsigned kh, unsigned kw,
                                         bool tiled = false) {
-    // Eight pages contain 64 rows of a tiled depth panel. Start the
-    // next panel while the unpacker consumes the preceding one.
-    if (tiled && block_rows == rows && channels == max_pitch) return depth;
+    // A 32- or 64-row tiled projection has four to eight pages per
+    // depth panel. Start unpacking that panel while the next fills the
+    // other bank. Shorter strips need wider bursts to amortize setup.
+    if (tiled && block_rows >= 32 && channels >= 4 * depth) return depth;
     // For a deep 1x1 contraction one 8x2048 strip fills the bank.
     // Its row stride of 128 tiles fits the unpacker's eight-bit field.
     if (kh == 1 && kw == 1 && channels == 2 * max_pitch && block_rows == 8)

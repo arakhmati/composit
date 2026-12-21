@@ -26,6 +26,11 @@ constexpr unsigned tile(unsigned peer) {
   return peers.coords[peer];
 }
 
+// Only full columns form a rectangle. Columns zero and one are
+// reversed, so use the tree until the final worker is rightmost.
+// The router skips non-Tensix and harvested columns.
+constexpr bool multicast_release(unsigned count) { return count >= 30 && count % 10 == 0; }
+
 // Host initializes index, count and zeroed mailboxes at the same L1 address
 // on every tile before launch. Twelve children keep the entire tree within two levels.
 struct alignas(64) Grid {
@@ -61,7 +66,15 @@ struct alignas(64) Grid {
     while (slot != epoch) asm volatile(".word 0x0100000f" ::: "memory");
   }
 
+  // A fence alone drains the BRISC store queue but cannot ensure that
+  // L1 has committed the epoch before the NIU reads it. Read back the
+  // same word, then wait for the load to retire before programming NoC.
+  static void commit(const volatile unsigned& slot) {
+    asm volatile("fence iorw, iorw" : : "r"(slot) : "memory");
+  }
+
   static void signal(unsigned peer, volatile unsigned& slot) {
+    commit(slot);
     const auto address = reinterpret_cast<__UINTPTR_TYPE__>(&slot);
     noc::transfer<true>(tile(peer), address, address, sizeof(unsigned));
   }
@@ -89,8 +102,19 @@ struct alignas(64) Grid {
       wait(released, epoch);
     } else {
       released = epoch;
+      commit(released);
     }
-    if (first < count) release(first, count, released);
+    if (multicast_release(count)) {
+      // The tree has drained every arrival. Worker zero already has
+      // the epoch and is excluded from its own multicast.
+      if (!index) {
+        const auto targets = (coord(10) << 12) | tile(count - 1);
+        noc::broadcast(noc::Broadcast::grid, coord(0), targets, count - 1,
+                       reinterpret_cast<__UINTPTR_TYPE__>(&released), sizeof(unsigned));
+      }
+    } else if (first < count) {
+      release(first, count, released);
+    }
     asm volatile("fence iorw, iorw" ::: "memory");
   }
 };

@@ -28,11 +28,12 @@ struct alignas(64) ConvStream : StreamLayout {
     bool shift = (channel_teams > 1 || (replicated && channels == 64)) &&
                  shift_window(channels, kh, kw, sh, sw, ph, pw, oc / channel_teams);
     bool vertical = shift && replicated && vertical_window(channels, sw, w, block_rows);
-    // Insert one zero between adjacent 7-pixel rows. The unpacker skips
+    // Insert one zero between adjacent rows. The unpacker skips
     // this element without changing strip count, K order or output layout.
     bool halo = vertical && !tiled_input && !sampled_input &&
                 halo_window(channels, h, w, batch * oh * ow, block_rows, oc / channel_teams);
     bool staged = shift && staged_filter(channels, sw, block_columns);
+    bool strided_halo = staged && !tiled_input && !sampled_input && staged_halo(h, w, batch * oh * ow, block_rows);
     unsigned input_pitch = shift ? channels : StreamLayout::input_pitch(block_rows, channels, kh, kw, tiled_input);
     unsigned unpack_pitch = shift ? channels * sw : input_pitch;
   };
@@ -114,7 +115,8 @@ struct alignas(64) ConvStream : StreamLayout {
   // Shift the activation base after each horizontal tap. A staged
   // filter leaves both operand banks available as one large window.
   float* activation(unsigned group) {
-    if (shape->halo) return inputs + (group % 9 / 3 * 8 + group % 3) * 512;
+    if (shape->halo)
+      return inputs + (group % 9 / 3 * (shape->w + 1) + group % 3) * shape->channels;
     if (!shape->shift) return bank(group);
     if (shape->vertical) return inputs + (group % 9 / 3 * shape->w + group % 3) * shape->channels;
     auto* start = shape->staged ? inputs : bank(group / 3);
@@ -124,6 +126,20 @@ struct alignas(64) ConvStream : StreamLayout {
   // A team owns at most 128 channels. Keep its four vectors clear of
   // the halo that extends into the otherwise idle RHS slots.
   float* parameters() { return shape->shift ? norm[0] : filter_slot(0); }
+
+  // Use the gather's transaction ID for long padding runs. Reading
+  // immutable, aligned local zeros lets NCRISC start the next request
+  // without executing a store for every word. A short edge stays scalar.
+  static void pad(Port& port, float* dest, unsigned count) {
+    alignas(64) static constexpr float zeros[512]{};
+    if (count < 512) return Image::zero_aligned(dest, count);
+    while (count) {
+      const unsigned n = Image::smaller(count, 512);
+      port.read_local(zeros, dest, n * 4);
+      dest += n;
+      count -= n;
+    }
+  }
 
   template <unsigned Step>
   static void shift_rows(Port& port, float* dest, const Geometry& s, unsigned pixel, unsigned count, unsigned tap) {
@@ -140,7 +156,7 @@ struct alignas(64) ConvStream : StreamLayout {
       const auto span = Step == 2 && dx == 0 ? n * Step : (n - 1) * Step + 1;
       const unsigned first = dx ? span - 1 : x == 0;
       if (y >= s.h || x * Step + span + dx > s.w + 1) {
-        Image::zero_aligned(dest + first * channels, (span - first) * channels);
+        pad(port, dest + first * channels, (span - first) * channels);
       } else {
         const unsigned source = (batch * s.h + y) * s.w + x * Step + dx - 1 + first;
         // The previous right tap at (row+1, x-2) is the current left
@@ -152,7 +168,7 @@ struct alignas(64) ConvStream : StreamLayout {
         if (first < end)
           port.read(s.input + source * channels * 4, dest + first * channels, (end - first) * channels * 4);
       }
-      if (!dx && !x) Image::zero_aligned(dest, channels);
+      if (!dx && !x) pad(port, dest, channels);
       pixel += n;
       dest += n * Step * channels;
       count -= n;
@@ -160,25 +176,47 @@ struct alignas(64) ConvStream : StreamLayout {
   }
 
   // The left and right halo of consecutive rows share a single zero.
-  // A 56-pixel block can straddle nine rows. Its two vertical halos
-  // and the final shared zero all fit across the two operand banks.
+  // The vertical halos and final zero fit in the two operand banks.
   void halo_rows(Port& port, const Geometry& s, unsigned pixel, unsigned count, unsigned seq) {
-    static_assert((11 * 8 + 1) * 512 <= 2 * bank_words);
-    const auto first = pixel / 7;
-    const auto rows = (pixel % 7 + count + 6) / 7;
+    static_assert(((halo_seams(7) - 1) * 8 + 1) * 512 <= 2 * bank_words);
+    static_assert(((halo_seams(14) - 1) * 15 + 1) * 256 <= 2 * bank_words);
+    const auto first = pixel / s.w;
+    const auto rows = (pixel % s.w + count + s.w - 1) / s.w;
     const auto dy = seq % 9 / 3;
     // Rotate requests across teams so the readers start on different
     // SRAM owners. The destination and the unpack order stay fixed.
     auto r = (first_col / 16) % rows;
     for (unsigned n = 0; n < rows; ++n, r = r + 1 == rows ? 0 : r + 1) {
-      auto* dest = inputs + ((r + dy) * 8 + 1) * 512;
+      auto* dest = inputs + ((r + dy) * (s.w + 1) + 1) * s.channels;
       const auto source = first + r + dy - 1;
       // A shift reuses interior rows. Repair only the new bottom row
       // and the rows where the window crosses a batch boundary.
-      if ((!dy && (first + r) % 7 == 0) || (dy == 2 && (first + r) % 7 == 6))
-        Image::zero_aligned(dest, 7 * 512);
-      else if (!dy || r + 1 == rows || (dy == 1 && source % 7 == 6))
-        port.read(s.input + source * 7 * 512 * 4, dest, 7 * 512 * 4);
+      constexpr unsigned words = 7 * 512;  // Also 14 * 256, by halo_window().
+      if ((!dy && (first + r) % s.h == 0) || (dy == 2 && (first + r) % s.h == s.h - 1))
+        pad(port, dest, words);
+      else if (!dy || r + 1 == rows || (dy == 1 && source % s.h == s.h - 1))
+        port.read(s.input + source * words * 4, dest, words * 4);
+    }
+  }
+
+  // Stage all three horizontal taps at once. Each row holds a left
+  // zero, fourteen input pixels and a slot that REPLAY skips. The
+  // stride-two unpacker advances two pixels at a time. A staged job
+  // has one block per worker. The seven-strip blocks come first,
+  // aligned on a row boundary. Shorter blocks cover at most eight rows.
+  void staged_rows(Port& port, const Geometry& s, unsigned pixel, unsigned count, unsigned dy) {
+    static_assert(8 * 16 * 512 <= 2 * bank_words);
+    const auto first = pixel / 7;
+    const auto rows = (pixel % 7 + count + 6) / 7;
+    // Each of eight rows needs up to 14 local zero requests or 8
+    // striped reads, plus one seam, below the 8-bit counter limit.
+    if (!dy)
+      for (unsigned r = 0; r < rows; ++r) pad(port, inputs + 16 * r * 512, 512);
+    for (unsigned r = 0; r < rows; ++r) {
+      auto* dest = inputs + (16 * r + 1) * 512;
+      const unsigned source = (first + r) * 2 + dy - 1;
+      if (!dy && (first + r) % 7 == 0) pad(port, dest, 14 * 512);
+      else port.read(s.input + source * 14 * 512 * 4, dest, 14 * 512 * 4);
     }
   }
 
@@ -243,11 +281,12 @@ struct alignas(64) ConvStream : StreamLayout {
     ActivationRows previous;
     blocks([&](unsigned row, unsigned, unsigned nr, unsigned) {
       if (pitch == k && previous.reuse(row, nr)) return;
-      if (s.halo) {
+      if (s.halo || s.strided_halo) {
         for (unsigned dy = 0; dy < 3; ++dy) {
           released.wait(seq);
           port.select(lhs_id(seq));
-          halo_rows(port, s, row, nr, seq);
+          if (s.strided_halo) staged_rows(port, s, row, nr, dy);
+          else halo_rows(port, s, row, nr, seq);
           // All three horizontal taps use the same input window.
           seq += 3;
           activations.publish(seq);
@@ -262,10 +301,10 @@ struct alignas(64) ConvStream : StreamLayout {
           activations.publish(++seq);
           continue;
         }
-        // The staged stride-two center reads only odd pixels. The
+        // The stride-two center reads only odd pixels. The
         // right tap repairs even pixels and reuses the left tap's
         // transaction ID, so it only needs the left reader to finish.
-        if (s.staged && seq % 3 == 2) released.wait(seq - 1);
+        if (s.shift && s.sw == 2 && seq % 3 == 2) released.wait(seq - 1);
         else if (s.shift && (s.vertical || s.staged || seq % 3)) released.wait(seq);
         else if (seq >= 2) released.wait(seq - 1);
         port.select(lhs_id(seq));
@@ -353,11 +392,11 @@ struct alignas(64) ConvStream : StreamLayout {
           // A single column tile never advances Z to another panel.
           // Its complete K can exceed the eight-bit stride field.
           const auto pitch = s.tiled_input ? depth : s.unpack_pitch;
-          // High half of the pitch selects a one-based initial column
-          // in the seven-pixel REPLAY sequence. Zero means dense rows.
-          const auto x = s.halo ? row % 7 : 0;
-          const auto layout = s.halo ? pitch | ((x + 1) << 16) : pitch;
-          bh_split_unpack(lhs + x * 512, filter, tiles, layout, nc, local && nc > 16 ? k : span, strips, slice);
+          // The high half carries a halo row width and initial column.
+          // A zero high half selects ordinary dense rows.
+          const auto x = s.halo || s.strided_halo ? row % s.ow : 0;
+          const auto layout = s.halo || s.strided_halo ? pitch | (x << 16) | (s.ow << 24) : pitch;
+          bh_split_unpack(lhs + x * s.unpack_pitch, filter, tiles, layout, nc, local && nc > 16 ? k : span, strips, slice);
           if (!local) consumed.publish(++seq);
           offset += span;
           if (s.input_pitch != k && (offset >= s.input_pitch || start + span >= k)) {
@@ -457,7 +496,8 @@ struct alignas(64) ConvStream : StreamLayout {
     // The filter is local. BRISC can initialize the shared zeros
     // while NCRISC fetches the nonoverlapping rows of image data.
     if (job.halo) {
-      for (unsigned r = 0; r <= 11; ++r) Image::zero_aligned(inputs + r * 8 * 512, 512);
+      for (unsigned r = 0; r < halo_seams(job.w); ++r)
+        Image::zero_aligned(inputs + r * (job.w + 1) * job.channels, job.channels);
       filters.publish(1);
     }
     unsigned block = 0, seq = 0;

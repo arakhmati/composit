@@ -4,6 +4,7 @@
 #include "blackhole_report.hpp"
 #include "blackhole_prefetch.hpp"
 #include "blackhole_layout.hpp"
+#include "blackhole_batch_cost.hpp"
 
 namespace sonic::blackhole {
 
@@ -21,7 +22,7 @@ struct ProductChoices {
 
 template <class Plan>
 consteval auto product_choices(const Plan& plan, Policy policy) {
-  constexpr auto products = std::ranges::count_if(Plan::nodes, [](const auto& n) {
+  constexpr auto products = std::ranges::count_if(Plan::expressions, [](const auto& n) {
     return n.kind == Op::matmul || n.kind == Op::convolution;
   });
   std::array<ProductChoices, products> result{};
@@ -60,7 +61,7 @@ struct Candidate {
 
   static constexpr const char* name(Policy policy) {
     constexpr const char* names[]{"baseline", "blocked", "streaming", "single_stage", "pipeline", "separate_norm", "wider_shards", "shard_flash",
-                                    "fused_stage", "fused_shards", "conv_norm"};
+                                    "fused_stage", "fused_shards", "conv_norm", "image_tiles"};
     return names[static_cast<unsigned>(policy)];
   }
 
@@ -117,8 +118,8 @@ struct Candidate {
       const unsigned cached = preload(initial, i, loaded);
       if (a.spatial_mean_tile) mean_initial = initial;
       if (!a.local_residual) initial.access(plan, i, plan.volumes[i] * 4, true);
-      const unsigned levels = firmware::barrier_levels(grid);
-      initial.sync_events = 2 * levels * (plan.barrier_after(i) + cached + (t.commands != 0));
+      const unsigned barrier = firmware::barrier_events(grid);
+      initial.sync_events = barrier * (plan.barrier_after(i) + cached + (t.commands != 0));
       // GroupNorm preserves the four-way reduction order for FP32 sums.
       if (a.groups) initial.sync_events += 8 * ((std::bit_width(3 * (grid - 1) + 1) - 1) / 2);
       auto& winner = operations[i];
@@ -143,7 +144,7 @@ struct Candidate {
         else if (a.layer_norm) layer_norm_cost(winner, plan, i);
         else other_cost(winner, plan, i, a.workers);
         winner.finish(t, a.workers, chips, rates);
-        if (a.flash && a.split) try_flash_teams(winner, plan, i, t, rates, levels);
+        if (a.flash && a.split) try_flash_teams(winner, plan, i, t, rates, barrier);
         if (policy != Policy::baseline && !a.flash && !a.groups && !a.layer_norm) {
           try_pointwise(winner, initial, plan, i, t, rates);
           try_sfpu(winner, initial, plan, i, t, rates);
@@ -212,11 +213,13 @@ struct Candidate {
                            work.n >= 2 * StreamLayout::columns && work.n % StreamLayout::columns == 0;
         if (((winner.stream || cached) && !winner.replica_bytes) || panel)
           trials += try_channel_teams(winner, initial, plan, i, choices.teams[0].work, t, rates);
-        // A replicated pointwise contraction can keep every output
-        // panel together. Four strips share a filter unpack while
-        // leaving room for the complete reduction in each input bank.
-        if (winner.stream && winner.replica_bytes && a.channel_teams == 1 &&
-            work.n == StreamLayout::columns && work.k > work.n && work.k % StreamLayout::depth == 0 &&
+        // Four strips share a filter unpack. A shallow expansion can
+        // keep its complete activation in one bank across output panels.
+        const bool contraction = work.n == StreamLayout::columns && work.k > work.n &&
+                                 work.k % StreamLayout::depth == 0;
+        const bool expansion = work.n > StreamLayout::columns && work.n % StreamLayout::columns == 0 &&
+                               work.k < StreamLayout::depth;
+        if (winner.stream && winner.replica_bytes && a.channel_teams == 1 && (contraction || expansion) &&
             work.strips >= 4 * work.workers && plan.kernel(i).kh == 1 && plan.kernel(i).kw == 1) {
           constexpr unsigned index = 8;
           static_assert(blocking::block(index, true).rows == 32 &&
@@ -224,8 +227,21 @@ struct Candidate {
           auto trial = initial;
           strip_cost(trial, plan, i, index, rates);
           ++trials;
+          // A replicated expansion overlaps stores with the following
+          // panel. Compare both cuts with that overlap included, keeping
+          // their original estimates for graph-wide layout selection.
+          auto score = [&](Estimate cost, unsigned block) {
+            if (expansion) {
+              auto cut = a;
+              cut.blocking = block;
+              cut.replica_bytes = cost.replica_bytes;
+              cut.defer_stores = cost.defer_stores;
+              finalize_stream_cost(cost, plan, i, cut, rates);
+            }
+            return cost.estimated_cycles;
+          };
           if (trial.stream && trial.replica_bytes == winner.replica_bytes &&
-              trial.estimated_cycles < winner.estimated_cycles) {
+              score(trial, index) < score(winner, a.blocking)) {
             a.blocking = index;
             a.cut_strips = StreamLayout::spatial_cut;
             winner = trial;
@@ -267,12 +283,13 @@ struct Candidate {
         op.alternatives = previous_trials + added;
         a.defer_stores = op.defer_stores;
       }
+      if (a.stream) finalize_stream_cost(operations[i], plan, i, a, rates);
       if (const auto bytes = plan.actions[i].sampled_bytes) {
         // Compaction precedes the projection and has its own barrier.
         Estimate gather;
         gather.grid = plan.actions[i].workers;
         gather.local_bytes = bytes;
-        gather.sync_events = 2 * firmware::barrier_levels(gather.grid);
+        gather.sync_events = firmware::barrier_events(gather.grid);
         gather.finish({}, gather.grid, 1, rates);
         auto& op = operations[i];
         // The phase runs serially. Keep the portion of its transfer
@@ -285,11 +302,18 @@ struct Candidate {
         op.firmware_cycles = plus(op.firmware_cycles, cost);
         op.estimated_cycles = plus(op.estimated_cycles - serial, cost);
       }
-      total.accumulate(operations[i]);
-      roofline.add(operations[i], plan.shard_count(i), plan.actions[i].workers, rates);
     }
     // All replicas share one tail reservation. A barrier separates uses.
     plan.sram_bytes += replica_bytes;
+    if constexpr (Plan::Batch::layout.count > 1) {
+      if (plan.batch_tiles > 1) batch_cost(plan, operations, rates);
+      if (!plan.fits) return;
+    }
+    for (int i = 0; i < Plan::size; ++i) {
+      if (plan.skip[i]) continue;
+      total.accumulate(operations[i]);
+      roofline.add(operations[i], plan.shard_count(i), plan.actions[i].workers, rates);
+    }
     total.busiest_link_bytes = network.busiest_link_bytes;
     roofline.aggregate(total, std::size(plan.workers), plan.stages, Plan::cores, rates, total.secondary_reads());
   }
@@ -309,9 +333,10 @@ struct Search {
 
   static constexpr auto options = [] consteval {
     constexpr auto& base = trial<Policy::baseline>;
-    std::array<const Candidate<Plan>*, 11> list{&base};
+    std::array<const Candidate<Plan>*, 12> list{&base};
     if constexpr (Tune) {
       list[1] = &trial<Policy::blocked>;
+      if constexpr (Plan::fuse && Plan::Batch::layout.count > 1) list[11] = &trial<Policy::image_tiles>;
       if constexpr (base.plan.cached_input_bytes) list[2] = &trial<Policy::streaming>;
       if constexpr (base.plan.stages > 1) list[3] = &trial<Policy::single_stage>;
       if constexpr (base.plan.collective) list[4] = &trial<Policy::pipeline>;
@@ -321,17 +346,17 @@ struct Search {
       if constexpr (base.plan.has_sharded_flash()) list[7] = &trial<Policy::shard_flash>;
       // Retain the same placements without fusion. Tight L1 budgets,
       // small tensors or different rates can favor separate operations.
-      if constexpr (Plan::fuse && std::ranges::any_of(Plan::nodes, [](const auto& op) {
+      if constexpr (Plan::fuse && std::ranges::any_of(Plan::expressions, [](const auto& op) {
         if (op.rank() < 2) return false;
-        if (op.kind == Op::mean) return Plan::nodes[op.input()].kind == Op::transpose;
-        if (op.kind == Op::divide) return Plan::nodes[op.input()].kind == Op::subtract;
-        if (op.kind == Op::add) return Plan::nodes[op.input()].kind == Op::multiply;
+        if (op.kind == Op::mean) return Plan::expressions[op.input()].kind == Op::transpose;
+        if (op.kind == Op::divide) return Plan::expressions[op.input()].kind == Op::subtract;
+        if (op.kind == Op::add) return Plan::expressions[op.input()].kind == Op::multiply;
         return (op.kind == Op::relu || op.kind == Op::gelu || op.kind == Op::silu) &&
-               Plan::nodes[op.input()].kind == Op::add;
+               Plan::expressions[op.input()].kind == Op::add;
       })) {
         list[8] = &trial<Policy::fused_stage>;
         if constexpr (std::ranges::any_of(placement<Policy::fused_stage>.actions, [](const auto& a) {
-          return a.channel_chain && a.args[4] >= 0 && Plan::nodes[a.args[0]].kind == Op::convolution;
+          return a.channel_chain && a.args[4] >= 0 && Plan::expressions[a.args[0]].kind == Op::convolution;
         })) list[10] = &trial<Policy::conv_norm>;
         if constexpr (base.plan.collective || base.plan.has_wider_shards() || base.plan.has_sharded_flash())
           list[9] = &trial<Policy::fused_shards>;
@@ -359,17 +384,22 @@ struct Search {
   }();
 
   static constexpr auto scheduled = [] consteval {
-    if constexpr (Resident) return prefetch_plan(pin_inputs(best.plan), best.plan.sram_bytes);
+    if constexpr (best.plan.batch_tiles > 1) {
+      auto p = best.plan;
+      p.resident = Resident;
+      return prefetch_plan(p, p.batch_arena);
+    } else if constexpr (Resident) return prefetch_plan(pin_inputs(best.plan), best.plan.sram_bytes);
     else return prefetch_plan(best.plan);
   }();
 
-  static constexpr Count pinned = [] consteval {
+  static constexpr Count shared_inputs = [] consteval {
     Count bytes = 0;
     for (int i = 0; i < Plan::size; ++i)
       if (scheduled.actions[i].pinned) bytes += scheduled.volumes[i] * 4;
     return bytes;
   }();
-  static_assert(pinned <= best.total.dram_read_bytes && pinned <= best.total.noc_bytes);
+  static constexpr Count pinned = Resident ? shared_inputs : 0;
+  static_assert(shared_inputs <= best.total.dram_read_bytes && shared_inputs <= best.total.noc_bytes);
   static constexpr auto forward_issue = [] consteval {
     auto result = best.roofline.issue;
     result.aggregate(best.total, scheduled.stages, Plan::cores, rates, pinned);
@@ -387,6 +417,9 @@ struct Search {
     out << "{";
     write_cost(out, best.total);
     write_roofline(out, best.roofline);
+    if constexpr (scheduled.batch_tiles > 1)
+      out << ",\"batch_tiles\":" << scheduled.batch_tiles << ",\"batch_tile_size\":" << Plan::Batch::layout.width
+          << ",\"batch_shared_input_bytes\":" << shared_inputs;
     out << ",\"selected\":\"" << best.name(best.policy) << "\",\"baseline_cycles\":";
     if (feasible(*options[0])) out << options[0]->total.estimated_cycles;
     else out << "null";
@@ -406,6 +439,8 @@ struct Search {
       out << "{\"name\":\"" << c->name(c->policy) << "\",\"stages\":" << c->plan.stages
           << ",\"sram_bytes_per_core\":" << c->plan.sram_bytes << ",\"dram_bytes\":" << c->plan.dram_bytes
           << ",\"feasible\":" << (feasible(*c) ? "true," : "false,");
+      if (c->plan.batch_tiles > 1)
+        out << "\"batch_tiles\":" << c->plan.batch_tiles << ",\"batch_tile_size\":" << Plan::Batch::layout.width << ",";
       if (Rejected & bit(*c)) out << "\"rejected\":\"l1_bytes\",";
       if (c->plan.fits) {
         write_cost(out, c->total);
@@ -443,7 +478,7 @@ struct Search {
     comma = false;
     for (int i = 0; i < Plan::size; ++i) {
       const auto& a = plan.actions[i];
-      if (!a.pinned) continue;
+      if (!Resident || !a.pinned) continue;
       if (comma) out << ",";
       comma = true;
       out << "{\"input\":" << i << ",\"bytes\":" << plan.volumes[i] * 4
@@ -487,9 +522,14 @@ struct Search {
             StreamLayout::vertical_window(channels, image.sw, image.dim(2), block.rows) &&
             StreamLayout::halo_window(channels, image.dim(1), image.dim(2), plan.volumes[i] / plan.width(i),
                                       block.rows, plan.width(i) / a.channel_teams))
-          out << ",\"halo_row_pixels\":8";
+          out << ",\"halo_row_pixels\":" << image.dim(2) + 1;
         if (shift && !a.replica_bytes)
           out << ",\"activation_slots\":1,\"staged_filter\":true,\"filter_slices_in_flight\":1";
+        if (shift && !a.tiled_input && !a.sampled_bytes &&
+            StreamLayout::staged_filter(channels, image.sw, block.columns) &&
+            StreamLayout::staged_halo(plan.nodes[a.args[0]].dim(1), plan.nodes[a.args[0]].dim(2),
+                                      plan.volumes[i] / plan.width(i), block.rows))
+          out << ",\"halo_row_pixels\":16";
         out << ",\"riscv_cores_per_worker\":5,\"buffer_slots\":2,\"activation_pitch\":" << pitch;
         out << ",\"noc_transaction_ids\":{\"activation\":[" << StreamLayout::lhs_id(0) << "," << StreamLayout::lhs_id(1)
             << "],\"filter\":[" << StreamLayout::rhs_id(0) << "," << StreamLayout::rhs_id(1)

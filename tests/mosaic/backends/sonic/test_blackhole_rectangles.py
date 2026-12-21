@@ -56,23 +56,25 @@ def test_rectangular_worker_bands(tmp_path):
     reason="requires the RISC-V C++26 cross-compiler",
 )
 @pytest.mark.parametrize(
-    "channels, width, teams, stride",
+    "channels, width, teams, stride, crop",
     [
-        (64, 56, 1, 1),
-        (128, 28, 2, 1),
-        (256, 14, 8, 1),
-        (512, 7, 32, 1),
-        (512, 7, 16, 2),
-        (256, 14, 8, 2),
-        (128, 28, 2, 2),
+        (64, 56, 1, 1, 0),
+        (128, 28, 2, 1, 0),
+        (256, 14, 8, 1, 0),
+        (512, 7, 32, 1, 0),
+        (512, 7, 16, 2, 0),
+        (512, 7, 16, 2, 1),
+        (256, 14, 8, 2, 1),
+        (128, 28, 2, 2, 0),
     ],
 )
-def test_filter_teams_replace_local_window(tmp_path, channels, width, teams, stride):
+def test_filter_teams_replace_local_window(tmp_path, channels, width, teams, stride, crop):
     # The streamed 3x3 window shifts across row and image boundaries.
     # Nonuniform pixels and filters catch stale halo data at either edge.
     rng = np.random.default_rng(491)
-    # Exercise right and bottom padding with an odd stride-two input.
-    side = width * stride - int(channels == 256 and stride == 2)
+    # Cropping to 13×13 keeps a 7×7 result but needs right and bottom
+    # padding, so it cannot use the paired 14-pixel gather.
+    side = width * stride - crop
     data = rng.integers(-1, 2, size=(8, side, side, channels)).astype(np.float32)
     weights = rng.integers(-1, 2, size=(channels, 3, 3, channels)).astype(np.float32)
     product = cnp.nn.convolution(
@@ -102,7 +104,8 @@ def test_filter_teams_replace_local_window(tmp_path, channels, width, teams, str
         assert (op["block"][0] + 2 * width + 2) * channels <= 65536
     else:
         assert not op.get("vertical_window")
-    assert op.get("halo_row_pixels") == (8 if stride == 1 and width == 7 else None)
+    halo = {(7, 1, 0): 8, (14, 1, 0): 15, (7, 2, 0): 16}
+    assert op.get("halo_row_pixels") == halo.get((width, stride, crop))
     assert op["patch_cache_bytes"] == 0
     assert op["mma"] == width * width * channels * channels * 9 // 256
     if os.getenv("COMPOSIT_BLACKHOLE_X32_SIMULATOR"):
