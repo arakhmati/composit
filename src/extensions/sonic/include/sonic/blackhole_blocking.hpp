@@ -1,6 +1,7 @@
 #pragma once
 
 #include "blackhole_cost.hpp"
+#include "blackhole_stream_layout.hpp"
 #include "graph_op.hpp"
 #include <algorithm>
 #include <cstdint>
@@ -23,6 +24,18 @@ constexpr Block block(unsigned index, bool convolution) {
   constexpr Block image[count] = {{96, 64, 128}, {32, 80, 128}, {16, 96, 128}, {256, 32, 128},
                                    {8, 128, 128}, {64, 128, 128}, {24, 80, 128}, {16, 128, 128}, {32, 128, 128}};
   return convolution ? image[index] : product[index];
+}
+
+// A shifted activation occupies both the LHS and the unused RHS
+// slot. Round its spatial extent down to complete eight-pixel strips.
+constexpr Block team_block(const auto& plan, int i, unsigned index, unsigned teams) {
+  auto b = block(index, true);
+  const auto channels = plan.width(plan.actions[i].args[0]);
+  const auto& op = plan.kernel(i);
+  if (StreamLayout::shift_window(channels, op))
+    b.rows = std::min(b.rows, StreamLayout::window_rows(channels, op.sw));
+  b.columns = plan.width(i) / teams;
+  return b;
 }
 
 // Each strip starts at a multiple of eight flattened pixels. The row

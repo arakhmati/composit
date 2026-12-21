@@ -306,7 +306,7 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
   // A channel team gathers into alternating activation slots, even
   // when the serial traversal could cache a horizontal window.
   const auto cached = image && teams == 1 ? blocking::patch_channels(p, i, block, row_input) : 0;
-  const auto geometry = blocking::block(block, image);
+  const auto geometry = teams > 1 ? blocking::team_block(p, i, block, teams) : blocking::block(block, image);
   // The bare NoC ports need aligned endpoints and a bounded number
   // of requests before each drain. Both banks live in kernel scratch.
   if (a.convolution >= 0 && row_input && a.packed_rhs && !cached && !a.split &&
@@ -318,8 +318,7 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     for (int input : a.args)
       if (input < 0 || p.actions[input].address < p.local) e.stream = false;
   }
-  const bool shift = e.stream && StreamLayout::shift_window(teams, p.width(a.args[0]), op.kh, op.kw,
-                                                            op.sh, op.sw, op.ph, op.pw);
+  const bool shift = e.stream && teams > 1 && StreamLayout::shift_window(p.width(a.args[0]), op);
   const auto group = !e.stream ? 0 : shift ? p.width(a.args[0])
                                             : StreamLayout::input_pitch(geometry.rows, p.width(a.args[0]), op.kh, op.kw);
   const bool reuse = e.stream && group == k && reads.input_rows;
@@ -356,12 +355,14 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     // block may add a horizontal halo at both ends. Border pixels
     // and missing kernel rows are produced by scalar stores.
     const Count height = op.dim(1), width = op.dim(2);
-    const Count valid = valid_taps(height, height, 3, 1, 1);
+    const auto& input = p.nodes[a.args[0]];
+    const Count valid = valid_taps(input.dim(1), height, 3, op.sh, 1);
     const Count visits = times(rows, teams);
     const Count centers = times(visits, valid) / height;
-    const Count halo = round_up_div(times(reads.blocks * 2, valid), height);
-    lhs = times(plus(centers, halo), group * 4);
-    zeroes = times(times(visits, 3) - centers + 2 * centers / width, group);
+    const Count halo = round_up_div(times(reads.blocks * (3 - op.sw), valid), height);
+    const Count edges = 1 + (input.dim(2) == (width - 1) * op.sw + 1);
+    lhs = times(plus(times(centers, op.sw), halo), group * 4);
+    zeroes = times(times(visits * 3 - centers, op.sw) + edges * centers / width, group);
   } else if (image && (op.ph || op.pw)) {
     // ImageBlock::gather synthesizes padding locally. Apply the mean
     // valid tap fraction to reads, preserving all packing work and MMAs.
@@ -615,17 +616,16 @@ constexpr unsigned try_channel_teams(Estimate& winner, const Estimate& initial, 
   // Below this issue volume a fresh per-team replica costs more
   // than the few filter panels it would replace.
   if (!sustained_stream(winner.mma, workers) || !p.actions[a.args[1]].preload || workers % 10 || workers != initial.grid ||
-      k % 16 || k > 2304 || n >= 4096 || p.volumes[a.args[1]] != Count(k) * n) return 0;
-  // A 32-channel, 3x3x256 filter occupies 288 KiB. It has exactly
-  // two 16-column panels, so even the second panel fits the eight-bit
-  // unpacker stride (K/16 + 7). Reserve only if the full shard fits.
+      k % 16 || n >= 4096 || p.volumes[a.args[1]] != Count(k) * n) return 0;
+  // A 288 KiB replica can hold two panels at K=2304 or one at
+  // K=4608. Only a second panel needs the eight-bit K/16 stride.
   const bool wide = k > 2048;
-  if (wide && blocking::patch_width(p, i, true) != 256) return 0;
+  if (wide && !StreamLayout::shift_window(p.width(a.args[0]), op)) return 0;
   const unsigned limit = (wide ? 288 : 256) * 1024;
   unsigned trials = 0;
-  // A single 16-column tile offers no reuse of input rows across
-  // columns. Require enough spatial strips to amortize replication.
-  for (unsigned width : {128u, 64u, 32u}) {
+  // Consider a single tile only for filters too deep for two.
+  for (unsigned width : {128u, 64u, 32u, 16u}) {
+    if (width == 16 && k <= 2304) continue;
     const unsigned teams = n / width, bytes = k * width * 4;
     if (teams < 2 || teams > workers / 2 || n % width || bytes > limit ||
         p.sram_bytes + bytes > p.capacity || work.strips < 4 * round_up_div(workers, teams)) continue;
@@ -635,7 +635,7 @@ constexpr unsigned try_channel_teams(Estimate& winner, const Estimate& initial, 
     // Prefer complete K rows; use smaller blocks to keep pointwise
     // activations contiguous. Avoid redundant trials above peak_rows.
     for (unsigned b : {4u, 7u, 8u, 5u}) {
-      const auto rows = blocking::block(b, true).rows;
+      const auto rows = blocking::team_block(p, i, b, teams).rows;
       if (rows > 8 && rows / 16 >= peak_rows) continue;
       if (!StreamLayout::fits(rows, op.kw * p.width(a.args[0]), op.kh, StreamLayout::depth)) continue;
       auto blocks = [&](unsigned size) {

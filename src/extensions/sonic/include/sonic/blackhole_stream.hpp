@@ -25,8 +25,9 @@ struct alignas(64) ConvStream : StreamLayout {
     unsigned retain_words, consume_words;
     bool tiled_input{}, tiled_output{};
     Image::Divisors divisors{oh, ow, kw * channels};
-    bool shift = shift_window(channel_teams, channels, kh, kw, sh, sw, ph, pw);
+    bool shift = channel_teams > 1 && shift_window(channels, kh, kw, sh, sw, ph, pw);
     unsigned input_pitch = shift ? channels : StreamLayout::input_pitch(block_rows, channels, kh, kw);
+    unsigned unpack_pitch = shift ? channels * sw : input_pitch;
   };
   const Geometry* shape;
   unsigned index, workers, reciprocal;
@@ -109,27 +110,30 @@ struct alignas(64) ConvStream : StreamLayout {
   // the halo that extends into the otherwise idle RHS slots.
   float* parameters() { return shape->shift ? norm[0] : inputs[0].rhs(); }
 
-  template <unsigned Channels>
+  template <unsigned Step>
   static void shift_rows(Port& port, float* dest, const Geometry& s, unsigned pixel, unsigned count, unsigned tap) {
     const unsigned dy = tap / 3, dx = tap % 3;
+    const unsigned channels = s.channels;
     while (count) {
-      const auto row = s.divisors.quotient(pixel, s.w, s.divisors.columns);
-      const auto x = pixel - row * s.w;
-      const auto y = row - s.divisors.quotient(row, s.h, s.divisors.rows) * s.h;
-      const auto n = Image::smaller(count, s.w - x);
-      // The left tap initializes each run, with zeroes on the left
-      // edge. The center and right taps shift the base one pixel each,
-      // preserving n-1 valid slots even across image and strip cuts.
-      const unsigned first = dx ? n - 1 : x == 0;
-      if (y + dy - 1 >= s.h || x + n + dx > s.w + 1) {
-        Image::zero_aligned(dest + first * Channels, (n - first) * Channels);
+      const auto row = s.divisors.quotient(pixel, s.ow, s.divisors.columns);
+      const auto x = pixel - row * s.ow;
+      const auto batch = s.divisors.quotient(row, s.oh, s.divisors.rows);
+      const auto y = (row - batch * s.oh) * Step + dy - 1;
+      const auto n = Image::smaller(count, s.ow - x);
+      // Fill the left tap and all pixels between its samples. Even
+      // at stride two, shifting by one pixel reuses every sample
+      // except the rightmost one. Repair it separately for each row.
+      const auto span = (n - 1) * Step + 1;
+      const unsigned first = dx ? span - 1 : x == 0;
+      if (y >= s.h || x * Step + span + dx > s.w + 1) {
+        Image::zero_aligned(dest + first * channels, (span - first) * channels);
       } else {
-        const unsigned source = pixel + dy * s.w - s.w + dx - 1 + first;
-        if (first < n) port.read(s.input + source * Channels * 4, dest + first * Channels, (n - first) * Channels * 4);
+        const unsigned source = (batch * s.h + y) * s.w + x * Step + dx - 1 + first;
+        if (first < span) port.read(s.input + source * channels * 4, dest + first * channels, (span - first) * channels * 4);
       }
-      if (!dx && !x) Image::zero_aligned(dest, Channels);
+      if (!dx && !x) Image::zero_aligned(dest, channels);
       pixel += n;
-      dest += n * Channels;
+      dest += n * Step * channels;
       count -= n;
     }
   }
@@ -179,8 +183,8 @@ struct alignas(64) ConvStream : StreamLayout {
           continue;
         }
         if (s.shift) {
-          if (s.channels == 128) shift_rows<128>(port, lhs, s, row, nr, start / 128);
-          else shift_rows<256>(port, lhs, s, row, nr, start / 256);
+          if (s.sw == 1) shift_rows<1>(port, lhs, s, row, nr, seq % 9);
+          else shift_rows<2>(port, lhs, s, row, nr, seq % 9);
         } else if (Image::pointwise(s.kh, s.kw, s.sh, s.sw, s.ph, s.pw)) {
           Image::load_rows(port, lhs, s.input, s.h, s.w, s.channels, s.oh, s.ow,
                            s.kh, s.kw, s.sh, s.sw, s.ph, s.pw, row, nr, start, count, pitch, s.divisors);
@@ -193,7 +197,7 @@ struct alignas(64) ConvStream : StreamLayout {
         // No inactive row can contribute to a live result. Initialize
         // the padding in the last strip before unpacking it.
         for (unsigned r = nr; r % 8; ++r)
-          Image::zero_aligned(lhs + r * pitch, count);
+          Image::zero_aligned(lhs + r * s.unpack_pitch, count);
         activations.publish(++seq);
       }
     });
@@ -242,7 +246,9 @@ struct alignas(64) ConvStream : StreamLayout {
           // never uses an activation signal or a gather transaction.
           const float* lhs = s.consume_words ? sums + (output_tiles * 128 - s.consume_words) + (row - first_row) * k
                                              : activation(group) + offset * (s.tiled_input ? strips * 8 : 1);
-          bh_split_unpack(lhs, filter, tiles, s.tiled_input ? depth : s.input_pitch, nc, local ? k : depth, strips);
+          // A single column tile never advances Z to another panel.
+          // Its complete K can exceed the eight-bit stride field.
+          bh_split_unpack(lhs, filter, tiles, s.tiled_input ? depth : s.unpack_pitch, nc, local && nc > 16 ? k : depth, strips);
           if (!local) consumed.publish(++seq);
           offset += depth;
           if (s.input_pitch != k && (offset >= s.input_pitch || start + depth >= k)) {

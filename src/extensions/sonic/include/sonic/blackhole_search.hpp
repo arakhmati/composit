@@ -384,9 +384,8 @@ struct Search {
         const auto& image = plan.kernel(i);
         const auto block = blocking::block(a.blocking, true);
         const auto channels = plan.width(a.args[0]);
-        const auto shift = StreamLayout::shift_window(a.channel_teams, channels, image.kh, image.kw,
-                                                       image.sh, image.sw, image.ph, image.pw);
-        const auto pitch = shift ? channels : StreamLayout::input_pitch(block.rows, channels, image.kh, image.kw);
+        const auto shift = a.channel_teams > 1 && StreamLayout::shift_window(channels, image);
+        const auto pitch = shift ? channels * image.sw : StreamLayout::input_pitch(block.rows, channels, image.kh, image.kw);
         if (shift) out << ",\"shift_window\":true";
         out << ",\"riscv_cores_per_worker\":5,\"buffer_slots\":2,\"activation_pitch\":" << pitch;
         out << ",\"noc_transaction_ids\":{\"activation\":[" << StreamLayout::lhs_id(0) << "," << StreamLayout::lhs_id(1)
@@ -431,9 +430,9 @@ struct Search {
           const int rhs = a.args[1];
           out << ",\"rhs_padding_bytes\":" << std::size_t(plan.nodes[rhs].dim(0)) * (16 - plan.width(i) % 16) * 4;
         }
-        const auto b = blocking::block(a.blocking, kind == Op::convolution);
-        const unsigned columns = a.channel_teams > 1 ? plan.width(i) / a.channel_teams : b.columns;
-        out << ",\"block\":[" << b.rows << "," << columns << "," << b.depth << "]";
+        const auto b = a.channel_teams > 1 ? blocking::team_block(plan, i, a.blocking, a.channel_teams)
+                                           : blocking::block(a.blocking, kind == Op::convolution);
+        out << ",\"block\":[" << b.rows << "," << b.columns << "," << b.depth << "]";
         if (RgbStem::selected(plan, i)) {
           const bool pooled = RgbStem::pooled(plan, i);
           if (pooled)

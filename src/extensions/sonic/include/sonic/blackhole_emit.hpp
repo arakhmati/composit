@@ -240,7 +240,8 @@ class Emitter {
     }
     if (task.stream) {
       scratch.insert("ConvStream stream");
-      const auto block = blocking::block(task.blocking, true);
+      const auto block = task.channel_teams > 1 ? blocking::team_block(Plan, i, task.blocking, task.channel_teams)
+                                                : blocking::block(task.blocking, true);
       code << "static constexpr ConvStream::Geometry convolution_" << i << "{";
       for (int j = 2; j < 6; ++j) code << address(task.args[j]) << ",";
       code << (nodes[i].kind == Op::relu) << "," << a << "," << b << "," << out;

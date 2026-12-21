@@ -30,7 +30,15 @@ def test_rectangular_worker_bands(tmp_path):
     x = cnp.nn.convolution(cnp.asarray(data), cnp.asarray(weight), padding=(1, 1), channels_last=True)
     y = cnp.nn.relu(batch_norm(x, *map(cnp.asarray, (mean, variance, gain, bias))))
     extra = values(512)
-    run = mosaic.compile(y + cnp.asarray(extra), output_path=tmp_path, backend="sonic", target="galaxy", autotune=True)
+    # The 288 KiB filter replica does not fit this SRAM budget.
+    run = mosaic.compile(
+        y + cnp.asarray(extra),
+        output_path=tmp_path,
+        backend="sonic",
+        target="galaxy",
+        autotune=True,
+        memory_limit_bytes=768 * 1024,
+    )
     (op,) = (o for o in run.plan["performance"]["operations"] if o.get("conv_norm"))
     assert op["worker_bands"] == 13 and op["workers"] == 130
     assert op["defer_stores"] and op["max_mma_per_core"] == 4 * 4 * (9 * 512 // 16)
@@ -47,14 +55,18 @@ def test_rectangular_worker_bands(tmp_path):
     not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),
     reason="requires the RISC-V C++26 cross-compiler",
 )
-@pytest.mark.parametrize("channels, width, teams", [(128, 28, 4), (256, 14, 8)])
-def test_filter_teams_replace_local_window(tmp_path, channels, width, teams):
+@pytest.mark.parametrize(
+    "channels, width, teams, stride", [(128, 28, 4, 1), (256, 14, 8, 1), (512, 7, 32, 1), (512, 7, 32, 2)]
+)
+def test_filter_teams_replace_local_window(tmp_path, channels, width, teams, stride):
     # The streamed 3x3 window shifts across row and image boundaries.
     # Nonuniform pixels and filters catch stale halo data at either edge.
     rng = np.random.default_rng(491)
-    data = rng.integers(-1, 2, size=(8, width, width, channels)).astype(np.float32)
+    data = rng.integers(-1, 2, size=(8, width * stride, width * stride, channels)).astype(np.float32)
     weights = rng.integers(-1, 2, size=(channels, 3, 3, channels)).astype(np.float32)
-    product = cnp.nn.convolution(cnp.asarray(data), cnp.asarray(weights), padding=(1, 1), channels_last=True)
+    product = cnp.nn.convolution(
+        cnp.asarray(data), cnp.asarray(weights), padding=(1, 1), strides=(stride, stride), channels_last=True
+    )
 
     def fill(value):
         return cnp.asarray(np.full(channels, value, dtype=np.float32))
@@ -63,13 +75,14 @@ def test_filter_teams_replace_local_window(tmp_path, channels, width, teams):
     run = mosaic.compile(result + fill(1), output_path=tmp_path, backend="sonic", target="galaxy", autotune=True)
     (op,) = (o for o in run.plan["performance"]["operations"] if o.get("conv_norm"))
     assert op["channel_teams"] == teams
-    assert op["filter_replica_bytes"] == 32 * 9 * channels * 4
-    assert op["shift_window"] and op["activation_pitch"] == channels
+    assert op["filter_replica_bytes"] == (channels // teams) * 9 * channels * 4
+    assert op["shift_window"] and op["activation_pitch"] == channels * stride
+    assert ((op["block"][0] - 1) * stride + 3) * channels <= 32768
     assert op["patch_cache_bytes"] == 0
     assert op["mma"] == width * width * channels * channels * 9 // 256
     if os.getenv("COMPOSIT_BLACKHOLE_X32_SIMULATOR"):
         padded = np.pad(data, ((0, 0), (1, 1), (1, 1), (0, 0)))
         blocks = np.lib.stride_tricks.sliding_window_view(padded, (3, 3), axis=(1, 2))
-        flat = blocks.transpose(0, 1, 2, 4, 5, 3).reshape(8, width, width, -1)
+        flat = blocks[:, ::stride, ::stride].transpose(0, 1, 2, 4, 5, 3).reshape(8, width, width, -1)
         expected = np.maximum(flat @ weights.reshape(channels, -1).T, 0) + 1
         np.testing.assert_array_equal(run(), expected)
