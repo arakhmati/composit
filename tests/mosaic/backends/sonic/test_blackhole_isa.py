@@ -23,6 +23,7 @@ def test_blackhole_generated_tile_instructions(phases):
 
     # Tile and panel kernels use different unpack address modes. The
     # matrix unit releases both source banks only on the last phase.
+    assert words("bh_lhs1_shifted") == [0x5E404402]
     assert words("bh_unpack_tile") == [0x420000C1, 0x428000C1]
     assert words("bh_unpack_panel") == [0x420080C1, 0x428200C1]
     assert words("bh_unpack_rows") == [0x420080C1] + [0x42888081] * 7 + [0x428200C1, 0x54400005]

@@ -251,6 +251,10 @@ constexpr void stem_cost(Estimate& e, const auto& p, int i, const ProductWork& w
     e.local_bytes -= bytes - bytes / workers;
     const Count rows = op.dim(0) * oh;
     const Count peak = round_up_div(rows, workers);
+    // The two gather harts share 57 loads and 147 stores for each
+    // group of seven horizontal patches in a kernel row.
+    constexpr Count expand = 57 + 147;
+    e.scalar_ops = rows * ow * expand / 2;
     if (const int src = RgbStem::planar_source(p, i, workers); src >= 0) {
       // Read the image once. Alternate complete planes between DRAM
       // ports, and exchange five halo rows only at interior cuts.
@@ -261,8 +265,16 @@ constexpr void stem_cost(Estimate& e, const auto& p, int i, const ProductWork& w
         for (unsigned b = 0; b < 8; ++b)
           e.port1[b] += Estimate::bank_prefix(begin + plane, b) - Estimate::bank_prefix(begin, b);
       }
+      Count rebuilds = op.dim(0);
       for (unsigned j = 1; j < workers; ++j)
-        if (RgbStem::range(rows, j, workers).first % oh) e.local_bytes += 5 * w * 12;
+        if (RgbStem::range(rows, j, workers).first % oh) {
+          e.local_bytes += 5 * w * 12;
+          ++rebuilds;
+        }
+      // Build seven rows at each new image or worker, two otherwise.
+      // Only the first local row uses the pre-zeroed tail.
+      const Count groups = (rows * 2 + rebuilds * 5) * (ow / 7);
+      e.scalar_ops = (groups * expand + (rows - workers) * ow * (RgbStem::pooled_pitch - 147)) / 2;
     } else e.local_bytes += (2 * rows + 5 * (workers - 1)) * w * 12;
     // The asynchronous port uses NoC even for pages owned by the
     // local worker. Only column leaders read the original parameters.
@@ -272,9 +284,6 @@ constexpr void stem_cost(Estimate& e, const auto& p, int i, const ProductWork& w
     e.sync_events += 2 * firmware::barrier_levels(workers);
     e.max_mma_per_core = peak * (ow / 8) * 40;
     e.replay_words = 11 + phases;
-    // Two gather harts share 57 loads and 147 stores per seven
-    // horizontal patches, for each of seven kernel rows.
-    e.scalar_ops = work.strips * 8 * (57 + 147) / 2;
     // Initialization and the column broadcast precede the overlapped
     // gather/compute loop. Account for startup once per worker.
     e.loop_cycles = 6000;
@@ -963,6 +972,57 @@ constexpr void try_flash_teams(Estimate& winner, auto& p, int i, const Traffic& 
     }
   }
   winner.alternatives = trials;
+}
+
+// A direct producer/consumer handoff is legal only when each reduction
+// worker owns one full strip and each projection worker one output tile.
+// Keep the allocation plan and both lifetime barriers, including any
+// outstanding filter prefetch between the two commands.
+constexpr void try_pooled_projection(auto& p, int i, Estimate mean, Estimate product,
+                                     Estimate& before, Estimate& after, Rates rates) {
+  auto& a = p.actions[i];
+  auto& pool = p.actions[i - 1];
+  if (p.stages != 1 || p.collective || a.flash || a.split || pool.split || !a.packed_rhs ||
+      !a.row_input || a.broadcast_lhs || a.args[0] != i - 1 || !p.private_result(i - 1) ||
+      p.nodes[i - 1].rank() != 2 || p.nodes[i].rank() != 2 || p.nodes[i].dim(0) != 8 ||
+      !p.barrier_after(i - 1) || !p.barrier_after(i)) return;
+  const unsigned k = p.width(i - 1), tile = pool.spatial_mean_tile;
+  const auto area = p.volumes[pool.args[0]] / p.volumes[i - 1];
+  const unsigned workers = a.workers, owners = pool.workers;
+  if (k > 2048 || k % 256 || area > 64 || 8 * k != owners * tile ||
+      workers > owners || workers != (p.width(i) + 15) / 16) return;
+  for (int id : {pool.args[0], a.args[1]}) {
+    const auto address = p.actions[p.root(id)].address;
+    if (address < p.local || address % 64) return;
+  }
+
+  // The burst ports issue even local-page reads. Only the private
+  // average already owned by the projection worker skips the NoC.
+  mean.sync_events = before.sync_events;
+  mean.scalar_ops = p.volumes[pool.args[0]];
+  mean.local_bytes = mean.scalar_ops * sizeof(float);
+  // One burst command per pixel and two extra loop instructions
+  // per summed value. Charge one command per RHS page or peer strip
+  // and eight ordinary output writes in the projection.
+  constexpr unsigned command = 48;
+  mean.loop_cycles = area * (2 * tile + command);
+  mean.finish({}, owners, 1, rates);
+  product.local_bytes += workers * (k * 16 + (owners - 1) * tile) * 4;
+  product.mma = after.mma;
+  product.max_mma_per_core = k / 16;
+  product.replay_words = after.replay_words;
+  product.scalar_ops = workers * tile;
+  product.loop_cycles = command * (owners - 1 + k / 64) + 8 * 220;
+  product.finish({}, workers, 1, rates);
+  ++before.alternatives;
+  ++after.alternatives;
+  if (plus(mean.estimated_cycles, product.estimated_cycles) >= plus(before.estimated_cycles, after.estimated_cycles))
+    return;
+  mean.alternatives = before.alternatives;
+  product.alternatives = after.alternatives;
+  before = mean;
+  after = product;
+  pool.pooled_projection = a.pooled_projection = true;
 }
 
 constexpr void other_cost(Estimate& e, const auto& p, int i, unsigned workers) {

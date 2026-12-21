@@ -1,9 +1,17 @@
 #pragma once
 
-#include "blackhole_harts.hpp"
 #include "blackhole_io.hpp"
 
 namespace sonic::blackhole {
+
+// A non-streaming kernel can issue a burst to the same striped arena
+// without constructing a ConvStream or launching the other harts.
+struct SramSpace {
+  const float* arena;
+  unsigned workers, reciprocal;
+  explicit SramSpace(const DeviceIO& io)
+      : arena(io.arena), workers(io.core_count), reciprocal(((1u << 24) + workers - 1) / workers) {}
+};
 
 // BRISC and NCRISC own independent NoC0 command buffers. Give each
 // operand and result bank its own transaction ID so waiting for one
@@ -50,7 +58,7 @@ struct SramPort {
   void read(unsigned address, float* dest, unsigned bytes) { copy<false>(address, dest, bytes); }
   static void wait(unsigned id) {
     while (registers()[0x240 / 4 + id] & 255) {}
-    harts::fence();
+    asm volatile("fence iorw, iorw" ::: "memory");
   }
 };
 

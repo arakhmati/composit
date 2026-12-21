@@ -102,7 +102,7 @@ struct Candidate {
     unsigned next_product = 0, replica_bytes = 0;
     NormRun<Plan::cores> prep;
     int previous = -1;
-    Estimate previous_initial;
+    Estimate previous_initial, mean_initial;
     std::array<Estimate, Plan::size> before_team{};
     for (int i = 0; i < Plan::size; ++i) {
       if (plan.skip[i]) continue;
@@ -115,6 +115,7 @@ struct Candidate {
       initial.grid = plan.workers[a.stage];
       const unsigned grid = initial.grid;
       const unsigned cached = preload(initial, i, loaded);
+      if (a.spatial_mean_tile) mean_initial = initial;
       if (!a.local_residual) initial.access(plan, i, plan.volumes[i] * 4, true);
       const unsigned levels = firmware::barrier_levels(grid);
       initial.sync_events = 2 * levels * (plan.barrier_after(i) + cached + (t.commands != 0));
@@ -232,6 +233,8 @@ struct Candidate {
         }
         winner.alternatives = trials;
       }
+      if (i && kind == Op::matmul && plan.actions[i - 1].spatial_mean_tile)
+        try_pooled_projection(plan, i, mean_initial, initial, operations[i - 1], winner, rates);
       // The input's DRAM range has graph lifetime. Drop the private
       // transpose only after selecting its direct planar consumer.
       if (RgbStem::pooled(plan, i) && RgbStem::planar_source(plan, i, a.workers) >= 0)
@@ -516,6 +519,7 @@ struct Search {
       if (a.residual_relu) out << ",\"residual_relu\":true,\"fused_ops\":2";
       if (a.prepare_norm) out << ",\"prepare_norm\":true,\"fused_ops\":2,\"first_worker\":" << a.norm_first;
       if (a.spatial_mean_tile) out << ",\"spatial_mean_tile\":" << a.spatial_mean_tile << ",\"fused_ops\":2";
+      if (a.pooled_projection) out << ",\"pooled_projection\":true";
       if (const auto bytes = op.secondary_reads()) out << ",\"dram_read_bytes_port1\":" << bytes;
       if (op.replay_words) out << ",\"replay_words_per_mma\":" << op.replay_words;
       if (op.padding_tiles) out << ",\"packer_zero_tiles\":" << op.padding_tiles;
@@ -541,7 +545,8 @@ struct Search {
           const int rhs = a.args[1];
           out << ",\"rhs_padding_bytes\":" << std::size_t(plan.nodes[rhs].dim(0)) * (16 - plan.width(i) % 16) * 4;
         }
-        const auto b = a.channel_teams > 1 ? blocking::team_block(plan, i, a.blocking, a.channel_teams)
+        const auto b = a.pooled_projection ? blocking::Block{8, 16, 256}
+                     : a.channel_teams > 1 ? blocking::team_block(plan, i, a.blocking, a.channel_teams)
                                            : blocking::block(a.blocking, kind == Op::convolution);
         out << ",\"block\":[" << b.rows << "," << b.columns << "," << b.depth << "]";
         if (RgbStem::selected(plan, i)) {

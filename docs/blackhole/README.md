@@ -657,7 +657,13 @@ The planner can reduce data movement and divide work across cores in several way
   every worker owns at least two output rows, the two gather harts
   can read the three original planes directly. Workers exchange edge
   rows in L1. The plan records the eliminated transpose under
-  `fused_interleave_index`.
+  `fused_interleave_index`. Each vertical step moves the patch base
+  by 42 FP32 words. This retains five of seven rows, so the gather
+  harts only expand two new rows. At image and worker boundaries they
+  rebuild all seven. The unpacker handles the half-vector offset on
+  alternating rows and streams ten K tiles together. Math and pack
+  still round after tile eight. The SFPU keeps its configuration
+  across a whole pooled row and compares taps in their original order.
 * For 3×3 stride-one convolutions with one pixel of padding, the
   [row kernel](../../src/extensions/sonic/include/sonic/blackhole_image.hpp)
   can cache eight pixels and two neighbors. All three horizontal taps
@@ -853,6 +859,15 @@ The planner can reduce data movement and divide work across cores in several way
   visiting pixels in the original FP32 reduction order. For ResNet-50
   at batch eight this avoids writing and rereading a 3,211,264-byte
   transpose.
+* When that average feeds a single packed projection, the planner
+  can leave each channel strip in its producing worker's private L1.
+  The [projection workers](../../src/extensions/sonic/include/sonic/blackhole_pooled_projection.hpp)
+  read the other strips directly while fetching their own weight panels.
+  Both operations report `pooled_projection`. This path requires eight
+  rows, one strip per pooling worker, one 16-column panel per projection
+  worker and resident operands. The final panel may be partial. Each
+  256-element dot-product slice rounds at the same boundary as the
+  ordinary product. A shared or requested mean keeps its normal storage.
 * For evenly distributed activations whose readers agree on the row
   partition, each rank can reserve just its own band plus enough halo
   rows on both sides for all readers. The report records `band_bytes`

@@ -30,8 +30,8 @@ consteval word pacr(bool single_row, bool last) {
   return encode(0x41, (mode << 15) | (word(single_row) << 8) | word(last));
 }
 
-consteval word setadcxx(word mask, word count) {
-  return encode(0x5e, (mask << 21) | ((count - 1) << 10));
+consteval word setadcxx(word mask, word count, word start = 0) {
+  return encode(0x5e, (mask << 21) | ((start + count - 1) << 10) | start);
 }
 
 // Each kernel supplies BRISC control flow and memory addresses. Generate
@@ -138,6 +138,12 @@ consteval auto generate(unsigned phases = 4) {
     issue(single ? "PACR row 0" : "PACR rows 4..7", pacr(single, true));
     end();
   }
+
+  // The planar stem advances 42 FP32 words per row. On odd rows
+  // start at X=2 within the 16-byte-aligned unpacker base.
+  begin("bh_lhs1_shifted");
+  issue("SETADCXX LHS [2,18)", setadcxx(2, 16, 2));
+  end();
 
   // Last on every row forces PACR to recompute the L1 destination
   // from the current Y counter. Mode 3 resets both Y counters.

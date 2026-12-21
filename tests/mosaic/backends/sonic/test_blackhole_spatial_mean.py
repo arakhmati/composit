@@ -49,3 +49,32 @@ def test_spatial_mean(tmp_path):
         totals = json.loads(path.read_text())["totals"]
         for key in ("dram_read_bytes_per_bank", "dram_write_bytes_per_bank"):
             assert totals[key] == list(p[key])
+
+
+def test_private_mean_to_projection(tmp_path):
+    # Each pooling worker retains one 128-channel strip. The final
+    # classifier worker writes a partial panel. Requesting the pooled
+    # value separately must disable the private scratch handoff.
+    rng = np.random.default_rng(961)
+    features = cnp.nn.relu(cnp.asarray(rng.standard_normal((8, 3, 5, 1536), dtype=np.float32)))
+    average = cnp.mean(cnp.transpose(features, (0, 3, 1, 2)), axis=(2, 3))
+    weights = cnp.asarray(rng.standard_normal((1536, 499), dtype=np.float32))
+    logits = average @ weights
+    options = dict(backend="sonic", target="blackhole", constants=[weights], autotune=True)
+    run = mosaic.compile(logits, **options, output_path=tmp_path / "paired")
+    perf = run.plan["performance"]
+    pooled = [op for op in perf["operations"] if op.get("pooled_projection")]
+    assert [op["workers"] for op in pooled] == [96, 32]
+    assert list(pooled[1]["block"]) == [8, 16, 256]
+    assert pooled[1]["mma"] == 32 * 96
+    visible = mosaic.compile(logits, average, **options, output_path=tmp_path / "visible")
+    assert not any(op.get("pooled_projection") for op in visible.plan["performance"]["operations"])
+    if os.getenv("TT_METAL_SIMULATOR"):
+        profile = tmp_path / "profile.json"
+        actual = run(profile_path=profile)
+        expected, _ = visible()
+        np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+        totals = json.loads(profile.read_text())["totals"]
+        assert totals["mma"] == perf["mma"]
+        for key in ("dram_read_bytes_per_bank", "dram_write_bytes_per_bank"):
+            assert totals[key] == list(perf[key])

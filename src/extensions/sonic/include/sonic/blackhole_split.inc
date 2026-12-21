@@ -63,7 +63,17 @@ bh_split_unpack:
     li t0, 0xffef0000
     li t1, 0xffe00000
     li t2, 0xffb80000
+.ifdef SONIC_STEM_POOL
+    # bh_operands supplies the aligned base. Odd rows in the sliding
+    # RGB stem use the same 16 values starting two words later.
+    andi t3, a0, 8
+    beqz t3, .Ldense_lhs
+    bh_lhs1_shifted
+    j .Lconfigured_lhs
+.Ldense_lhs:
+.endif
     bh_lhs1
+.Lconfigured_lhs:
     bh_cfg 59, 64
     bh_cfg 112, 0x00100010
     slli t3, a3, 16          # Low half is the row pitch in FP32 words

@@ -206,6 +206,17 @@ class Emitter {
       if (task.norm_first) code << "}\n";
       return;
     }
+    if (task.pooled_projection) {
+      const int mean = task.spatial_mean_tile ? i : i - 1;
+      const auto& pool = actions[mean];
+      const auto field = "pooled_" + std::to_string(mean);
+      scratch.insert("PooledProjection<" + std::to_string(Plan.width(mean)) + "," +
+                     std::to_string(Plan.volumes[pool.args[0]] / Plan.volumes[mean]) + "," +
+                     std::to_string(pool.spatial_mean_tile) + "> " + field);
+      if (i == mean) code << "work." << field << ".mean(io," << a << ",index);\n";
+      else code << "work." << field << ".project<" << shape.back() << ">(io," << b << "," << out << ",index);\n";
+      return;
+    }
     // Streams and local residuals bypass the scalar read cache.
     if (!task.stream && !task.local_residual) code << "io.invalidate();\n";
     if (RgbStem::pooled(Plan, i)) {
@@ -439,6 +450,8 @@ class Emitter {
         out << "#include \"blackhole_stem.hpp\"\n";
         break;
       }
+    if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.pooled_projection; }))
+      out << "#include \"blackhole_pooled_projection.hpp\"\n";
     if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.replica_bytes; }))
       out << "#include \"blackhole_multicast.hpp\"\n";
     if constexpr (std::ranges::any_of(actions, [](const auto& a) { return a.convolution >= 0; }))

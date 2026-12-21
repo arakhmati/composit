@@ -23,6 +23,7 @@ struct Action {
   bool prepare_norm{}, defer_barrier{};
   unsigned norm_first{};  // Cyclic worker assignment within an independent preparation run.
   unsigned spatial_mean_tile{};  // Channel strip width for a fused NHWC spatial mean.
+  bool pooled_projection{};  // Private mean strip retained in worker scratch for the next product.
   int convolution{-1};  // Execute at the channel consumer, after all its parameters exist.
   unsigned value_workers{};  // Cooperating V workers per eight Flash queries.
   unsigned groups{};  // Nonzero for spatial GroupNorm, before the affine transform.

@@ -11,7 +11,7 @@ asm(".equ SONIC_STEM_POOL, 1");
 
 namespace sonic::blackhole {
 
-extern "C" void bh_pool_rows(const float* upper, const float* center, const float* lower, float* dest);
+extern "C" void bh_pool_rows(const float* upper, const float* center, const float* lower, float* dest, unsigned strips);
 
 // A worker owns complete output rows from convolution through pooling.
 // The only activation exchange between those kernels is a one-row halo
@@ -24,15 +24,29 @@ struct alignas(64) StemPool {
   static constexpr unsigned pitch = RgbStem::pooled_pitch;
   static constexpr unsigned load_id = 6;
   static constexpr unsigned store_id(unsigned slot) { return 6 + slot; }
-  alignas(64) float image[(lines + 1) * line_words];  // Last line is entirely padding.
+  // The planar cache leaves room for two sliding 56-pixel panels.
+  // Interleaved input keeps the original fixed panels at the end.
+  static constexpr unsigned cache_words = (lines + 1) * line_words;
+  static constexpr unsigned step = 2 * 7 * 3;
+  static constexpr unsigned panel_words = pixels * pitch;
+  static constexpr unsigned extra = (step * (rows - 1) + 15) & ~15u;
+  alignas(64) float image[cache_words + 2 * panel_words];
   alignas(64) float filter[4 * pitch * 16], params[4 * channels];
-  alignas(64) float input[2][pixels * pitch];
   alignas(64) float sums[rows][stride];
   static constexpr unsigned side = RgbStem::max_width;
   static constexpr unsigned plane = (lines + 1) * side + 32;
-  static_assert(3 * plane <= (lines + 1) * line_words);
+  static_assert(3 * plane + 2 * extra <= cache_words);
+  static_assert(step % 4 == 2 && pitch % 4 == 0);
   unsigned start, count;
   bool planar;
+
+  // The next output row shares five of seven RGB rows. Moving each
+  // patch forward by 42 words preserves all 105 values. The new tail
+  // overwrites only the next patch's retired prefix after release.
+  float* panel_input(unsigned slot, unsigned row) {
+    if (!planar) return image + cache_words + slot * panel_words;
+    return image + 3 * plane + slot * (panel_words + extra) + step * row;
+  }
 
   struct Signal {
     volatile unsigned value;
@@ -78,8 +92,10 @@ struct alignas(64) StemPool {
       if (panel >= 2) released.wait(panel - 1);
       const unsigned row = panel / 2, y = (start + row) % width;
       const unsigned x = (panel & 1) * pixels + half * (pixels / 2);
-      auto* data = input[panel & 1] + half * (pixels / 2) * pitch;
-      for (unsigned dy = 0; dy < 7; ++dy) {
+      auto* data = panel_input(panel & 1, row) + half * (pixels / 2) * pitch;
+      // Rebuild on the first local row and at image boundaries.
+      const unsigned begin = Planar && row && y ? 5 : 0;
+      for (unsigned dy = begin; dy < 7; ++dy) {
         const unsigned line = 2 * y + dy - 3 < RgbStem::max_width ? 2 * row + dy : lines;
         if constexpr (Planar) {
           const auto* source = image + line * side + 16 - 3 + 2 * x;
@@ -104,12 +120,18 @@ struct alignas(64) StemPool {
             expand(data + j * pitch + dy * 21, source + j * 6);
         }
       }
+      // The 13 zeros move with the window. Keep NaNs from the next
+      // patch out of the two K-tail tiles even under a zero filter.
+      if (Planar && row)
+        for (unsigned r = 0; r < pixels / 2; ++r)
+#pragma GCC unroll 16
+          for (unsigned c = 147; c < pitch; ++c) data[r * pitch + c] = 0;
       ready[half].publish(panel + 1);
     }
   }
 
   // Preserve the FP32 rounding point after depth 128. The 19 remaining
-  // elements occupy two tiles with pre-zeroed tails. A panel's seven
+  // elements occupy two tiles with zeroed tails. A panel's seven
   // independent accumulators share each input filter tile.
   template <unsigned Role>
   void compute() {
@@ -120,14 +142,16 @@ struct alignas(64) StemPool {
         if constexpr (Role == 0) {
           ready[0].wait(panel + 1);
           ready[1].wait(panel + 1);
-          bh_split_unpack(input[p], filter, 8, pitch, channels, pitch, strips);
-          bh_split_unpack(input[p] + 128, filter + 128 * 16, 2, pitch, channels, pitch, strips, 1);
+          auto* data = panel_input(p, r);
+          // Stream the entire contiguous 10-tile K. Keep the same
+          // FP32 rounding boundary in math and pack after tile eight.
+          bh_split_unpack(data, filter, 10, pitch, channels, pitch, strips, p);
           released.publish(panel + 1);
         } else if constexpr (Role == 1) {
-          bh_split_math(8, channels, strips);
+          bh_split_math(8, channels, strips, 2 * p);
           bh_split_math(2, channels, strips, 1);
         } else {
-          bh_split_pack(out + p * pixels * channels, 0, channels, strips);
+          bh_split_pack(out + p * pixels * channels, 0, channels, strips, 2 * p);
           bh_split_pack(out + p * pixels * channels, 1, channels, strips, 1);
         }
       }
@@ -203,11 +227,8 @@ struct alignas(64) StemPool {
     // up to 19 two-page rows. Those plus four four-page panels and
     // four two-page vectors fit the eight-bit transaction counter.
     static_assert(2 * lines + 4 * 4 + 4 * 2 < 256);
-    struct AddressSpace {
-      const float* arena;
-      unsigned workers, reciprocal;
-    } space{io.arena, workers, ((1u << 24) + workers - 1) / workers};
-    SramPort<AddressSpace> port(space, 0);
+    const SramSpace space(io);
+    SramPort port(space, 0);
     port.select(load_id);
     planar = source < DeviceIO::sram_base;
     if (planar) {
@@ -273,10 +294,12 @@ struct alignas(64) StemPool {
       port.read(bias, params + 3 * channels, channels * 4);
     }
     port.select(0);
-    for (auto& bank : input)
+    for (unsigned slot = 0; slot < 2; ++slot) {
+      auto* bank = panel_input(slot, 0);
       for (unsigned r = 0; r < pixels; ++r)
 #pragma GCC unroll 16
         for (unsigned c = 147; c < pitch; ++c) bank[r * pitch + c] = 0;
+    }
     for (auto& signal : ready) signal.value = 0;
     for (auto& signal : finished) signal.value = 0;
     released.value = 0;
@@ -317,23 +340,20 @@ struct alignas(64) StemPool {
     grid.barrier();
     if (first % 2 == 0 && first % width) {
       const auto previous = split(index - 1);
-      halo(index - 1, input[0], sums[previous.last - previous.first - 1]);
+      halo(index - 1, panel_input(0, 0), sums[previous.last - previous.first - 1]);
     }
-    if (end % 2) halo(index + 1, input[1], sums[0]);
+    if (end % 2) halo(index + 1, panel_input(1, 0), sums[0]);
     unsigned written = 0;
     for (unsigned row = first + (first & 1); row < end; row += 2) {
       const auto* center = sums[row - first];
-      const auto* upper = row == first ? input[0] : sums[row - first - 1];
-      const auto* lower = row + 1 == end ? input[1] : sums[row - first + 1];
+      const auto* upper = row == first ? panel_input(0, 0) : sums[row - first - 1];
+      const auto* lower = row + 1 == end ? panel_input(1, 0) : sums[row - first + 1];
       // The filter is dead. Reuse its space for two rows so NoC
       // can write one while the SFPU reduces the other.
       const unsigned slot = written++ & 1;
       if (written > 2) port.wait(store_id(slot));
       auto* results = filter + slot * pixels * channels;
-      for (unsigned x = 0; x < width; x += 8) {
-        const unsigned c = x * channels;
-        bh_pool_rows((row % width ? upper : center) + c, center + c, lower + c, results + c / 2);
-      }
+      bh_pool_rows(row % width ? upper : center, center, lower, results, width / 8);
       harts::fence();
       port.select(store_id(slot));
       port.template copy<true>(output + row / 2 * pixels * channels * 4, results, pixels * channels * 4);
@@ -347,5 +367,5 @@ static_assert(__builtin_offsetof(StemPool, params) == __builtin_offsetof(StemPoo
 static_assert(sizeof(StemPool::filter) + sizeof(StemPool::params) == RgbStem::multicast_bytes);
 static_assert(2 * StemPool::pixels * StemPool::channels * sizeof(float) <= sizeof(StemPool::filter));
 static_assert(sizeof(StemPool) <= 372864);
-static_assert(sizeof(StemPool::image) == RgbStem::pooled_cache_bytes);
+static_assert(StemPool::cache_words * sizeof(float) == RgbStem::pooled_cache_bytes);
 }  // namespace sonic::blackhole

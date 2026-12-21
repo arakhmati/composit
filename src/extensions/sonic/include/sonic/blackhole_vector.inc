@@ -488,40 +488,54 @@ bh_conv_epilogue:
 .section .text
 .option norvc
 # The normal kernel takes one contiguous input/output strip. The stem
-# passes three independent L1 row pointers and a separate output.
+# passes three independent L1 row pointers, an output and a strip count.
 .macro bh_pool_kernel name, stem
 .global \name
 .type \name, @function
 \name:
     li t0, 0xffef0000
     li t1, 0xffe00000
-    bh_cfg 73, 0x13         # Unpack FP32 directly to Dst
+    .if \stem
+        bh_cfg 73, 0x33     # Unpack both contexts directly to Dst
+    .else
+        bh_cfg 73, 0x13
+    .endif
     bh_vector_setup
     .ttinsn (0x5e200000 | ((576 - 1) << 10))  # Nine 64-channel pixels
-    srli t4, a0, 4
-    addi t4, t4, -1
-    sw t4, 304(t0)
     .if \stem
-        srli t3, a3, 4
-        addi t3, t3, -1
-        sw t3, 276(t0)
-    .else
-        sw t4, 276(t0)      # Pack results over the consumed input rows
-    .endif
-    bh_vector_unpack
-    .irp row, 36, 72
-        bh_wait 2
-        bh_cfg 84, ((\row + 4) * 16)
-        .if \stem
-            srli t4, a1, 4
-            addi t4, t4, -1
-            mv a1, a2
-        .else
-            addi t4, t4, 144
-        .endif
-        sw t4, 304(t0)
+        # Address units are 16 bytes. Keep unpack, SFPU and pack
+        # configured across all four-pixel strips in this output row.
+        .irp ptr, a0, a1, a2, a3
+            srli \ptr, \ptr, 4
+            addi \ptr, \ptr, -1
+        .endr
+.Lpool_row:
+        bh_cfg 84, 0x02800040  # Dst rows 0 and 36
+        sw a0, 304(t0)
+        sw a1, 308(t0)
+        sw a3, 276(t0)
         bh_vector_unpack
-    .endr
+        .ttinsn 0xb2290001     # Switch to the center row
+        bh_vector_unpack
+        .ttinsn 0xb2290000     # Return to context 0 for the lower row
+        bh_wait 2
+        bh_cfg 84, ((72 + 4) * 16)
+        sw a2, 304(t0)
+        bh_vector_unpack
+    .else
+        srli t4, a0, 4
+        addi t4, t4, -1
+        sw t4, 304(t0)
+        sw t4, 276(t0)         # Pack results over the consumed input rows
+        bh_vector_unpack
+        .irp row, 36, 72
+            bh_wait 2
+            bh_cfg 84, ((\row + 4) * 16)
+            addi t4, t4, 144
+            sw t4, 304(t0)
+            bh_vector_unpack
+        .endr
+    .endif
     bh_vector_wait_unpack
     .if \stem
         bh_pool_relu_strip
@@ -532,6 +546,14 @@ bh_conv_epilogue:
     bh_vector_wait_math
     bh_pool_pack
     bh_wait 8
+    .if \stem
+        addi a0, a0, 128     # Advance each input by eight pixels
+        addi a1, a1, 128
+        addi a2, a2, 128
+        addi a3, a3, 64      # Advance output by four pixels
+        addi a4, a4, -1
+        bnez a4, .Lpool_row
+    .endif
     bh_cfg 84, 0x00400040
     bh_cfg 73, 3
     bh_vector_restore
