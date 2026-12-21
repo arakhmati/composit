@@ -430,7 +430,8 @@ struct Search {
         if (RgbStem::selected(plan, i)) {
           const bool pooled = RgbStem::pooled(plan, i);
           if (pooled)
-            out << ",\"fused_pool_index\":" << i + 1 << ",\"gather_harts\":2,\"pool_halo_bytes\":"
+            out << ",\"fused_pool_index\":" << i + 1 << ",\"gather_harts\":2,\"stem_multicast_bytes\":"
+                << RgbStem::multicast_bytes << ",\"pool_halo_bytes\":"
                 << (RgbStem::stem_width + 1) * RgbStem::channels * sizeof(float);
           out << ",\"rgb_stem\":true,\"patch_cache_bytes\":" << (pooled ? RgbStem::pooled_cache_bytes : sizeof(RgbStem::ring))
               << ",\"resident_norm_bytes\":" << sizeof(RgbStem::params)

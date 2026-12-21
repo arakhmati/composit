@@ -2,8 +2,8 @@
 
 #include "blackhole_harts.hpp"
 #include "blackhole_io.hpp"
-#include "blackhole_multicast.hpp"
 #include "blackhole_split.hpp"
+#include "blackhole_sram_port.hpp"
 #include "blackhole_stem.hpp"
 
 asm(".equ SONIC_SPLIT, 1");
@@ -21,7 +21,9 @@ struct alignas(64) StemPool {
   static constexpr unsigned rows = RgbStem::pooled_rows, pixels = width / 2, strips = pixels / 8;
   static constexpr unsigned stride = (width + 1) * channels;
   static constexpr unsigned line_words = RgbStem::row_words, lines = RgbStem::lines;
-  static constexpr unsigned pitch = 160;
+  static constexpr unsigned pitch = RgbStem::pooled_pitch;
+  static constexpr unsigned load_id = 6;
+  static constexpr unsigned store_id(unsigned slot) { return 6 + slot; }
   alignas(64) float image[lines + 1][line_words];  // Last line is entirely padding.
   alignas(64) float filter[4 * pitch * 16], params[4 * channels];
   alignas(64) float input[2][pixels * pitch];
@@ -124,6 +126,35 @@ struct alignas(64) StemPool {
     }
   }
 
+  // Broadcast down one physical column, clipped to the active grid.
+  // Keep this transaction separate from the asynchronous reads and
+  // wait for one nonposted write acknowledgement per destination.
+  void broadcast(unsigned index, unsigned workers) {
+    constexpr unsigned bytes = RgbStem::multicast_bytes;
+    const unsigned peers = workers - index > 10 ? 9 : workers - index - 1;
+    auto* const noc = reinterpret_cast<volatile unsigned*>(0xffb20000);
+    const unsigned tile = grid::coord(index);
+    const unsigned targets = ((tile + (1 << 6)) << 12) | (tile + (peers << 6));
+    const auto base = reinterpret_cast<__UINTPTR_TYPE__>(filter);
+    asm volatile("fence iorw, iorw" ::: "memory");
+    noc[2] = tile;
+    noc[5] = targets;
+    noc[6] = 15 << 10;
+    noc[7] = 0x132;  // nonposted write, multicast, reserve path
+    unsigned expected = noc[0x204 / 4];
+    for (unsigned offset = 0; offset < bytes; offset += noc::max_transfer) {
+      const auto left = bytes - offset;
+      noc[0] = base + offset;
+      noc[3] = base + offset;
+      noc[8] = left < noc::max_transfer ? left : noc::max_transfer;
+      noc[16] = 1;
+      while (noc[16]) {}
+      expected += peers;
+      while (noc[0x204 / 4] != expected) {}
+    }
+    noc[6] = 0;
+  }
+
   template <class IO>
   void run(IO& io, unsigned mean, unsigned inverse, unsigned gain, unsigned bias, unsigned source, unsigned weight,
            unsigned output, unsigned batch, unsigned index, unsigned workers, grid::Grid& grid) {
@@ -131,23 +162,40 @@ struct alignas(64) StemPool {
     const auto [first, end] = split(index);
     start = first;
     count = end - first;
-    // One sender per physical column broadcasts directly into each
-    // padded filter panel, leaving the host's packed layout unchanged.
-    for (unsigned j = 0; j < 4; ++j) {
-      float* rhs = filter + j * pitch * 16;
-      replicate_filter(io, grid, weight + j * 147 * 64, rhs, 147 * 64);
-#pragma GCC unroll 16
-      for (unsigned i = 147 * 16; i < pitch * 16; ++i) rhs[i] = 0;
-    }
-    ConvEpilogue{params}.load(io, mean, inverse, gain, bias, 0, channels);
+    // Up to 19 two-page rows plus four four-page panels and
+    // four two-page vectors fit the eight-bit transaction counter.
+    static_assert(2 * lines + 4 * 4 + 4 * 2 < 256);
+    struct AddressSpace {
+      const float* arena;
+      unsigned workers, reciprocal;
+    } space{io.arena, workers, ((1u << 24) + workers - 1) / workers};
+    SramPort<AddressSpace> port(space, 0);
+    port.select(load_id);
     for (unsigned i = 0; i < 2 * count + 5; ++i) {
       const unsigned row = 2 * first + i - 3;
       if (row >= batch * RgbStem::max_width) continue;
       float* data = image[i];
-      io.read(source + row * RgbStem::max_width * 12, data + 16, RgbStem::max_width * 12);
+      port.read(source + row * RgbStem::max_width * 12, data + 16, RgbStem::max_width * 12);
 #pragma GCC unroll 16
       for (unsigned j = 0; j < 16; ++j) data[j] = data[line_words - 16 + j] = 0;
     }
+    // Only the top tile in each physical column loads weights and
+    // normalization parameters. Read the panels directly to the
+    // padded K pitch, then broadcast all four and the vectors at once.
+    const bool sender = index % 10 == 0;
+    if (sender) {
+      for (unsigned j = 0; j < 4; ++j) {
+        float* rhs = filter + j * pitch * 16;
+        port.read(weight + j * 147 * 64, rhs, 147 * 64);
+#pragma GCC unroll 16
+        for (unsigned i = 147 * 16; i < pitch * 16; ++i) rhs[i] = 0;
+      }
+      port.read(mean, params, channels * 4);
+      port.read(inverse, params + channels, channels * 4);
+      port.read(gain, params + 2 * channels, channels * 4);
+      port.read(bias, params + 3 * channels, channels * 4);
+    }
+    port.select(0);
 #pragma GCC unroll 16
     for (float& x : image[lines]) x = 0;
     for (auto& bank : input)
@@ -160,6 +208,9 @@ struct alignas(64) StemPool {
     math.value = 0;
     packed.value = 0;
     norm.value = 0;
+    port.wait(load_id);
+    if (sender && index + 1 < workers) broadcast(index, workers);
+    grid.barrier();
     bh_split_init();
     harts::start();
     gather(0);
@@ -178,19 +229,32 @@ struct alignas(64) StemPool {
       halo(index - 1, input[0], sums[previous.last - previous.first - 1]);
     }
     if (end % 2) halo(index + 1, input[1], sums[0]);
+    unsigned written = 0;
     for (unsigned row = first + (first & 1); row < end; row += 2) {
       const auto* center = sums[row - first];
       const auto* upper = row == first ? input[0] : sums[row - first - 1];
       const auto* lower = row + 1 == end ? input[1] : sums[row - first + 1];
-      // The filter is dead. Reuse its space for one row of packed results.
+      // The filter is dead. Reuse its space for two rows so NoC
+      // can write one while the SFPU reduces the other.
+      const unsigned slot = written++ & 1;
+      if (written > 2) port.wait(store_id(slot));
+      auto* results = filter + slot * pixels * channels;
       for (unsigned x = 0; x < width; x += 8) {
         const unsigned c = x * channels;
-        bh_pool_rows((row % width ? upper : center) + c, center + c, lower + c, filter + c / 2);
+        bh_pool_rows((row % width ? upper : center) + c, center + c, lower + c, results + c / 2);
       }
-      io.write(output + row / 2 * pixels * channels * 4, filter, pixels * channels * 4);
+      harts::fence();
+      port.select(store_id(slot));
+      port.template copy<true>(output + row / 2 * pixels * channels * 4, results, pixels * channels * 4);
     }
+    if (written) port.wait(store_id(0));
+    if (written > 1) port.wait(store_id(1));
+    port.select(0);
   }
 };
+static_assert(__builtin_offsetof(StemPool, params) == __builtin_offsetof(StemPool, filter) + sizeof(StemPool::filter));
+static_assert(sizeof(StemPool::filter) + sizeof(StemPool::params) == RgbStem::multicast_bytes);
+static_assert(2 * StemPool::pixels * StemPool::channels * sizeof(float) <= sizeof(StemPool::filter));
 static_assert(sizeof(StemPool) <= 372864);
 static_assert(sizeof(StemPool::image) == RgbStem::pooled_cache_bytes);
 }  // namespace sonic::blackhole

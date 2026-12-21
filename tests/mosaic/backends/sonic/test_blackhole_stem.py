@@ -78,6 +78,7 @@ def test_rgb_stem_pool_halos(tmp_path):
     (pool,) = (op for op in perf["operations"] if op.get("pool_strip_pixels"))
     assert stem["fused_pool_index"] == pool["index"]
     assert stem["pool_halo_bytes"] == 113 * 64 * 4
+    assert stem["stem_multicast_bytes"] == stem["resident_filter_bytes"] + stem["resident_norm_bytes"]
     assert stem["patch_cache_bytes"] == 20 * (224 * 3 + 32) * 4
     assert stem["max_mma_per_core"] == 3 * 14 * 40
     assert stem["mma"] == 3 * 112 * 14 * 40

@@ -38,6 +38,8 @@ struct RgbStem {
   // a full grid, with one to seven complete rows per worker.
   static constexpr unsigned stem_width = 112, pooled_rows = 7;
   static constexpr unsigned lines = 2 * (pooled_rows - 1) + 7;
+  static constexpr unsigned pooled_pitch = 160;
+  static constexpr unsigned multicast_bytes = (pooled_pitch + 4) * channels * sizeof(float);
   static constexpr unsigned pooled_cache_bytes = (lines + 1) * row_words * sizeof(float);
   static constexpr bool pairable(const auto& plan, int i, unsigned workers) {
     if (i + 1 >= plan.size || plan.skip[i + 1] || !plan.pool_strip(i + 1) ||

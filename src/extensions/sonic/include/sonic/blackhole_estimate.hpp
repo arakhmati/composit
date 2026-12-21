@@ -252,19 +252,20 @@ constexpr void stem_cost(Estimate& e, const auto& p, int i, const ProductWork& w
     const Count rows = op.dim(0) * oh;
     const Count peak = round_up_div(rows, workers);
     const Count lines = 2 * rows + 5 * (workers - 1);
-    e.access(p, a.args[0], lines * w * 12);
+    // The asynchronous port uses NoC even for pages owned by the
+    // local worker. Only column leaders read the original parameters.
     const auto senders = round_up_div(workers, 10);
-    constexpr unsigned filter = 147 * 64 * 4;
-    e.access(p, a.args[1], senders * filter);
-    e.local_bytes += (workers - senders) * filter;
-    e.sync_events += 4 * 2 * firmware::barrier_levels(workers);
-    for (int j = 2; j < 6; ++j) e.access(p, a.args[j], workers * 64 * 4);
+    e.local_bytes += lines * w * 12 + senders * (147 + 4) * 64 * sizeof(float);
+    e.local_bytes += (workers - senders) * RgbStem::multicast_bytes;
+    e.sync_events += 2 * firmware::barrier_levels(workers);
     e.max_mma_per_core = peak * (ow / 8) * 40;
     e.replay_words = 11 + phases;
     // Two gather harts share 57 loads and 147 stores per seven
     // horizontal patches, for each of seven kernel rows.
     e.scalar_ops = work.strips * 8 * (57 + 147) / 2;
-    e.loop_cycles = 18000 + 2000 * peak;
+    // Initialization and the column broadcast precede the overlapped
+    // gather/compute loop. Account for startup once per worker.
+    e.loop_cycles = 6000;
     return;
   }
   const Count peak = round_up_div(work.strips, workers);
@@ -862,12 +863,16 @@ constexpr void other_cost(Estimate& e, const auto& p, int i, unsigned workers) {
       if (end & 1) ++halos;
       peak = std::max<Count>(peak, (end + 1) / 2 - (first + 1) / 2);
     }
+    // The pool writes through an asynchronous port, including pages
+    // at its own endpoint omitted by the generic write estimate.
+    e.local_bytes += n * sizeof(float) / workers;
     e.local_bytes += halos * (RgbStem::stem_width + 1) * 64 * sizeof(float);
     // Eight 32-lane groups per four pooled pixels. Each group has
     // nine loads with five comparison instructions and eleven other
-    // SFPU operations. Include unpack, pack and the output transfers.
-    e.scalar_ops = n / 32 * 65;
-    e.loop_cycles = 4000 + peak * (14 * 900 + 1200);
+    // SFPU operations, plus five setup/restore instructions per strip.
+    // Double-buffered output writes overlap the next row's reduction.
+    e.scalar_ops = n / (4 * 64) * (8 * 65 + 5);
+    e.loop_cycles = 2000 + peak * (14 * 300 + 400);
     return;
   }
   Count reads = input;
