@@ -57,7 +57,15 @@ def test_rectangular_worker_bands(tmp_path):
 )
 @pytest.mark.parametrize(
     "channels, width, teams, stride",
-    [(128, 28, 2, 1), (256, 14, 8, 1), (512, 7, 32, 1), (512, 7, 16, 2), (256, 14, 8, 2), (128, 28, 2, 2)],
+    [
+        (64, 56, 1, 1),
+        (128, 28, 2, 1),
+        (256, 14, 8, 1),
+        (512, 7, 32, 1),
+        (512, 7, 16, 2),
+        (256, 14, 8, 2),
+        (128, 28, 2, 2),
+    ],
 )
 def test_filter_teams_replace_local_window(tmp_path, channels, width, teams, stride):
     # The streamed 3x3 window shifts across row and image boundaries.
@@ -77,7 +85,7 @@ def test_filter_teams_replace_local_window(tmp_path, channels, width, teams, str
     result = cnp.nn.relu(batch_norm(product, fill(0), fill(1 - 1e-5), fill(1), fill(0)))
     run = mosaic.compile(result + fill(1), output_path=tmp_path, backend="sonic", target="galaxy", autotune=True)
     (op,) = (o for o in run.plan["performance"]["operations"] if o.get("conv_norm"))
-    assert op["channel_teams"] == teams
+    assert op.get("channel_teams", 1) == teams
     assert op["shift_window"] and op["activation_pitch"] == channels * stride
     if channels == 512 and stride == 2:
         assert op["staged_filter"] and "filter_replica_bytes" not in op

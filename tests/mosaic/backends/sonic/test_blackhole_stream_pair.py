@@ -54,6 +54,9 @@ def test_streamed_convolution_pair(tmp_path, batch, size, target):
     assert p["mma"] == strips * (36 * 4 + 4 * 16 + 16)
     assert "retained_input_bytes" not in tail
     if batch != 1:
+        assert producer["shift_window"] and producer["activation_pitch"] == 64
+        assert producer["filter_replica_bytes"] == 9 * 64 * 64 * 4
+        assert "channel_teams" not in producer
         return
 
     # An observable feature map still needs the ordinary store and

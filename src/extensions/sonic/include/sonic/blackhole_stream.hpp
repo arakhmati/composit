@@ -23,9 +23,10 @@ struct alignas(64) ConvStream : StreamLayout {
     unsigned block_rows, block_columns;
     unsigned defer_stores, cut_strips, channel_teams;  // Zero cut_strips selects a rectangular partition.
     unsigned retain_words, consume_words;
-    bool tiled_input{}, tiled_output{}, sampled_input{};
+    bool tiled_input{}, tiled_output{}, sampled_input{}, replicated{};
     Image::Divisors divisors{oh, ow, kw * channels};
-    bool shift = channel_teams > 1 && shift_window(channels, kh, kw, sh, sw, ph, pw, block_columns);
+    bool shift = (channel_teams > 1 || (replicated && channels == 64)) &&
+                 shift_window(channels, kh, kw, sh, sw, ph, pw, oc / channel_teams);
     bool staged = shift && staged_filter(channels, sw, block_columns);
     unsigned input_pitch = shift ? channels : StreamLayout::input_pitch(block_rows, channels, kh, kw);
     unsigned unpack_pitch = shift ? channels * sw : input_pitch;
@@ -267,7 +268,7 @@ struct alignas(64) ConvStream : StreamLayout {
       // A tiled input changes row layout at each depth boundary.
       const unsigned span = Pipe == 0 && local && !s.tiled_input && nc <= 64 ? s.input_pitch : depth;
       unsigned offset = 0;
-      for (unsigned start = 0; start < k; start += span) {
+      for (unsigned start = 0, slice = 0; start < k; start += span, ++slice) {
         const unsigned tiles = Image::smaller(span, k - start) / 16;
         if constexpr (Pipe == 0) {
           if (s.input_pitch != k && !offset) {
@@ -286,7 +287,7 @@ struct alignas(64) ConvStream : StreamLayout {
           // A single column tile never advances Z to another panel.
           // Its complete K can exceed the eight-bit stride field.
           const auto pitch = s.tiled_input ? depth : s.unpack_pitch;
-          bh_split_unpack(lhs, filter, tiles, pitch, nc, local && nc > 16 ? k : span, strips, start / depth);
+          bh_split_unpack(lhs, filter, tiles, pitch, nc, local && nc > 16 ? k : span, strips, slice);
           if (!local) consumed.publish(++seq);
           offset += span;
           if (s.input_pitch != k && (offset >= s.input_pitch || start + span >= k)) {
@@ -294,10 +295,10 @@ struct alignas(64) ConvStream : StreamLayout {
             offset = 0;
           }
         } else if constexpr (Pipe == 1) {
-          bh_split_math(tiles, nc, strips, start / depth);
+          bh_split_math(tiles, nc, strips, slice);
           DeviceIO::mma(strips * (nc / 16) * tiles);
         } else {
-          bh_split_pack(result, start != 0, nc, strips, start / depth);
+          bh_split_pack(result, start != 0, nc, strips, slice);
         }
       }
       // BatchNorm needs both the packer and the destination registers.

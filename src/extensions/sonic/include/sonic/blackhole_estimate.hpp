@@ -349,21 +349,35 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
   // when the serial traversal could cache a horizontal window.
   const auto cached = image && teams == 1 ? blocking::patch_channels(p, i, block, row_input) : 0;
   const auto geometry = teams > 1 ? blocking::team_block(p, i, block, teams) : blocking::block(block, image);
+  // The upload includes a whole final 16-column panel for a packed RHS.
+  const Count rhs = a.packed_rhs ? times(reads.rhs_panels, 64ull * k) : reads.rhs;
+  // Reserve a local copy only for a repeatedly read, unpadded filter.
+  // Each worker gathers its own shard directly from the striped L1.
+  // One private completion check suffices before the first unpack.
+  // The unpacker takes only the low eight Z bits when addressing the
+  // 16x16 FP32 panels in place. The cached BatchNorm epilogue also
+  // needs its full parameter pitch (N/16) to fit an eight-bit field.
+  const Count span = p.volumes[a.args[1]] * 4;
+  const bool replicated = image && row_input && a.packed_rhs && k % 16 == 0 && n % 16 == 0 && p.stages == 1 &&
+      workers == e.grid && workers % 10 == 0 && p.actions[a.args[1]].preload &&
+      (a.convolution < 0 || n < 4096) && span <= 256 * 1024 && p.sram_bytes + span <= p.capacity && rhs >= span * workers * 2;
+  const auto channels = p.width(a.args[0]);
+  const bool window = (teams > 1 || (replicated && channels == 64)) &&
+                      StreamLayout::shift_window(channels, op, teams > 1 ? geometry.columns : n);
   // The bare NoC ports need aligned endpoints and a bounded number
   // of requests before each drain. Both banks live in kernel scratch.
   if (a.convolution >= 0 && row_input && a.packed_rhs && !cached && !a.split &&
       workers == e.grid && workers > 1 && e.max_mma_per_core >= 48 &&
       geometry.rows <= StreamLayout::rows && geometry.columns <= StreamLayout::columns &&
       p.width(a.args[0]) % 16 == 0 && n % 16 == 0 && a.address >= p.local && p.stages == 1 &&
-      StreamLayout::fits(geometry.rows, op.kw * p.width(a.args[0]), op.kh, StreamLayout::depth)) {
+      StreamLayout::fits(geometry.rows, op.kw * channels, op.kh, window ? channels : StreamLayout::depth)) {
     e.stream = true;
     for (int input : a.args)
       if (input < 0 || p.actions[input].address < p.local) e.stream = false;
   }
-  const bool shift = e.stream && teams > 1 && StreamLayout::shift_window(p.width(a.args[0]), op, geometry.columns);
+  const bool shift = e.stream && window;
   const bool staged = shift && StreamLayout::staged_filter(p.width(a.args[0]), op.sw, geometry.columns);
-  const auto group = !e.stream ? 0 : shift ? p.width(a.args[0])
-                                            : StreamLayout::input_pitch(geometry.rows, p.width(a.args[0]), op.kh, op.kw);
+  const auto group = !e.stream ? 0 : shift ? channels : StreamLayout::input_pitch(geometry.rows, channels, op.kh, op.kw);
   const bool reuse = e.stream && group == k && reads.input_rows;
   if (reuse) lhs = times(reads.input_rows, k * 4);
   const bool rgb = image && row_input && k == 147 && op.kh == 7 && op.kw == 7 && op.sh == 2 && op.sw == 2 &&
@@ -424,21 +438,10 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     if (filled > lhs / 4) zeroes = filled - lhs / 4;
   }
   if (!a.consume_words) e.access(p, a.args[0], lhs);
-  // The upload includes a whole final 16-column panel for a packed RHS.
-  const Count rhs = a.packed_rhs ? times(reads.rhs_panels, 64ull * k) : reads.rhs;
-  // Reserve a local copy only for a repeatedly read, unpadded filter.
-  // Each worker gathers its own shard directly from the striped L1.
-  // One private completion check suffices before the first unpack.
-  // The unpacker takes only the low eight Z bits when addressing the
-  // 16x16 FP32 panels in place. The cached BatchNorm epilogue also
-  // needs its full parameter pitch (N/16) to fit an eight-bit field.
-  const Count span = p.volumes[a.args[1]] * 4;
   if (teams > 1 && !staged) {
     e.replica_bytes = span / teams;
     e.local_bytes = plus(e.local_bytes, Count(e.replica_bytes) * workers);
-  } else if (image && row_input && a.packed_rhs && k % 16 == 0 && n % 16 == 0 && p.stages == 1 &&
-      workers == e.grid && workers % 10 == 0 && p.actions[a.args[1]].preload &&
-      (a.convolution < 0 || n < 4096) && span <= 256 * 1024 && p.sram_bytes + span <= p.capacity && rhs >= span * workers * 2) {
+  } else if (replicated) {
     e.replica_bytes = span;
     if (StreamLayout::replica_group(workers, teams, span) > 1)
       e.sync_events += 2 * firmware::barrier_levels(workers);
@@ -705,7 +708,7 @@ constexpr unsigned try_channel_teams(Estimate& winner, const Estimate& initial, 
     for (unsigned b : {4u, 7u, 8u, 5u}) {
       const auto rows = blocking::team_block(p, i, b, teams).rows;
       if (rows > 8 && rows / 16 >= peak_rows) continue;
-      if (!StreamLayout::fits(rows, op.kw * p.width(a.args[0]), op.kh, StreamLayout::depth)) continue;
+      if (!StreamLayout::fits(rows, op.kw * channels, op.kh, shift ? channels : StreamLayout::depth)) continue;
       auto blocks = [&](unsigned size) {
         const auto q = work.strips / size, tail = work.strips % size;
         return (size - tail) * round_up_div(q, rows / 8) + tail * round_up_div(q + 1, rows / 8);

@@ -551,7 +551,9 @@ The planner can reduce data movement and divide work across cores in several way
   taps in the same activation bank. The next tap shifts the read base
   and repairs the edges. At stride two, one load covers both the left
   and center taps. The compiler checks the stride, halo and scratch
-  requirements before using this schedule.
+  requirements before using this schedule. With a resident 64×64
+  filter at stride one, a single team can unpack one 64-channel tap
+  at a time. Math and pack keep the original 128-element reductions.
 * When a 512-channel stride-two layer has one spatial block per worker,
   the compiler can combine both activation banks into a single window.
   With `staged_filter` set, two 32-channel filter slices alternate in

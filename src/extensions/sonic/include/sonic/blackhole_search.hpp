@@ -420,7 +420,7 @@ struct Search {
         const auto& image = plan.kernel(i);
         const auto block = blocking::block(a.blocking, true);
         const auto channels = plan.width(a.args[0]);
-        const auto shift = a.channel_teams > 1 &&
+        const auto shift = (a.channel_teams > 1 || (a.replica_bytes && channels == 64)) &&
                            StreamLayout::shift_window(channels, image, plan.width(i) / a.channel_teams);
         const auto pitch = shift ? channels * image.sw : StreamLayout::input_pitch(block.rows, channels, image.kh, image.kw);
         if (shift) out << ",\"shift_window\":true";

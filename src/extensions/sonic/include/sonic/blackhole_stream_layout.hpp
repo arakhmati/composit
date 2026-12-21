@@ -49,12 +49,16 @@ struct StreamLayout {
 
   // One horizontal tap per activation group. With a resident filter
   // each activation bank can borrow the following RHS slot for two
-  // halo pixels. Channel rows must end on a reduction boundary.
+  // halo pixels. The unpacker must preserve the order of K tiles.
   static constexpr bool shift_window(unsigned channels, unsigned kh, unsigned kw,
                                      unsigned sh, unsigned sw, unsigned ph, unsigned pw, unsigned width) {
     // A stride-two row loads both left and center. At 128 input
     // channels, amortize these bursts over four output tiles.
     if (kh != 3 || kw != 3 || ph != 1 || pw != 1 || sh != sw || (sw != 1 && sw != 2)) return false;
+    // A 64-channel tap is half a math slice. The unpacker can
+    // deliver consecutive halves only when all output panels fit
+    // one SrcA group. Math and pack retain 128-element reductions.
+    if (channels == 64) return sw == 1 && width <= 64;
     if (channels == 128) return sw == 1 || width == 64;
     return channels == 256 || channels == 512;
   }
