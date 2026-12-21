@@ -88,47 +88,58 @@ consteval void vector_instructions(auto begin, auto end, auto issue, auto encode
   // reverse so the first zero and last NaN from a forward traversal
   // survive. SFPSWAP alone ranks -0 below +0 and negative NaNs below
   // -Inf. Keep the exceptional values in L6 and L2 for a final select.
-  begin("bh_pool_strip");
-  auto enable = [&] consteval { issue("SFPENCC all lanes", encode(0x8a, 0x300a)); };
-  enable();
-  issue("SFPLOADI L3 = magnitude mask", encode(0x71, (3 << 20) | 0x7fff));
-  issue("SFPLOADI L3 low bits", encode(0x71, (3 << 20) | (10 << 16) | 0xffff));
-  issue("SFPLOADI L4 = +Inf", encode(0x71, (4 << 20) | 0x7f80));
-  bool record = true;
-  for (word pixel = 0; pixel < 4; ++pixel) {
-    for (word half : {0u, 2u}) {
-      issue("SFPLOADI L1 = -Inf", encode(0x71, (1 << 20) | 0xff80));
-      issue("SFPLOADI L2 = no NaN", encode(0x71, 2 << 20));
-      issue("SFPLOADI L6 = zero", encode(0x71, 6 << 20));
-      for (word tap : {20u, 19u, 18u, 11u, 10u, 9u, 2u, 1u, 0u}) {
-        issue("SFPLOAD FP32", encode(0x70, (4 << 16) | ((pixel * 2 + tap) * 4 + half)));
-        constexpr word words = 9;
-        if (record) {
-          record = false;
-          issue("REPLAY record pool tap", encode(0x04, (words << 4) | 3));
-          issue("SFPAND L5 = magnitude", encode(0x7e, (3 << 12) | (5 << 4) | 1));
-          issue("SFPSETCC L5 == 0", encode(0x7b, (5 << 8) | 6));
-          issue("SFPMOV save signed zero", encode(0x7c, 6 << 4));
-          enable();
-          issue("SFPGT L5 > +Inf", encode(0x97, (4 << 8) | (5 << 4) | 1));
-          issue("SFPSETCC L2 == 0", encode(0x7b, (2 << 8) | 6));
-          issue("SFPMOV save NaN bits", encode(0x7c, 2 << 4));
-          enable();
-          issue("SFPSWAP L1 = max", encode(0x92, (1 << 4) | 9));
-        } else issue("REPLAY pool tap", encode(0x04, words << 4));
+  // The stem has already applied ReLU, so its first tap supplies the
+  // sign of zero if every tap is zero. Duplicate top/left edges there
+  // instead of padding with -Inf. A forward scan saves the last NaN.
+  auto pool = [&](bool relu) consteval {
+    begin(relu ? "bh_pool_relu_strip" : "bh_pool_strip");
+    auto enable = [&] consteval { issue("SFPENCC all lanes", encode(0x8a, 0x300a)); };
+    enable();
+    issue("SFPLOADI L3 = magnitude mask", encode(0x71, (3 << 20) | 0x7fff));
+    issue("SFPLOADI L3 low bits", encode(0x71, (3 << 20) | (10 << 16) | 0xffff));
+    issue("SFPLOADI L4 = +Inf", encode(0x71, (4 << 20) | 0x7f80));
+    bool record = true;
+    for (word pixel = 0; pixel < 4; ++pixel) {
+      for (word half : {0u, 2u}) {
+        issue("SFPLOADI L1 = -Inf", encode(0x71, (1 << 20) | 0xff80));
+        issue("SFPLOADI L2 = no NaN", encode(0x71, 2 << 20));
+        if (!relu) issue("SFPLOADI L6 = zero", encode(0x71, 6 << 20));
+        for (word offset : {0u, 1u, 2u, 9u, 10u, 11u, 18u, 19u, 20u}) {
+          const auto tap = relu ? offset : 20 - offset;
+          issue("SFPLOAD FP32", encode(0x70, (4 << 16) | ((pixel * 2 + tap) * 4 + half)));
+          if (relu && !tap) issue("SFPMOV save first tap", encode(0x7c, 6 << 4));
+          const word words = relu ? 5 : 9;
+          if (record) {
+            record = false;
+            issue("REPLAY record pool tap", encode(0x04, (words << 4) | 3));
+            issue("SFPAND L5 = magnitude", encode(0x7e, (3 << 12) | (5 << 4) | 1));
+            if (!relu) {
+              issue("SFPSETCC L5 == 0", encode(0x7b, (5 << 8) | 6));
+              issue("SFPMOV save signed zero", encode(0x7c, 6 << 4));
+              enable();
+            }
+            issue("SFPGT L5 > +Inf", encode(0x97, (4 << 8) | (5 << 4) | 1));
+            if (!relu) issue("SFPSETCC L2 == 0", encode(0x7b, (2 << 8) | 6));
+            issue("SFPMOV save NaN bits", encode(0x7c, 2 << 4));
+            enable();
+            issue("SFPSWAP L1 = max", encode(0x92, (1 << 4) | 9));
+          } else issue("REPLAY pool tap", encode(0x04, words << 4));
+        }
+        issue("SFPAND L5 = magnitude", encode(0x7e, (3 << 12) | (1 << 8) | (5 << 4) | 1));
+        issue("SFPSETCC L5 == 0", encode(0x7b, (5 << 8) | 6));
+        issue("SFPMOV restore signed zero", encode(0x7c, (6 << 8) | (1 << 4)));
+        enable();
+        issue("SFPSETCC L2 != 0", encode(0x7b, (2 << 8) | 2));
+        issue("SFPMOV restore NaN", encode(0x7c, (2 << 8) | (1 << 4)));
+        enable();
+        // Mode 4 stores full FP32, preserving subnormal values.
+        issue("SFPSTORE pooled FP32", encode(0x72, (1 << 20) | (4 << 16) | (pixel * 4 + half)));
       }
-      issue("SFPAND L5 = magnitude", encode(0x7e, (3 << 12) | (1 << 8) | (5 << 4) | 1));
-      issue("SFPSETCC L5 == 0", encode(0x7b, (5 << 8) | 6));
-      issue("SFPMOV restore signed zero", encode(0x7c, (6 << 8) | (1 << 4)));
-      enable();
-      issue("SFPSETCC L2 != 0", encode(0x7b, (2 << 8) | 2));
-      issue("SFPMOV restore NaN", encode(0x7c, (2 << 8) | (1 << 4)));
-      enable();
-      // Mode 4 stores full FP32, preserving subnormal values.
-      issue("SFPSTORE pooled FP32", encode(0x72, (1 << 20) | (4 << 16) | (pixel * 4 + half)));
     }
-  }
-  end();
+    end();
+  };
+  pool(false);
+  pool(true);
   begin("bh_pool_pack");
   for (word i = 0; i < 4; ++i)
     issue("PACR four FP32 rows", encode(0x41, (((i == 3) ? 2u : 1u) << 15) | (i == 3)));

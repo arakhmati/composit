@@ -332,9 +332,12 @@ bh_conv_epilogue:
 .ifdef SONIC_POOL
 .section .text
 .option norvc
-.global bh_max_pool
-.type bh_max_pool, @function
-bh_max_pool:
+# The normal kernel takes one contiguous input/output strip. The stem
+# passes three independent L1 row pointers and a separate output.
+.macro bh_pool_kernel name, stem
+.global \name
+.type \name, @function
+\name:
     li t0, 0xffef0000
     li t1, 0xffe00000
     bh_cfg 73, 0x13         # Unpack FP32 directly to Dst
@@ -343,17 +346,33 @@ bh_max_pool:
     srli t4, a0, 4
     addi t4, t4, -1
     sw t4, 304(t0)
-    sw t4, 276(t0)          # Pack results over the consumed input rows
+    .if \stem
+        srli t3, a3, 4
+        addi t3, t3, -1
+        sw t3, 276(t0)
+    .else
+        sw t4, 276(t0)      # Pack results over the consumed input rows
+    .endif
     bh_vector_unpack
     .irp row, 36, 72
         bh_wait 2
         bh_cfg 84, ((\row + 4) * 16)
-        addi t4, t4, 144
+        .if \stem
+            srli t4, a1, 4
+            addi t4, t4, -1
+            mv a1, a2
+        .else
+            addi t4, t4, 144
+        .endif
         sw t4, 304(t0)
         bh_vector_unpack
     .endr
     bh_vector_wait_unpack
-    bh_pool_strip
+    .if \stem
+        bh_pool_relu_strip
+    .else
+        bh_pool_strip
+    .endif
     bh_vector_end_relu
     bh_vector_wait_math
     bh_pool_pack
@@ -362,5 +381,10 @@ bh_max_pool:
     bh_cfg 73, 3
     bh_vector_restore
     ret
-.size bh_max_pool, .-bh_max_pool
+.size \name, .-\name
+.endm
+    bh_pool_kernel bh_max_pool, 0
+.ifdef SONIC_STEM_POOL
+    bh_pool_kernel bh_pool_rows, 1
+.endif
 .endif

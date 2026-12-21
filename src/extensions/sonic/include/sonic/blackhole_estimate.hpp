@@ -244,6 +244,29 @@ constexpr void stem_cost(Estimate& e, const auto& p, int i, const ProductWork& w
   const auto& input = p.nodes[a.args[0]];
   const unsigned h = input.dim(1), w = input.dim(2), oh = op.dim(1), ow = op.dim(2);
   const unsigned workers = work.workers;
+  if (RgbStem::pairable(p, i, workers)) {
+    // The ordinary output write was charged before kernel selection.
+    // The paired pool reads these rows directly in scratch instead.
+    const Count bytes = p.volumes[i] * 4;
+    e.local_bytes -= bytes - bytes / workers;
+    const Count rows = op.dim(0) * oh;
+    const Count peak = round_up_div(rows, workers);
+    const Count lines = 2 * rows + 5 * (workers - 1);
+    e.access(p, a.args[0], lines * w * 12);
+    const auto senders = round_up_div(workers, 10);
+    constexpr unsigned filter = 147 * 64 * 4;
+    e.access(p, a.args[1], senders * filter);
+    e.local_bytes += (workers - senders) * filter;
+    e.sync_events += 4 * 2 * firmware::barrier_levels(workers);
+    for (int j = 2; j < 6; ++j) e.access(p, a.args[j], workers * 64 * 4);
+    e.max_mma_per_core = peak * (ow / 8) * 40;
+    e.replay_words = 11 + phases;
+    // Two gather harts share 57 loads and 147 stores per seven
+    // horizontal patches, for each of seven kernel rows.
+    e.scalar_ops = work.strips * 8 * (57 + 147) / 2;
+    e.loop_cycles = 18000 + 2000 * peak;
+    return;
+  }
   const Count peak = round_up_div(work.strips, workers);
   Count lines = 0, blocks = 0;
   for (unsigned j = 0; j < workers; ++j) {
@@ -830,6 +853,23 @@ constexpr void other_cost(Estimate& e, const auto& p, int i, unsigned workers) {
   const Count n = p.volumes[i], input = p.volumes[a.args[0]];
   const Count lanes = workers * p.shard_count(i);
   const Count values = round_up_div(n, lanes);
+  if (p.pool_strip(i) && RgbStem::pooled(p, a.args[0])) {
+    const unsigned rows = op.dim(0) * RgbStem::stem_width;
+    Count halos = 0, peak = 0;
+    for (unsigned j = 0; j < workers; ++j) {
+      const auto [first, end] = RgbStem::range(rows, j, workers);
+      if (!(first & 1) && first % RgbStem::stem_width) ++halos;
+      if (end & 1) ++halos;
+      peak = std::max<Count>(peak, (end + 1) / 2 - (first + 1) / 2);
+    }
+    e.local_bytes += halos * (RgbStem::stem_width + 1) * 64 * sizeof(float);
+    // Eight 32-lane groups per four pooled pixels. Each group has
+    // nine loads with five comparison instructions and eleven other
+    // SFPU operations. Include unpack, pack and the output transfers.
+    e.scalar_ops = n / 32 * 65;
+    e.loop_cycles = 4000 + peak * (14 * 900 + 1200);
+    return;
+  }
   Count reads = input;
   e.scalar_ops = n;
   if (a.groups) {

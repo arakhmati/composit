@@ -427,11 +427,15 @@ struct Search {
         const auto b = blocking::block(a.blocking, kind == Op::convolution);
         const unsigned columns = a.channel_teams > 1 ? plan.width(i) / a.channel_teams : b.columns;
         out << ",\"block\":[" << b.rows << "," << columns << "," << b.depth << "]";
-        if (RgbStem::selected(plan, i))
-          out << ",\"rgb_stem\":true,\"patch_cache_bytes\":" << sizeof(RgbStem::ring)
+        if (RgbStem::selected(plan, i)) {
+          const bool pooled = RgbStem::pooled(plan, i);
+          if (pooled)
+            out << ",\"fused_pool_index\":" << i + 1 << ",\"gather_harts\":2,\"pool_halo_bytes\":"
+                << (RgbStem::stem_width + 1) * RgbStem::channels * sizeof(float);
+          out << ",\"rgb_stem\":true,\"patch_cache_bytes\":" << (pooled ? RgbStem::pooled_cache_bytes : sizeof(RgbStem::ring))
               << ",\"resident_norm_bytes\":" << sizeof(RgbStem::params)
               << ",\"resident_filter_bytes\":" << sizeof(RgbStem::filter) + sizeof(RgbStem::last);
-        else if (kind == Op::convolution)
+        } else if (kind == Op::convolution)
           out << ",\"patch_cache_bytes\":" << blocking::patch_strips(plan, i) * (a.row_input ? 10 : 8)
               * blocking::patch_channels(plan, i, a.blocking, a.row_input) * 4;
       }

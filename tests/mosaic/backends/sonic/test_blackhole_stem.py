@@ -48,3 +48,50 @@ def test_rgb_stem_ring(tmp_path):
         assert totals["mma"] == p["mma"]
         for key in ("dram_read_bytes_per_bank", "dram_write_bytes_per_bank"):
             assert totals[key] == list(p[key])
+
+
+@pytest.mark.skipif(
+    not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),
+    reason="requires the RISC-V C++26 cross-compiler",
+)
+def test_rgb_stem_pool_halos(tmp_path):
+    rng = np.random.default_rng(5521)
+
+    def tensor(*shape):
+        return cnp.asarray(rng.standard_normal(shape, dtype=np.float32))
+
+    # At batch 3 some worker cuts cross image boundaries. Make every
+    # channel of the first and last image distinct to catch stale halos.
+    image = tensor(3, 224, 224, 3)
+    conv = cnp.nn.convolution(image, tensor(64, 7, 7, 3), strides=(2, 2), padding=(3, 3), channels_last=True)
+    variance = cnp.asarray(rng.random(64, dtype=np.float32))
+    activation = cnp.nn.relu(batch_norm(conv, tensor(64), variance, tensor(64), tensor(64)))
+    pooled = cnp.nn.max_pool(activation, channels_last=True, kernel_size=(3, 3), strides=(2, 2), padding=(1, 1))
+    output = cnp.transpose(pooled, (0, 3, 1, 2))
+
+    def compile_graph(name, *outputs):
+        return mosaic.compile(*outputs, backend="sonic", target="blackhole", output_path=tmp_path / name, autotune=True)
+
+    run = compile_graph("paired", output)
+    perf = run.plan["performance"]
+    (stem,) = (op for op in perf["operations"] if op.get("rgb_stem"))
+    (pool,) = (op for op in perf["operations"] if op.get("pool_strip_pixels"))
+    assert stem["fused_pool_index"] == pool["index"]
+    assert stem["pool_halo_bytes"] == 113 * 64 * 4
+    assert stem["patch_cache_bytes"] == 20 * (224 * 3 + 32) * 4
+    assert stem["max_mma_per_core"] == 3 * 14 * 40
+    assert stem["mma"] == 3 * 112 * 14 * 40
+    assert pool["noc_bytes"] < 3 * 112 * 112 * 64 * 4
+    assert ".equ SONIC_STEM_POOL, 1" in run.assembly_path.read_text()
+
+    # An externally requested activation cannot be consumed in place.
+    reference = compile_graph("shared", activation, output)
+    assert not any("fused_pool_index" in op for op in reference.plan["performance"]["operations"])
+    if os.getenv("TT_METAL_SIMULATOR"):
+        profile = tmp_path / "profile.json"
+        actual = run(profile_path=profile)
+        _, expected = reference()
+        np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+        totals = json.loads(profile.read_text())["totals"]
+        for key in ("mma", "dram_read_bytes", "dram_write_bytes"):
+            assert totals[key] == perf[key]

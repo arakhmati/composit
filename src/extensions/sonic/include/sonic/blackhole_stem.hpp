@@ -33,6 +33,30 @@ struct RgbStem {
     return eligible(plan, i, a.blocking, a.row_input, a.workers);
   }
 
+  // Each worker retains complete convolution rows until its neighbors
+  // have read their pooling halos. Fuse only private, adjacent results on
+  // a full grid, with one to seven complete rows per worker.
+  static constexpr unsigned stem_width = 112, pooled_rows = 7;
+  static constexpr unsigned lines = 2 * (pooled_rows - 1) + 7;
+  static constexpr unsigned pooled_cache_bytes = (lines + 1) * row_words * sizeof(float);
+  static constexpr bool pairable(const auto& plan, int i, unsigned workers) {
+    if (i + 1 >= plan.size || plan.skip[i + 1] || !plan.pool_strip(i + 1) ||
+        !plan.private_result(i) || plan.nodes[i].kind != decltype(plan.nodes[i].kind)::relu) return false;
+    const auto& pool = plan.actions[i + 1];
+    const auto& op = plan.nodes[i];
+    const auto& src = plan.nodes[plan.actions[i].args[0]];
+    const auto rows = op.dim(0) * stem_width;
+    return pool.args[0] == i && pool.workers == workers && pool.address >= plan.local &&
+           src.dim(1) == max_width && src.dim(2) == max_width &&
+           op.dim(1) == stem_width && op.dim(2) == stem_width &&
+           plan.nodes[i + 1].dim(1) == stem_width / 2 && plan.nodes[i + 1].dim(2) == stem_width / 2 &&
+           workers <= rows && rows <= pooled_rows * workers;
+  }
+
+  static constexpr bool pooled(const auto& plan, int i) {
+    return selected(plan, i) && pairable(plan, i, plan.actions[i].workers);
+  }
+
   static constexpr auto range(unsigned count, unsigned index, unsigned workers) {
     return BlockedProduct<96, 64, 128>::split(count, index, workers);
   }

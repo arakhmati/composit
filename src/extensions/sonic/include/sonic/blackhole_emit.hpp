@@ -35,6 +35,12 @@ class Emitter {
   static constexpr auto& nodes = Plan.nodes;
   static constexpr auto& steps = Plan.steps;
   static constexpr auto& actions = Plan.actions;
+  static constexpr bool streaming = std::ranges::any_of(actions, [](const auto& a) { return a.stream; });
+  static constexpr bool stem_pool = [] {
+    for (int i = 0; i < Plan.size; ++i)
+      if (!Plan.skip[i] && RgbStem::pooled(Plan, i)) return true;
+    return false;
+  }();
   // A stream launch persists across jobs. Every worker in the grid
   // must participate from launch through the final stop.
   static_assert([] {
@@ -201,6 +207,15 @@ class Emitter {
       return;
     }
     code << "io.invalidate();\n";
+    if (RgbStem::pooled(Plan, i)) {
+      scratch.insert("StemPool stem_pool");
+      if constexpr (streaming) code << "stem_active() = 1;\n";
+      code << "work.stem_pool.run(io,";
+      for (int j = 2; j < 6; ++j) code << address(task.args[j]) << ",";
+      code << a << "," << b << "," << address(i + 1) << "," << shape[0]
+           << ",index," << task.workers << ",state.grid);\n";
+      return;
+    }
     if (task.channel_chain) {
       scratch.insert("Channels channels");
       auto param = [&](int j) { return task.args[j] < 0 ? std::string{"0u"} : address(task.args[j]); };
@@ -413,7 +428,7 @@ class Emitter {
   std::string generate(unsigned chips) {
     std::ostringstream out;
     out << "#include \"blackhole_device.hpp\"\n";
-    constexpr bool streaming = std::ranges::any_of(actions, [](const auto& a) { return a.stream; });
+    if constexpr (stem_pool) out << "#include \"blackhole_stem_pool.hpp\"\n";
     if constexpr (streaming) out << "#include \"blackhole_stream.hpp\"\n";
     for (int i = 0; i < Plan.size; ++i)
       if (!Plan.skip[i] && RgbStem::selected(Plan, i)) {
@@ -532,13 +547,16 @@ class Emitter {
           code << "io.local_rhs=replicate_filter(io,state.grid," << address(actions[i].args[1])
                << ",state.sram+" << (Plan.sram_bytes - bytes) / 4 << "," << bytes << "," << actions[i].channel_teams << ");\n";
         if (actions[i].stream && !running) {
+          if constexpr (stem_pool) code << "stem_active() = 0;\n";
           code << "bh_split_init();\nwork.stream.launch();\n";
           running = true;
         }
-        command(i);
+        // The paired stem already wrote this pool result. Keep the
+        // scheduler's preload and barrier for the consumer.
+        if (!i || !RgbStem::pooled(Plan, i - 1)) command(i);
         if (actions[i].replica_bytes) code << "io.local_rhs=nullptr;\n";
         if (subset) code << "}\n";
-        if (Plan.workers[stage] > 1 && !actions[i].defer_barrier) code << "state.grid.barrier();\n";
+        if (Plan.workers[stage] > 1 && !actions[i].defer_barrier && !RgbStem::pooled(Plan, i)) code << "state.grid.barrier();\n";
       }
       if (running) code << "harts::stop();\n";
       const bool send = stage + 1 < Plan.stages && crossing(stage, true);
@@ -563,11 +581,23 @@ constexpr unsigned done = 1536 * 1024 - reserve;
   {"l1_state_bytes",sizeof(Memory) - sizeof(Scratch) - sizeof(Memory::sram)}
 };
 )";
-    if constexpr (streaming) out << R"(
-extern "C" [[noreturn]] void bh_worker(unsigned role) {
-  reinterpret_cast<Memory*>(done+completion_bytes)->work.stream.worker(role);
+    // BRISC selects a worker entry while the other harts are in reset.
+    // The second word in the 64-byte completion area holds the selector.
+    if constexpr (streaming && stem_pool) out << R"(
+inline volatile unsigned& stem_active() {
+  return *reinterpret_cast<volatile unsigned*>(done+4);
 }
 )";
+    if constexpr (streaming || stem_pool) {
+      out << R"(
+extern "C" [[noreturn]] void bh_worker(unsigned role) {
+  auto& work = reinterpret_cast<Memory*>(done+completion_bytes)->work;
+)";
+      if constexpr (streaming && stem_pool) out << "  if (stem_active())";
+      if constexpr (stem_pool) out << "  work.stem_pool.worker(role);\n";
+      if constexpr (streaming) out << "  work.stream.worker(role);\n";
+      out << "}\n";
+    }
     out << R"(extern "C" void block(){
   auto& state = *reinterpret_cast<Memory*>(done+completion_bytes);
   auto& io = state.io;
