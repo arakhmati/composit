@@ -393,13 +393,7 @@ bh_conv_epilogue:
 .Lwide_record:
     .ttinsn 0x54200005      # SETADCZW reset both Z counters
     .ttinsn 0xb2290001      # SETC16 context 1
-    beqz a3, .Lwide_plain
-    bh_epilogue_rows_relu
-    la a5, .Lrows_relu_end
-    j .Lwide_block
-.Lwide_plain:
-    bh_epilogue_rows
-    la a5, .Lrows_end
+    li a5, 0                # No SFPU recording yet
 .Lwide_block:
     li t3, 4
     bgeu a4, t3, .Lwide_count
@@ -418,11 +412,32 @@ bh_conv_epilogue:
     bh_vector_wait_unpack
     mul t3, a2, t3
     srli t3, t3, 3          # One replay per 256 words per lane group
-    sub t4, a5, t3
-    slli t3, t3, 2
+    slli t4, t3, 2
     la t5, .Lwide_packed
-    sub t5, t5, t3
-    .irp offset, 0, 2, 4, 6
+    sub t5, t5, t4
+
+    # Record while executing group zero on the first pass. This is
+    # safe with TRISC instruction gathering enabled and on BRISC.
+    bh_epilogue_next
+    .ttinsn 0xb2010000
+    bh_epilogue_load_params
+    bnez a5, .Lwide_repeat
+    beqz a3, .Lwide_plain
+    bh_epilogue_rows_relu
+    la a5, .Lrows_relu_end
+    j .Lwide_first
+.Lwide_plain:
+    bh_epilogue_rows
+    la a5, .Lrows_end
+.Lwide_first:
+    sub t4, a5, t3
+    jalr t6, 4(t4)
+    j .Lwide_more
+.Lwide_repeat:
+    sub t4, a5, t3
+    jalr t6, t4
+.Lwide_more:
+    .irp offset, 2, 4, 6
         bh_epilogue_next
         .ttinsn (0xb2010000 | \offset)
         bh_epilogue_load_params

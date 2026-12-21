@@ -102,7 +102,7 @@ consteval void vector_instructions(auto begin, auto end, auto issue, auto encode
     const word words = 12 + (relu ? 6 : 0);
     begin(record);
     if (relu) issue("SFPENCC enable all lanes", encode(0x8a, (3 << 12) | 10));
-    issue("REPLAY record two rows", encode(0x04, (words << 4) | 1));
+    issue("REPLAY record and execute two rows", encode(0x04, (words << 4) | 3));
     for (word h : {0u, 1u})
       issue("SFPLOAD sums", encode(0x70, (h << 20) | (3 << 16) | (h * 8)));
     for (word h : {0u, 1u})
