@@ -32,11 +32,23 @@ consteval void vector_instructions(auto begin, auto end, auto issue, auto encode
             encode(store ? 0x72 : 0x70, ((reg + h) << 20) | (3 << 16) | (mode << 13) | (base + 2 * h)));
     }
   };
+  auto add_relu = [&](word scratch) consteval {
+    // Blackhole SFPADD canonicalizes every NaN to 0x7fc00000
+    // (SFPMAD.md, IEEE754 conformance). Thus x-1 has its high bit
+    // set only for strictly negative results and +0. Clearing those
+    // lanes preserves -0 and the canonical NaN. Raw inputs would
+    // also need an explicit check for negative NaNs.
+    for (word h = 0; h < 2; ++h) {
+      issue("SFPIADD x-1, set negative lanes", encode(0x79, (0xfff << 12) | (h << 8) | (scratch << 4) | 1));
+      issue("SFPMOV zero to selected lanes", encode(0x7c, (9 << 8) | (h << 4)));
+      issue("SFPENCC enable all lanes", encode(0x8a, (3 << 12) | 10));
+    }
+  };
   auto kernel = [&](const char* name, const char* repeat, std::initializer_list<Op> ops,
                     bool relu = false, word stride = 32) consteval {
     // Record and execute the first 64 floats. One REPLAY then handles
     // each remaining group using the same separately rounded operations.
-    const word words = 4 + 4 * ops.size() + (relu ? 10 : 0);
+    const word words = 4 + 4 * ops.size() + (relu ? 6 : 0);
     begin(name);
     if (relu) issue("SFPENCC enable all lanes", encode(0x8a, (3 << 12) | 10));
     issue("REPLAY record and execute", encode(0x04, (words << 4) | 3));
@@ -53,16 +65,8 @@ consteval void vector_instructions(auto begin, auto end, auto issue, auto encode
       }
     }
     if (relu) {
-      // ReLU clears exactly 0x80000001..0xff800000. The packer sign
-      // test alone would lose -0 and negative NaNs. Intersect the sign
-      // bits of x-1 and x-1+0x00800000 using predicated integer adds.
-      for (word h = 0; h < 2; ++h) {
-        issue("SFPLOADI L5 = 0x00800000", encode(0x71, (5 << 20) | 0x80));
-        issue("SFPIADD L3 = x-1, set negative lanes", encode(0x79, (0xfff << 12) | (h << 8) | (3 << 4) | 1));
-        issue("SFPIADD L5 += L3, keep negative lanes", encode(0x79, (3 << 8) | (5 << 4)));
-        issue("SFPMOV zero to selected lanes", encode(0x7c, (9 << 8) | (h << 4)));
-        issue("SFPENCC enable all lanes", encode(0x8a, (3 << 12) | 10));
-      }
+      if (!ops.size() || *(ops.end() - 1) != Op::add) __builtin_trap();
+      add_relu(3);
     }
     transfer(true, 0, 0);
     end();
@@ -84,6 +88,40 @@ consteval void vector_instructions(auto begin, auto end, auto issue, auto encode
   kernel("bh_vector_epilogue", "bh_repeat_epilogue", {Op::subtract, Op::multiply, Op::multiply, Op::add}, false, 64);
   kernel("bh_vector_epilogue_relu", "bh_repeat_epilogue_relu",
          {Op::subtract, Op::multiply, Op::multiply, Op::add}, true, 64);
+  // In a 64- or 128-channel block, four 32-lane groups recur every
+  // 128 words. Keep one group's mean, inverse, gain and bias in LRegs
+  // while visiting every row of the panel. L0/L1 interleave two rows.
+  begin("bh_epilogue_load_params");
+  word addr = 256;
+  for (word reg : {2u, 3u, 5u, 6u}) {
+    issue("SFPLOAD FP32 parameter", encode(0x70, (reg << 20) | (3 << 16) | addr));
+    addr += 8;
+  }
+  end();
+  auto wide = [&](const char* record, const char* repeat, bool relu) consteval {
+    const word words = 12 + (relu ? 6 : 0);
+    begin(record);
+    if (relu) issue("SFPENCC enable all lanes", encode(0x8a, (3 << 12) | 10));
+    issue("REPLAY record two rows", encode(0x04, (words << 4) | 1));
+    for (word h : {0u, 1u})
+      issue("SFPLOAD sums", encode(0x70, (h << 20) | (3 << 16) | (h * 8)));
+    for (word h : {0u, 1u})
+      issue("SFPADD x-mean", encode(0x85, (10 << 16) | (h << 12) | (2 << 8) | (h << 4) | 2));
+    for (word reg : {3u, 5u})
+      for (word h : {0u, 1u})
+        issue("SFPMAD x*y + (-0)", encode(0x84, (h << 16) | (reg << 12) | (4 << 8) | (h << 4)));
+    for (word h : {0u, 1u})
+      issue("SFPADD x+bias", encode(0x85, (10 << 16) | (h << 12) | (6 << 8) | (h << 4)));
+    if (relu) add_relu(7);
+    for (word h : {0u, 1u})
+      issue("SFPSTORE sums", encode(0x72, (h << 20) | (3 << 16) | ((h * 3) << 13) | (h * 8)));
+    end();
+    begin(repeat);
+    issue("REPLAY two rows", encode(0x04, words << 4));
+    end();
+  };
+  wide("bh_epilogue_rows", "bh_repeat_rows", false);
+  wide("bh_epilogue_rows_relu", "bh_repeat_rows_relu", true);
   // Each input pixel occupies four Dst rows. Visit the 3x3 taps in
   // reverse so the first zero and last NaN from a forward traversal
   // survive. SFPSWAP alone ranks -0 below +0 and negative NaNs below

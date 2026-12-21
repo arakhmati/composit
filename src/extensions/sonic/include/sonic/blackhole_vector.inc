@@ -166,8 +166,12 @@ bh_normalize_affine\suffix:
 bh_residual_local:
     li t0, 0xffef0000
     li t1, 0xffe00000
-    bh_cfg 73, 0x13
+    bh_cfg 73, 0x33         # Both unpacker contexts write FP32 to Dst
     bh_vector_setup
+    bh_cfg 84, 0x04400040   # Contexts 0 and 1 start 64 rows apart
+    bh_cfg 57, 16384        # Unpack Dst Z selects 256-row half
+    bh_cfg 13, 16384        # Pack Dst Z selects the same half
+    li a7, 0
     .irp ptr, a0, a1, a2
         srli \ptr, \ptr, 4
         addi \ptr, \ptr, -1
@@ -177,7 +181,7 @@ bh_residual_local:
     la a6, .Lresidual_packed
     .ttinsn (0x5e200000 | ((1024 - 1) << 10))
     li t6, 64
-.Lresidual_page:
+.Lresidual_count:
     li t3, 1024
     bgeu a3, t3, .Lresidual_unpack
     # Final partial page. Two instructions per count and one
@@ -192,15 +196,37 @@ bh_residual_local:
         j .Lresidual_unpack
     .endr
 .Lresidual_unpack:
-    bh_cfg 84, 0x00400040
+    # Prime the first page or read a short tail without overfetch.
     sw a0, 304(t0)
-    sw a2, 276(t0)
+    sw a1, 308(t0)
     bh_vector_unpack
+    .ttinsn 0xb2290001      # SETC16 context 1
+    bh_vector_unpack
+    .ttinsn 0xb2290000      # SETC16 context 0
     bh_wait 2
-    bh_cfg 84, (68 * 16)
-    sw a1, 304(t0)
+.Lresidual_page:
+    sw a2, 276(t0)
+    beqz a7, .Lresidual_lower
+    .ttinsn 0xb2010100      # SETC16 math Dst offset = 256
+    .ttinsn 0x54800041      # SETADCZW pack upper half
+    .ttinsn 0x54200004      # SETADCZW unpack lower half
+    j .Lresidual_ready
+.Lresidual_lower:
+    .ttinsn 0xb2010000      # SETC16 math Dst offset = 0
+    .ttinsn 0x54800001      # SETADCZW pack lower half
+    .ttinsn 0x54201004      # SETADCZW unpack upper half
+.Lresidual_ready:
+    # Overlap the next page's two reads with the current SFPU body
+    # and pack, respectively. Each targets the opposite half of Dst.
+    li t3, 2048
+    sltu t3, a3, t3
+    bnez t3, .Lresidual_math
+    addi t4, a0, 256
+    addi t5, a1, 256
+    sw t4, 304(t0)
+    sw t5, 308(t0)
     bh_vector_unpack
-    bh_vector_wait_unpack
+.Lresidual_math:
     sub t4, a5, t6
     sub t5, a6, t6
     beqz a4, .Lresidual_repeat
@@ -213,17 +239,30 @@ bh_residual_local:
         bh_repeat_residual
     .endr
 .Lresidual_replayed:
+    bnez t3, .Lresidual_pack
+    .ttinsn 0xb2290001      # SETC16 context 1
+    bh_vector_unpack
+    .ttinsn 0xb2290000      # SETC16 context 0
+.Lresidual_pack:
     bh_vector_wait_math
     jr t5
     bh_epilogue_pack
 .Lresidual_packed:
-    bh_wait 8
+    bh_wait 10              # Both the pack and the next read must finish
     bh_epilogue_next
     addi a0, a0, 256
     addi a1, a1, 256
     addi a2, a2, 256
     addi a3, a3, -1024
-    bgtz a3, .Lresidual_page
+    xori a7, a7, 1
+    li t3, 1024
+    bge a3, t3, .Lresidual_page
+    bgtz a3, .Lresidual_count
+    .ttinsn 0xb2010000      # SETC16 reset math Dst offset
+    .ttinsn 0x54800001      # SETADCZW reset pack Dst Z
+    .ttinsn 0x54200004      # SETADCZW reset unpack Dst Z
+    sw zero, 52(t0)
+    sw zero, 228(t0)
     bh_vector_end_relu
     bh_cfg 84, 0x00400040
     bh_cfg 73, 3
@@ -241,7 +280,7 @@ bh_residual_local:
 bh_conv_epilogue:
     li t0, 0xffef0000
     li t1, 0xffe00000
-    bh_cfg 73, 0x13
+    bh_cfg 73, 0x33         # Context 0 broadcasts parameters, 1 streams sums
     bh_vector_setup
     bh_vector_negative_zero
     bh_cfg 56, 0x10000000   # Dst Y stride = 64 rows of FP32
@@ -249,7 +288,17 @@ bh_conv_epilogue:
     sw t3, 228(t0)          # Dst Z stride = nc floats
     srli t3, a5, 4
     sw t3, 260(t0)          # L1 Z stride in groups of 16 floats
-    bh_cfg 84, (68 * 16)
+    bh_cfg 84, 0x00400440   # Dst rows 64 and 0
+    slli t3, a2, 19
+    ori t3, t3, 16
+    sw t3, 344(t0)          # L1 Y strides 16 and 8*nc floats
+    srli a0, a0, 4
+    addi a0, a0, -1
+    sw a0, 308(t0)
+    sw a0, 276(t0)
+    slli t3, a2, 5
+    sw t3, 60(t0)           # L1 pack Z stride = 8*nc floats
+    .ttinsn 0xb2274020      # SETC16 PACR mode 2 resets Dst Y and advances L1 Z
     srli t3, a1, 4
     addi t3, t3, -1
     sw t3, 304(t0)
@@ -262,12 +311,12 @@ bh_conv_epilogue:
         j .Lparams
     .endr
 .Lparams:
+    andi t3, a2, 63
+    beqz t3, .Lwide
+    li t3, 32
+    beq a2, t3, .Lwide
     bh_epilogue_broadcast
-    bh_wait 2
-    bh_cfg 56, 0x00100000
-    sw zero, 228(t0)
-    bh_cfg 65, 0x00010010
-    bh_cfg 84, 0x00400040
+    .ttinsn 0xb2290001      # SETC16 use unpack context 1
     la t3, .Lsums
     sub t3, t3, t6
     jr t3
@@ -276,9 +325,6 @@ bh_conv_epilogue:
         j .Lsums
     .endr
 .Lsums:
-    srli a0, a0, 4
-    addi a0, a0, -1
-    slli a2, a2, 1          # strip stride in 16-byte units
     la t5, .Lpacked
     sub t5, t5, t6
     beqz a3, .Lplain
@@ -291,9 +337,7 @@ bh_conv_epilogue:
 .Lrecord:
     sub t4, t4, t6
 .Lstrip:
-    sw a0, 304(t0)
-    sw a0, 276(t0)
-    bh_vector_unpack
+    .ttinsn 0x42020081      # UNPACR directly to Dst and increment L1 Y
     bh_vector_wait_unpack
     jr a5
 
@@ -316,12 +360,108 @@ bh_conv_epilogue:
     bh_epilogue_body
     bh_epilogue_pack
 .Lpacked:
-    bh_wait 8
-    bh_epilogue_next
-    add a0, a0, a2
     addi a4, a4, -1
-    bnez a4, .Lstrip
+    beqz a4, .Lepilogue_done
+    .ttinsn 0xa2040008      # STALLWAIT unpack for pack
+    bh_epilogue_next
+    j .Lstrip
+# For 32, 64 or 128 channels a row repeats exactly every 128 words.
+# Place 128 words of each parameter above up to four strips of sums.
+# Use the same four SFPU groups for every width and every strip count.
+.Lwide:
+    bh_cfg 84, 0x00401040   # Dst sums at row 0, parameters at 256
+    slli t3, a2, 21
+    sw t3, 224(t0)          # Dst Y stride = 8*nc floats
+    slli t3, a2, 7
+    sw t3, 60(t0)           # Advance the output by four strips
+    .ttinsn 0xb21f0010      # SETC16 address mode 3 steps 16 Dst rows
+    .irp width, 32, 64, 128
+        .if \width != 128
+            li t3, \width
+            bne a2, t3, 1f
+        .endif
+        .rept 4
+            .rept (128 / \width - 1)
+                .ttinsn 0x42080081  # UNPACR duplicate, step Dst Z
+            .endr
+            .ttinsn 0x42088081      # UNPACR next parameter, step L1 and Dst Z
+        .endr
+        .ttinsn (0x5e200000 | ((8 * \width - 1) << 10))
+        j .Lwide_record
+1:
+    .endr
+.Lwide_record:
+    .ttinsn 0x54200005      # SETADCZW reset both Z counters
+    .ttinsn 0xb2290001      # SETC16 context 1
+    beqz a3, .Lwide_plain
+    bh_epilogue_rows_relu
+    la a5, .Lrows_relu_end
+    j .Lwide_block
+.Lwide_plain:
+    bh_epilogue_rows
+    la a5, .Lrows_end
+.Lwide_block:
+    li t3, 4
+    bgeu a4, t3, .Lwide_count
+    mv t3, a4
+.Lwide_count:
+    sub a4, a4, t3
+    slli t4, t3, 2
+    la t5, .Lwide_sums
+    sub t5, t5, t4
+    jr t5
+    .rept 4
+        .ttinsn 0x42220081  # UNPACR step L1 and Dst Y
+    .endr
+.Lwide_sums:
+    .ttinsn 0x51200008      # SETADCXY rewind Dst Y
+    bh_vector_wait_unpack
+    mul t3, a2, t3
+    srli t3, t3, 3          # One replay per 256 words per lane group
+    sub t4, a5, t3
+    slli t3, t3, 2
+    la t5, .Lwide_packed
+    sub t5, t5, t3
+    .irp offset, 0, 2, 4, 6
+        bh_epilogue_next
+        .ttinsn (0xb2010000 | \offset)
+        bh_epilogue_load_params
+        jalr t6, t4
+    .endr
+    bh_vector_wait_math
+    jr t5
+    .rept 16
+        bh_repeat_rows_relu
+    .endr
+.Lrows_relu_end:
+    jr t6
+    .rept 16
+        bh_repeat_rows
+    .endr
+.Lrows_end:
+    jr t6
+    .rept 48
+        .ttinsn 0x41008000
+    .endr
+    bh_epilogue_pack
+.Lwide_packed:
+    beqz a4, .Lepilogue_done
+    .ttinsn 0xa2040008      # STALLWAIT unpack for pack
+    j .Lwide_block
+.Lepilogue_done:
+    .ttinsn 0xb2010000      # SETC16 reset math Dst offset
+    bh_wait 8
+    .ttinsn 0x54800004      # SETADCZW reset pack L1 Z
+    .ttinsn 0xb2270020      # SETC16 restore PACR mode 2
+    sw zero, 60(t0)
+    .ttinsn 0xb2290000      # SETC16 restore unpack context 0
+    .ttinsn 0x51200002      # SETADCXY reset L1 Y
     bh_vector_end_relu
+    bh_cfg 56, 0x00100000
+    sw zero, 228(t0)
+    bh_cfg 65, 0x00010010
+    bh_cfg 84, 0x00400040
+    bh_cfg 86, 0x00100010
     bh_cfg 73, 3
     bh_vector_restore
     ret

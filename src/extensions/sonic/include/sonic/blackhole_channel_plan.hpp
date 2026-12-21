@@ -8,7 +8,7 @@
 
 namespace sonic::blackhole {
 
-constexpr unsigned relu_cost(unsigned count) { return 2 + 10 * (count / 64); }
+constexpr unsigned relu_cost(unsigned count) { return 2 + 6 * (count / 64); }
 
 // A residual is a pair of equally shaped tensors. Keep broadcast operands
 // for the channel matcher below. Only the sum disappears, so a shortcut
@@ -254,7 +254,7 @@ constexpr void residual_cost(auto& e, const auto& p, int i) {
     // setup once and charge no NoC copies for reading or writing L1.
     const Count groups = n / 64, per_round = a.workers * 16;
     const Count peak = groups / per_round * 16 + std::min<Count>(groups % per_round, 16);
-    e.scalar_ops = times(40 + 48 * round_up_div(peak, 16) + 20 * peak, a.workers);
+    e.scalar_ops = times(40 + 48 * round_up_div(peak, 16) + 16 * peak, a.workers);
     e.loop_cycles = 0;
     return;
   }

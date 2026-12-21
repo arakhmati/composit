@@ -43,7 +43,7 @@ def test_dense_residual_tails_and_alias(tmp_path):
     assert len(p["operations"]) == 2
     for op in p["operations"]:
         assert op["residual_relu"] and op["sfpu"] and op["fused_ops"] == 2
-        assert op["scalar_ops"] == 2 * 74 + 9 * 20
+        assert op["scalar_ops"] == 2 * 74 + 9 * 16
     assert p["estimated_cycles"] < separate.plan["performance"]["estimated_cycles"]
     assert len(separate.plan["performance"]["operations"]) == 4
     if os.getenv("TT_METAL_SIMULATOR"):
