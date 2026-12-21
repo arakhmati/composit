@@ -399,7 +399,7 @@ result = <em>run</em>(profile_path=<b>"shards.json"</b>)
 <div><div class="square"><i class="weight"></i></div>B · 16×16</div><span>→</span>
 <div><div class="square"><i class="acc"></i></div>C · 8×16</div>
 </div>
-<figcaption>The kernel stages tiles in local SRAM (L1). Tensix rounds matrix operands to TF32 and accumulates into FP32. K = 128 takes eight updates.</figcaption>
+<figcaption>The kernel stages tiles in local SRAM (L1). TTSim truncates matrix operands to TF32 and accumulates into FP32. K = 128 takes eight updates.</figcaption>
 </figure>
 <div class="panel pad">
 <h3>Count the work</h3>
@@ -418,6 +418,11 @@ result = <em>run</em>(profile_path=<b>"shards.json"</b>)
     .ttinsn <em>0x26004000</em>  # MVMUL
     .ttinsn <b>0x26c08000</b>  # MVMUL
 .endm</code></pre></div></div>
+</details>
+<details><summary>How does matrix fidelity change the result?</summary>
+<p>The matrix engine splits each significand into high and low parts. For <code>X @ W</code>, the first instruction multiplies both high parts. The next two add the high × low and low × high terms. The last adds low × low. Each phase contributes to the same FP32 accumulators.</p>
+<p>For a dot product of 64 equal pairs, take X = 1 + 1/128 and W = 1 + 1/32. The four contributions are 64, 2, 0.5 and 0.015625. Setting <code>fidelity_phases=3</code> in <code>mosaic.compile</code> gives 66.5 here. The default of four gives 66.515625.</p>
+<p class="note">Sonic accepts one to four phases. At three phases the example above issues 99,840 MVMULs for the same 33,280 tile MMAs. Stored tensors stay FP32. Fewer instructions may have little effect when data movement limits throughput.</p>
 </details>
 <details><summary>What happens to convolutions, softmax and other operations?</summary>
 <p><strong>Convolution.</strong> For a 512 × 512 image with 128 channels and a padded 3 × 3 filter with 128 outputs, each output pixel is a row of an implicit matrix. Its shape is [262,144, 1,152], multiplied by [1,152, 128]. The kernel keeps activations in NHWC order and can pack OHWI filters into 16-column panels. It builds the current patch slice in L1, then calls the tile kernel. That gives 18,874,368 MMA updates. For a 14-pixel row, a strip of eight pixels can cross a row boundary. Sonic updates two slots in the same ten-pixel window so all three horizontal taps get the correct neighbors.</p>

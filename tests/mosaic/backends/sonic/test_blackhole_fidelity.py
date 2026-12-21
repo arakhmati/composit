@@ -129,3 +129,19 @@ def test_interleaved_fidelity(tmp_path, phases):
         max_cycles=100_000,
     )
     np.testing.assert_array_equal(np.frombuffer(result, dtype="<f4"), expected, strict=True)
+
+
+@simulator
+def test_fidelity_input_bits(tmp_path):
+    # The unpackers truncate 13 FP32 fraction bits. SrcB uses all ten
+    # remaining bits, while SrcA's two five-bit slices include the hidden
+    # leading one. Its last fraction bit never reaches the multiplier.
+    values = np.array([1, 1 + 1 / 1024, 1 + 7 / 4096, 1 + 2 / 1024], dtype=np.float32)
+    left = np.repeat(values[:, None], 16, axis=1)
+    right = np.ascontiguousarray(left.T)
+    run = mosaic.compile(
+        cnp.asarray(left) @ cnp.asarray(right), output_path=tmp_path, backend="sonic", target="blackhole"
+    )
+    lhs = np.array([1, 1 + 1 / 1024, 1 + 1 / 1024, 1 + 2 / 1024], dtype=np.float32)
+    rhs = np.array([1, 1, 1, 1 + 2 / 1024], dtype=np.float32)
+    np.testing.assert_array_equal(run(), 16 * np.outer(lhs, rhs), strict=True)

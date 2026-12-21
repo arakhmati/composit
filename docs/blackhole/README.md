@@ -118,7 +118,7 @@ score per row.
    table as the CPU backend. The supported operations include batched matrix
    products, embeddings, broadcasts, activations, sum, mean, max, reshape,
    transpose, convolution, pooling and interpolation. Floating-point
-   tensors use FP32. Tensix rounds matrix inputs to TF32 and accumulates
+   tensors use FP32. TTSim truncates matrix inputs to TF32 and accumulates
    into FP32. Sonic bounds-checks int64 embedding IDs and uploads them
    as 32-bit words.
    Unsupported graphs fail compilation without a CPU fallback.
@@ -168,8 +168,12 @@ One Tensix matrix unit accumulates an 8×16 by 16×16 tile into 128 FP32
 values. Each `MVMUL` contributes one part of all 2,048 products.
 The [matrix unit](https://github.com/tenstorrent/tt-isa-documentation/blob/83f27dc43260e51753bfe8e69b7e61997218fe3c/TensixTile/TensixCoprocessor/MatrixUnit.md)
 splits each significand into high and low parts. Sonic puts the left
-operand in SrcB and the right operand in SrcA. Selecting a row below
-includes every row above it.
+operand in SrcB and the right operand in SrcA. For normalized inputs,
+the [source registers](https://github.com/tenstorrent/tt-isa-documentation/blob/83f27dc43260e51753bfe8e69b7e61997218fe3c/TensixTile/TensixCoprocessor/SrcASrcB.md)
+supply seven high bits and four low bits on the left, five high bits and
+five low bits on the right. Each high part includes the leading one.
+The last TF32 fraction bit on the right never enters the multiplier.
+Selecting a row below includes every row above it.
 
 | Phases | Additional product | Sum for 64 identical terms |
 | ---: | --- | ---: |

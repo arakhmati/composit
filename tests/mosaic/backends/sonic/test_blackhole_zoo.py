@@ -149,6 +149,6 @@ def test_blackhole_model_zoo_inference(tmp_path, monkeypatch, name, autotune):
     assert run.plan["methods"].count("flash_attention") == {"bert": 2, "qa": 2, "resnet50": 0, "vae": 1}[name]
     actual = run()
     assert actual.shape == expected.shape and actual.dtype == expected.dtype
-    # Tensix rounds FP32 inputs to TF32 at every convolution and projection.
+    # TTSim truncates FP32 inputs to TF32 at every convolution and projection.
     relative_error = np.linalg.norm(actual - expected) / np.linalg.norm(expected)
     assert relative_error < (0.02 if name == "vae" else 0.003), relative_error
