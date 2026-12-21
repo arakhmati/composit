@@ -23,7 +23,8 @@ struct alignas(64) ConvStream : StreamLayout {
     unsigned defer_stores, cut_strips, channel_teams;  // Zero cut_strips selects a rectangular partition.
     unsigned retain_words, consume_words;
     Image::Divisors divisors{oh, ow, kw * channels};
-    unsigned input_pitch = StreamLayout::input_pitch(block_rows, channels, kh, kw);
+    bool shift = shift_window(channel_teams, channels, kh, kw, sh, sw, ph, pw);
+    unsigned input_pitch = shift ? channels : StreamLayout::input_pitch(block_rows, channels, kh, kw);
   };
   const Geometry* shape;
   unsigned index, workers, reciprocal;
@@ -48,7 +49,8 @@ struct alignas(64) ConvStream : StreamLayout {
   Signal issued, finished[4];
 
   struct alignas(64) Operands {
-    float lhs[lhs_words], rhs[columns * depth];
+    float words[lhs_words + columns * depth];
+    float* rhs() { return words + lhs_words; }
   } inputs[2];
   alignas(64) float sums[output_tiles * 128];
   alignas(64) float norm[2][columns * 4];
@@ -140,6 +142,42 @@ struct alignas(64) ConvStream : StreamLayout {
     }
   };
 
+  // Keep three successive horizontal taps in one bank. After TRISC0
+  // releases the previous tap, NCRISC only has to repair row ends.
+  float* activation(unsigned group) {
+    if (shape->shift) return inputs[(group / 3) & 1].words + (group % 3) * shape->channels;
+    return inputs[group & 1].words;
+  }
+
+  // A team owns at most 128 channels. Keep its four vectors clear of
+  // the halo that extends into the otherwise idle RHS slots.
+  float* parameters() { return shape->shift ? norm[0] : inputs[0].rhs(); }
+
+  template <unsigned Channels>
+  static void shift_rows(Port& port, float* dest, const Geometry& s, unsigned pixel, unsigned count, unsigned tap) {
+    const unsigned dy = tap / 3, dx = tap % 3;
+    while (count) {
+      const auto row = s.divisors.quotient(pixel, s.w, s.divisors.columns);
+      const auto x = pixel - row * s.w;
+      const auto y = row - s.divisors.quotient(row, s.h, s.divisors.rows) * s.h;
+      const auto n = Image::smaller(count, s.w - x);
+      // The left tap initializes each run, with zeroes on the left
+      // edge. The center and right taps shift the base one pixel each,
+      // preserving n-1 valid slots even across image and strip cuts.
+      const unsigned first = dx ? n - 1 : x == 0;
+      if (y + dy - 1 >= s.h || x + n + dx > s.w + 1) {
+        Image::zero_aligned(dest + first * Channels, (n - first) * Channels);
+      } else {
+        const unsigned source = pixel + dy * s.w - s.w + dx - 1 + first;
+        if (first < n) port.read(s.input + source * Channels * 4, dest + first * Channels, (n - first) * Channels * 4);
+      }
+      if (!dx && !x) Image::zero_aligned(dest, Channels);
+      pixel += n;
+      dest += n * Channels;
+      count -= n;
+    }
+  }
+
   void gather() {
     const auto& s = *shape;
     if (s.consume_words) return;
@@ -151,11 +189,15 @@ struct alignas(64) ConvStream : StreamLayout {
     blocks([&](unsigned row, unsigned, unsigned nr, unsigned) {
       if (pitch == k && previous.reuse(row, nr)) return;
       for (unsigned start = 0; start < k; start += pitch) {
-        if (seq >= 2) released.wait(seq - 1);
+        if (s.shift && seq % 3) released.wait(seq);
+        else if (seq >= 2) released.wait(seq - 1);
         port.select(lhs_id(seq));
-        auto* lhs = inputs[seq & 1].lhs;
+        auto* lhs = activation(seq);
         const unsigned count = Image::smaller(pitch, k - start);
-        if (Image::pointwise(s.kh, s.kw, s.sh, s.sw, s.ph, s.pw)) {
+        if (s.shift) {
+          if (s.channels == 128) shift_rows<128>(port, lhs, s, row, nr, start / 128);
+          else shift_rows<256>(port, lhs, s, row, nr, start / 256);
+        } else if (Image::pointwise(s.kh, s.kw, s.sh, s.sw, s.ph, s.pw)) {
           Image::load_rows(port, lhs, s.input, s.h, s.w, s.channels, s.oh, s.ow,
                            s.kh, s.kw, s.sh, s.sw, s.ph, s.pw, row, nr, start, count, pitch, s.divisors);
         } else {
@@ -211,11 +253,11 @@ struct alignas(64) ConvStream : StreamLayout {
             filters.wait(seq + 1);
             Port::wait(rhs_id(seq));
           }
-          const float* filter = local ? local + (col - first_col) * k + start * 16 : inputs[seq & 1].rhs;
+          const float* filter = local ? local + (col - first_col) * k + start * 16 : inputs[seq & 1].rhs();
           // A retained row spans the complete pointwise reduction and
           // never uses an activation signal or a gather transaction.
           const float* lhs = s.consume_words ? sums + (output_tiles * 128 - s.consume_words) + (row - first_row) * k
-                                             : inputs[group & 1].lhs + offset;
+                                             : activation(group) + offset;
           bh_split_unpack(lhs, filter, tiles, s.input_pitch, nc, local ? k : depth, strips);
           if (!local) consumed.publish(++seq);
           offset += depth;
@@ -236,7 +278,7 @@ struct alignas(64) ConvStream : StreamLayout {
       if constexpr (Pipe == 0) {
         computed.wait(block);
         packed.wait(block);
-        const float* params = local ? inputs[0].rhs + (col - first_col) : norm[(block - 1) & 1];
+        const float* params = local ? parameters() + (col - first_col) : norm[(block - 1) & 1];
         bh_conv_epilogue(result, params, nc, s.relu, strips, local ? team_channels : nc);
         normalized.publish(block);
       } else {
@@ -305,10 +347,9 @@ struct alignas(64) ConvStream : StreamLayout {
     stored.value = 0;
     Port port(*this, 0);
     if (local) {
-      // A replicated filter frees both RHS slots. Its K >= 16 and
-      // K * oc <= 65536 guarantee room for four complete vectors.
+      // With a replicated filter, stage the normalization vectors once.
       port.select(rhs_id(0));
-      ConvEpilogue{inputs[0].rhs}.load(port, job.mean, job.inverse, job.gain, job.bias, first_col, team_channels);
+      ConvEpilogue{parameters()}.load(port, job.mean, job.inverse, job.gain, job.bias, first_col, team_channels);
       Port::wait(rhs_id(0));
     }
     const unsigned epoch = issued.value + 1;
@@ -351,7 +392,7 @@ struct alignas(64) ConvStream : StreamLayout {
           // reads as well. At most eight panels touch three pages each.
           if (start == 0)
             ConvEpilogue{norm[block & 1]}.load(port, job.mean, job.inverse, job.gain, job.bias, col, nc);
-          auto* rhs = inputs[seq & 1].rhs;
+          auto* rhs = inputs[seq & 1].rhs();
           const unsigned count = Image::smaller(depth, k - start);
           for (unsigned j = 0; j < nc; j += 16)
             port.read(job.weight + ((col + j) * k + start * 16) * 4, rhs + j * depth, count * 64);

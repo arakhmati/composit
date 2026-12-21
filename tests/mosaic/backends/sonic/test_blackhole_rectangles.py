@@ -47,13 +47,14 @@ def test_rectangular_worker_bands(tmp_path):
     not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),
     reason="requires the RISC-V C++26 cross-compiler",
 )
-def test_filter_teams_replace_local_window(tmp_path):
-    # A normalized 3x3 window can either cache the input patch or split
-    # its 576 KiB of weights into four resident 32-channel shards.
-    channels = 128
-    data = cnp.asarray(np.ones((8, 28, 28, channels), dtype=np.float32))
-    weights = cnp.asarray(np.ones((channels, 3, 3, channels), dtype=np.float32))
-    product = cnp.nn.convolution(data, weights, padding=(1, 1), channels_last=True)
+@pytest.mark.parametrize("channels, width, teams", [(128, 28, 4), (256, 14, 8)])
+def test_filter_teams_replace_local_window(tmp_path, channels, width, teams):
+    # The streamed 3x3 window shifts across row and image boundaries.
+    # Nonuniform pixels and filters catch stale halo data at either edge.
+    rng = np.random.default_rng(491)
+    data = rng.integers(-1, 2, size=(8, width, width, channels)).astype(np.float32)
+    weights = rng.integers(-1, 2, size=(channels, 3, 3, channels)).astype(np.float32)
+    product = cnp.nn.convolution(cnp.asarray(data), cnp.asarray(weights), padding=(1, 1), channels_last=True)
 
     def fill(value):
         return cnp.asarray(np.full(channels, value, dtype=np.float32))
@@ -61,12 +62,14 @@ def test_filter_teams_replace_local_window(tmp_path):
     result = cnp.nn.relu(batch_norm(product, fill(0), fill(1 - 1e-5), fill(1), fill(0)))
     run = mosaic.compile(result + fill(1), output_path=tmp_path, backend="sonic", target="galaxy", autotune=True)
     (op,) = (o for o in run.plan["performance"]["operations"] if o.get("conv_norm"))
-    assert op["channel_teams"] == 4
+    assert op["channel_teams"] == teams
     assert op["filter_replica_bytes"] == 32 * 9 * channels * 4
+    assert op["shift_window"] and op["activation_pitch"] == channels
     assert op["patch_cache_bytes"] == 0
-    assert op["mma"] == 784 * 8 * 72
+    assert op["mma"] == width * width * channels * channels * 9 // 256
     if os.getenv("COMPOSIT_BLACKHOLE_X32_SIMULATOR"):
-        counts = np.full(28, 3, dtype=np.float32)
-        counts[[0, -1]] = 2
-        expected = np.outer(counts, counts) * channels + 1
-        np.testing.assert_array_equal(run(), np.broadcast_to(expected[None, :, :, None], result.shape))
+        padded = np.pad(data, ((0, 0), (1, 1), (1, 1), (0, 0)))
+        blocks = np.lib.stride_tricks.sliding_window_view(padded, (3, 3), axis=(1, 2))
+        flat = blocks.transpose(0, 1, 2, 4, 5, 3).reshape(8, width, width, -1)
+        expected = np.maximum(flat @ weights.reshape(channels, -1).T, 0) + 1
+        np.testing.assert_array_equal(run(), expected)

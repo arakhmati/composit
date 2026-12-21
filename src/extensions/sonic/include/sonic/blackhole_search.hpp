@@ -376,7 +376,11 @@ struct Search {
       if (a.stream) {
         const auto& image = plan.kernel(i);
         const auto block = blocking::block(a.blocking, true);
-        const auto pitch = StreamLayout::input_pitch(block.rows, plan.width(a.args[0]), image.kh, image.kw);
+        const auto channels = plan.width(a.args[0]);
+        const auto shift = StreamLayout::shift_window(a.channel_teams, channels, image.kh, image.kw,
+                                                       image.sh, image.sw, image.ph, image.pw);
+        const auto pitch = shift ? channels : StreamLayout::input_pitch(block.rows, channels, image.kh, image.kw);
+        if (shift) out << ",\"shift_window\":true";
         out << ",\"riscv_cores_per_worker\":5,\"buffer_slots\":2,\"activation_pitch\":" << pitch;
         out << ",\"noc_transaction_ids\":{\"activation\":[" << StreamLayout::lhs_id(0) << "," << StreamLayout::lhs_id(1)
             << "],\"filter\":[" << StreamLayout::rhs_id(0) << "," << StreamLayout::rhs_id(1)

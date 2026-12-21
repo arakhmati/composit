@@ -294,7 +294,10 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     for (int input : a.args)
       if (input < 0 || p.actions[input].address < p.local) e.stream = false;
   }
-  const auto group = e.stream ? StreamLayout::input_pitch(geometry.rows, p.width(a.args[0]), op.kh, op.kw) : 0;
+  const bool shift = e.stream && StreamLayout::shift_window(teams, p.width(a.args[0]), op.kh, op.kw,
+                                                            op.sh, op.sw, op.ph, op.pw);
+  const auto group = !e.stream ? 0 : shift ? p.width(a.args[0])
+                                            : StreamLayout::input_pitch(geometry.rows, p.width(a.args[0]), op.kh, op.kw);
   const bool reuse = e.stream && group == k && reads.input_rows;
   if (reuse) lhs = times(reads.input_rows, k * 4);
   const bool rgb = image && row_input && k == 147 && op.kh == 7 && op.kw == 7 && op.sh == 2 && op.sw == 2 &&
@@ -324,6 +327,17 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
     }
     // ZEROACC, pack address, PACR pair, completion wait and loop control.
     zeroes = times(e.padding_tiles, 20);
+  } else if (shift) {
+    // Center pixels are read once per valid kernel row. Each new
+    // block may add a horizontal halo at both ends. Border pixels
+    // and missing kernel rows are produced by scalar stores.
+    const Count height = op.dim(1), width = op.dim(2);
+    const Count valid = valid_taps(height, height, 3, 1, 1);
+    const Count visits = times(rows, teams);
+    const Count centers = times(visits, valid) / height;
+    const Count halo = round_up_div(times(reads.blocks * 2, valid), height);
+    lhs = times(plus(centers, halo), group * 4);
+    zeroes = times(times(visits, 3) - centers + 2 * centers / width, group);
   } else if (image && (op.ph || op.pw)) {
     // ImageBlock::gather synthesizes padding locally. Apply the mean
     // valid tap fraction to reads, preserving all packing work and MMAs.
@@ -478,6 +492,16 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
       }
       // Deferred writes follow a grid barrier and cannot overlap
       // the earlier loads or matrix work.
+      if (shift) {
+        // The matrix and pack harts overlap the controller's row
+        // repairs. Charge the row starts, activation page commands
+        // and result drain beyond the compute and NoC floors.
+        const auto bands = round_up_div(reads.blocks, workers);
+        const auto runs = plus(bands, round_up_div(gathers * 8, op.dim(2)));
+        const auto requests = plus(times(runs, groups), round_up_div(lhs, workers * p.stripe));
+        e.loop_cycles = plus(4000, plus(times(requests, 64), e.defer_stores ? output : 0));
+        return;
+      }
       const auto longest = e.defer_stores ? plus(std::max(input, math), output)
                                           : std::max({input, math, output});
       const auto extra = plus(plus(input, math), output) - longest;
@@ -563,13 +587,19 @@ constexpr unsigned try_channel_teams(Estimate& winner, const Estimate& initial, 
   // Below this issue volume a fresh per-team replica costs more
   // than the few filter panels it would replace.
   if (!sustained_stream(winner.mma, workers) || !p.actions[a.args[1]].preload || workers % 10 || workers != initial.grid ||
-      k % 16 || k > 2048 || n >= 4096 || p.volumes[a.args[1]] != Count(k) * n) return 0;
+      k % 16 || k > 2304 || n >= 4096 || p.volumes[a.args[1]] != Count(k) * n) return 0;
+  // A 32-channel, 3x3x256 filter occupies 288 KiB. It has exactly
+  // two 16-column panels, so even the second panel fits the eight-bit
+  // unpacker stride (K/16 + 7). Reserve only if the full shard fits.
+  const bool wide = k > 2048;
+  if (wide && blocking::patch_width(p, i, true) != 256) return 0;
+  const unsigned limit = (wide ? 288 : 256) * 1024;
   unsigned trials = 0;
   // A single 16-column tile offers no reuse of input rows across
   // columns. Require enough spatial strips to amortize replication.
   for (unsigned width : {128u, 64u, 32u}) {
     const unsigned teams = n / width, bytes = k * width * 4;
-    if (teams < 2 || teams > workers / 2 || n % width || bytes > 256 * 1024 ||
+    if (teams < 2 || teams > workers / 2 || n % width || bytes > limit ||
         p.sram_bytes + bytes > p.capacity || work.strips < 4 * round_up_div(workers, teams)) continue;
     const unsigned small = workers / teams, large_teams = workers % teams;
     const auto peak_rows = round_up_div(work.strips, small);

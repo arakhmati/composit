@@ -41,6 +41,16 @@ struct StreamLayout {
     return block_rows * segments * 2 < 256;
   }
 
+  // One horizontal tap per activation group. With a resident filter
+  // each activation bank can borrow the following RHS slot for two
+  // halo pixels. Channel rows must end on a reduction boundary.
+  static constexpr bool shift_window(unsigned teams, unsigned channels, unsigned kh, unsigned kw,
+                                     unsigned sh, unsigned sw, unsigned ph, unsigned pw) {
+    return teams > 1 && (channels == 128 || channels == 256) &&
+           kh == 3 && kw == 3 && sh == 1 && sw == 1 && ph == 1 && pw == 1;
+  }
+  static_assert((rows + 2) * 256 <= lhs_words + columns * depth);
+
   // Transfer a group of K slices together. Groups end on a reduction
   // boundary, except when one group covers the entire kernel.
   static constexpr unsigned input_pitch(unsigned block_rows, unsigned channels, unsigned kh, unsigned kw) {
