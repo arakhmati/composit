@@ -21,7 +21,7 @@ struct GraphIO : DeviceIO {
 
   // Each core owns every core_count-th stripe. The read destination is
   // already its final local address, so prefetch needs no extra copies.
-  [[gnu::noinline]] void preload(unsigned addr, unsigned src, unsigned bytes, bool dual_port = false) {
+  [[gnu::noinline]] void preload(unsigned addr, unsigned src, unsigned bytes, bool dual_port = false, unsigned id = 0) {
     const unsigned first = addr - sram_base;
     const unsigned first_page = first / sram_stripe;
     // Find the first page owned by this worker at or after first_page.
@@ -36,6 +36,7 @@ struct GraphIO : DeviceIO {
     if (direct) {
       asm volatile("" ::: "memory");
       noc[5] = noc[0x148 / 4] & 0xfff;
+      noc[6] = id << 10;
       noc[7] = 0x2090;
     }
     const unsigned step = core_count * sram_stripe;
@@ -58,16 +59,21 @@ struct GraphIO : DeviceIO {
         noc[8] = n;
         noc[16] = 1;
         while (noc[16]) {}
-        // Keep the eight-bit outstanding counter below wraparound.
-        if (++pending == 128) {
-          while (noc[0x240 / 4] & 255) {}
+        // Tagged groups are bounded across all arguments by prefetch_plan.
+        if (!id && ++pending == 128) {
+          wait_preload(id);
           pending = 0;
         }
       });
     }
-    if (pending) {
-      while (noc[0x240 / 4] & 255) {}
-    }
+    if (id) noc[6] = 0;
+    else if (pending) wait_preload(0);
+    asm volatile("" ::: "memory");
+  }
+
+  static void wait_preload(unsigned id) {
+    auto* const noc = reinterpret_cast<volatile unsigned*>(0xffb20000);
+    while (noc[0x240 / 4 + id] & 255) {}
     asm volatile("" ::: "memory");
   }
 

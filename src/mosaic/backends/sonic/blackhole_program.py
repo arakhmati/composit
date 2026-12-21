@@ -76,7 +76,7 @@ using Base = sonic::blackhole::Graph<model, {chips}, {int(reuse)}, {limit}ULL>;
 struct Graph : Base {{ using Base::Base; }};
 using Search = sonic::blackhole::Search<Graph, {cpp_rates(performance_model, fidelity_phases)},
                                         {int(autotune)}, {rejected}u>;
-constexpr auto& plan = Search::best.plan;
+constexpr auto& plan = Search::scheduled;
 }}
 extern "C" unsigned sonic_next_search() {{ return Search::next_search(); }}
 extern "C" const char* sonic_performance() {{

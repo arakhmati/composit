@@ -26,7 +26,8 @@ struct Action {
   int convolution{-1};  // Execute at the channel consumer, after all its parameters exist.
   unsigned value_workers{};  // Cooperating V workers per eight Flash queries.
   unsigned groups{};  // Nonzero for spatial GroupNorm, before the affine transform.
-  int load_before{-1};
+  int load_before{-1}, prefetch_at{-1};
+  unsigned prefetch_id{};  // Zero keeps the blocking transfer at first use.
   unsigned blocking{};  // Index into the product kernel block shapes.
   bool packed_rhs{}, row_input{}, broadcast_lhs{}, stream{};
   bool defer_stores{};

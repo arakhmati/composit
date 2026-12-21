@@ -2,6 +2,7 @@
 
 #include "blackhole_estimate.hpp"
 #include "blackhole_report.hpp"
+#include "blackhole_prefetch.hpp"
 
 namespace sonic::blackhole {
 
@@ -292,6 +293,8 @@ struct Search {
     return winner;
   }();
 
+  static constexpr auto scheduled = prefetch_plan(best.plan);
+
   static consteval unsigned next_search() {
     for (const auto* c : options)
       if (c && c != &best && feasible(*c)) return Rejected | bit(best);
@@ -342,9 +345,21 @@ struct Search {
           << ",\"payload_bytes\":" << link.payload_bytes << ",\"wire_bytes\":" << link.wire_bytes
           << ",\"commands\":" << link.commands << ",\"acknowledgments\":" << link.acknowledgments << "}";
     }
+    out << "],\"prefetches\":[";
+    comma = false;
+    const auto& plan = scheduled;
+    for (int i = 0; i < Plan::size; ++i) {
+      const auto& a = plan.actions[i];
+      if (!a.prefetch_id) continue;
+      if (comma) out << ",";
+      comma = true;
+      out << "{\"input\":" << i << ",\"issue_before\":" << a.prefetch_at
+          << ",\"consume_at\":" << a.load_before << ",\"transaction_id\":" << a.prefetch_id
+          << ",\"bytes\":" << plan.volumes[i] * 4 << ",\"sram_offset\":" << a.address - plan.local
+          << ",\"original_offset\":" << best.plan.actions[i].address - plan.local << "}";
+    }
     out << "],\"operations\":[";
     comma = false;
-    const auto& plan = best.plan;
     for (int i = 0; i < Plan::size; ++i) {
       if (plan.skip[i]) continue;
       if (comma) out << ",";

@@ -491,14 +491,20 @@ class Emitter {
       const bool receive = stage && crossing(stage - 1, false);
       auto preload = [&](int op) {
         bool loaded = false;
+        unsigned wait_id = 0;
         for (int i = 0; i < Plan.size; ++i) {
           const auto& a = actions[i];
-          if (!a.preload || a.load_before != op || !(a.readers & (1u << stage))) continue;
-          code << "io.preload(" << a.address << "u," << a.preload - 1 << "u," << Plan.volumes[i] * 4
-               << (Plan.packed_input[i] ? ",true" : "") << ");\n";
-          loaded = true;
+          if (!a.preload || !(a.readers & (1u << stage))) continue;
+          if (a.load_before == op && a.prefetch_id) wait_id = a.prefetch_id;
+          if ((a.prefetch_id ? a.prefetch_at : a.load_before) != op) continue;
+          code << "io.preload(" << a.address << "u," << a.preload - 1 << "u," << Plan.volumes[i] * 4;
+          if (a.prefetch_id) code << (Plan.packed_input[i] ? ",true," : ",false,") << a.prefetch_id;
+          else if (Plan.packed_input[i]) code << ",true";
+          code << ");\n";
+          loaded |= !a.prefetch_id;
         }
-        return loaded;
+        if (wait_id) code << "io.wait_preload(" << wait_id << ");\n";
+        return loaded || wait_id;
       };
       bool pending = (!Plan.collective && preload(-1)) || receive;
       bool running = false;

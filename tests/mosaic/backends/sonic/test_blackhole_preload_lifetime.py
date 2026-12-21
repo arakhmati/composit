@@ -54,7 +54,7 @@ def test_preloads_survive_repeated_consteval_placement():
     # GCC 14 can zero an implicit reuse_from sentinel on the second
     # evaluation. A preload must never alias the output of its own step.
     source = """
-#include <sonic/blackhole_graph.hpp>
+#include <sonic/blackhole_prefetch.hpp>
 using namespace sonic::blackhole;
 constexpr Node nodes[] = {
     {Op::Input, {}, {16, 16}, {}, -1},
@@ -80,6 +80,13 @@ constexpr bool separate(const Plan& p) {
 }
 static_assert(separate(first));
 static_assert(separate(second));
+constexpr auto early = prefetch_plan(second);
+static_assert(early.sram_bytes == second.sram_bytes);
+static_assert(early.actions[2].prefetch_at == 4);
+static_assert(early.actions[2].load_before == 5 && early.actions[2].prefetch_id >= 8);
+// The last weight cannot coexist with the second operation's input.
+static_assert(!early.actions[3].prefetch_id);
+static_assert(separate(early));
 """
     subprocess.run(
         [os.environ.get("CXX", "g++"), "-std=c++26", "-I", INCLUDE_DIR, "-x", "c++", "-fsyntax-only", "-"],
