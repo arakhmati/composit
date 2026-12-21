@@ -88,8 +88,11 @@ bh_split_unpack:
     bh_record_unpack
     bh_record_end
     bh_mop_config
-    li t3, 0x54600005        # SETADCZW reset both operands' L1 and Src Z
+    # End every K iteration with the final LHS strip and counter reset.
+    li t3, 0x04028080        # Publish SrcB [10,18)
     sw t3, 12(t2)
+    li t3, 0x54600005        # SETADCZW reset both operands' L1 and Src Z
+    sw t3, 16(t2)
 .Lunpack_group:
     bh_group a4
     # Interleave the two unpackers at a ratio of eight or sixteen
@@ -102,7 +105,7 @@ bh_split_unpack:
     li t3, 0x02000000
     sw t3, 8(t2)
     sw t3, 24(t2)
-    li t3, 0x04024090        # Final RHS and LHS strip [9,18)
+    li t3, 0x04024010        # Publish SrcA [9,10)
     sw t3, 28(t2)
     sw t3, 32(t2)
     li t3, 0x04000090        # Load each RHS alongside eight LHS rows
@@ -115,14 +118,29 @@ bh_split_unpack:
 .Lseparate:
     li t3, 0x04004080        # One LHS strip [1,9)
     sw t3, 20(t2)
-    sw a6, 4(t2)             # Tail geometry: RHS panels, then LHS strips
+    sw a6, 4(t2)             # One inner iteration per strip
     li t3, 0x02000000
     sw t3, 24(t2)
-    li t3, 0x04028080        # Final LHS strip [10,18)
-    sw t3, 28(t2)
-    sw t3, 32(t2)
+    # Keep the first RHS in the prologue. Overlap any final RHS
+    # with up to 15 LHS rows to hide its 16-beat transfer.
     bh_mop_suffix 22, t6     # RHS REPLAY [22-group,22)
+    li t4, 0x02000000        # Nothing extra before the last strip
+    addi t5, t6, -1
+    beqz t5, .Ltail
+    addi t3, t3, -16         # Omit one word from the prologue
+    sltiu t5, a6, 3
+    bnez t5, .Lshort_tail
+    # Append a strip straddling the two interleaved sequences.
+    addi t5, a6, -1
+    sw t5, 4(t2)
+    li t4, 0x04020090        # One LHS, final RHS, seven LHS [8,17)
+    j .Ltail
+.Lshort_tail:
+    li t4, 0x04024010        # Publish SrcA [9,10)
+.Ltail:
     sw t3, 8(t2)
+    sw t4, 28(t2)
+    sw t4, 32(t2)
 .Lrun_unpack:
     bh_run_mop
     bh_reset_unpack_y
