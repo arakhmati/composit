@@ -203,7 +203,12 @@ struct Candidate {
         // across teams and gathering their activations asynchronously.
         const bool cached = a.convolution >= 0 && a.row_input && a.workers == grid &&
                             plan.stages == 1 && blocking::patch_channels(plan, i, a.blocking, true);
-        if ((winner.stream || cached) && !winner.replica_bytes)
+        // A filter that fits in full can still be cheaper to partition.
+        // One depth panel then feeds every output of a channel team.
+        const auto& work = choices.teams[0].work;
+        const bool panel = winner.stream && work.k == StreamLayout::depth &&
+                           work.n >= 2 * StreamLayout::columns && work.n % StreamLayout::columns == 0;
+        if (((winner.stream || cached) && !winner.replica_bytes) || panel)
           trials += try_channel_teams(winner, initial, plan, i, choices.teams[0].work, t, rates);
         winner.alternatives = trials;
       }

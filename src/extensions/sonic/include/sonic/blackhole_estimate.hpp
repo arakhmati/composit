@@ -556,8 +556,12 @@ constexpr void product_cost(Estimate& e, const auto& p, int i, const ProductWork
       // page (two for a split request), not a scalar copy of every
       // word. NoC service and filter replication are priced separately.
       const bool pages = dense && teams > 1 && group < k && group * sizeof(float) == p.stripe && k % group == 0;
-      const auto commands = pages && p.actions[a.args[0]].address % p.stripe ? times(loads, 2) : loads;
-      const auto input = plus(pages ? 0 : transfer, a.consume_words ? 0 : times(commands, address_cost));
+      // A full contiguous depth panel also needs only one read per
+      // 8x128 page, plus at most one boundary fragment per block.
+      const bool panel = dense && teams > 1 && k == StreamLayout::depth;
+      const auto commands = panel ? plus(gathers, loads)
+                                  : pages && p.actions[a.args[0]].address % p.stripe ? times(loads, 2) : loads;
+      const auto input = plus(pages || panel ? 0 : transfer, a.consume_words ? 0 : times(commands, address_cost));
       // Stream setup and normalization counts already include issue
       // costs. The serial panel kernel's packing loop is absent.
       const auto math = plus(split.cycles, words);
@@ -686,6 +690,10 @@ constexpr unsigned try_channel_teams(Estimate& winner, const Estimate& initial, 
     if (wide && !shift) continue;
     const unsigned limit = (shift ? 288 : 256) * 1024;
     const unsigned teams = n / width, bytes = k * width * 4;
+    // When even a full replica fits, require lower total filter plus
+    // activation traffic before trying additional spatial readers.
+    if (k == StreamLayout::depth && Count(k) * n * sizeof(float) <= 256 * 1024 &&
+        (width != StreamLayout::columns || Count(work.rows) * teams >= Count(n) * workers)) continue;
     if (teams < 2 || teams > workers / 2 || n % width || work.strips < 4 * round_up_div(workers, teams)) continue;
     const bool staged = wide && StreamLayout::staged_filter(channels, op.sw, width);
     if (!staged && (bytes > limit || p.sram_bytes + bytes > p.capacity)) continue;
