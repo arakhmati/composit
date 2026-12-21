@@ -1,5 +1,6 @@
 #pragma once
 
+#include "blackhole_bfp_order.hpp"
 #include "blackhole_estimate.hpp"
 #include "blackhole_prefetch.hpp"
 
@@ -57,6 +58,37 @@ consteval void batch_cost(Plan& plan, Estimate* operations, Rates rates) {
       if (n > 1) copy.accumulate(copy);
     }
   }
+
+#ifdef SONIC_BFP8_FOLDED
+  // Logical tiles share a replica and split their combined spatial
+  // extent. Recompute the actual busiest worker for this partition.
+  const unsigned group = folded_tiles_per_pass(tiles), passes = tiles / group;
+  for (int i = 0; i < Plan::size; ++i) {
+    const auto& a = plan.actions[i];
+    if (!a.stream) continue;
+    const auto& kernel = plan.kernel(i);
+    const unsigned width = plan.width(i) / a.channel_teams;
+    const auto waves = folded_waves(kernel.dim(0) * group, kernel.kh, kernel.sh,
+                                     plan.width(a.args[0]), width, a.channel_teams);
+    const unsigned rows = plan.volumes[i] / plan.width(i) * group / waves;
+    const unsigned workers = a.workers / a.channel_teams;
+    const unsigned channels = plan.width(a.args[0]);
+    const auto step = folded_strip_step(rows, kernel.kh, kernel.sh, channels, workers);
+    const auto strips = round_up_div(rows / (8 * step), workers) * step;
+    auto& op = operations[i];
+    const Count saved = Count(tiles - passes) * a.replica_bytes * a.workers;
+    op.local_bytes -= saved;
+    op.noc_bytes -= saved;
+    const Count barriers = Count(waves - 1) * passes * firmware::barrier_events(a.workers);
+    op.sync_events += barriers;
+    op.sync_cycles += barriers * rates.sync_cycles;
+    op.max_mma_per_core = strips * (width / 16) * (channels / 16) * kernel.kh * kernel.kw * passes * waves;
+    op.idle_mma_slots = op.max_mma_per_core * a.workers - op.mma;
+    op.compute_cycles = op.max_mma_per_core * std::max<Count>(rates.mma_cycles, op.replay_words * rates.scalar_cycles)
+                        + op.scalar_ops * rates.scalar_cycles;
+    changed[i] = true;
+  }
+#endif
 
   // Frozen preloads moved to exclusive pages run once per launch. Remove
   // each extra copy at the op that originally paid for its first read.

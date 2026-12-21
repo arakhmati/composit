@@ -428,7 +428,8 @@ struct Search {
     out << "{";
     write_cost(out, best.total);
 #ifdef SONIC_BFP8_FOLDED
-    out << ",\"mvmul\":" << 2 * best.total.mma - best.operations[Plan::size - 3].mma;
+    out << ",\"batch_tiles_per_pass\":" << folded_tiles_per_pass(scheduled.batch_tiles)
+        << ",\"mvmul\":" << 2 * best.total.mma - best.operations[Plan::size - 3].mma;
 #endif
     write_roofline(out, best.roofline);
     if constexpr (scheduled.batch_tiles > 1)
@@ -541,10 +542,13 @@ struct Search {
         const unsigned width = plan.width(i) / a.channel_teams;
         const unsigned columns = plan.actions[a.args[1]].bfp_columns;
         out << ",\"riscv_cores_per_worker\":5,\"buffer_slots\":2"
+            << ",\"spatial_waves\":" << folded_waves(image.dim(0) * folded_tiles_per_pass(plan.batch_tiles),
+                   image.kh, image.sh, plan.width(a.args[0]), width, a.channel_teams)
             << ",\"activation_readers\":" << readers
             << ",\"reduction_step\":" << (image.kh == 1 ? 16 : 32)
             << ",\"noc_transaction_ids\":{\"activation\":" << (readers == 2 ? "[1,3,7,9]" : "[1,3]")
-            << ",\"filter\":[6],\"bias\":[10],\"output\":[4,5]}"
+            << ",\"filter\":[6],\"bias\":[10],\"output\":[4,5]"
+            << (image.kh == 3 ? ",\"halo\":[11]}" : "}")
             << ",\"partial_format\":\"" << (partial ? "bf16" : "bfp8_b") << "\""
             << ",\"partial_channels\":" << (partial ? partial * 16 : plan.width(a.args[0]) * image.kh * image.kw)
             << ",\"resident_norm_bytes\":" << width + width / columns * 16

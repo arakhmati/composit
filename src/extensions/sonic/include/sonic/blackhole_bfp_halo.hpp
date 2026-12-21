@@ -10,6 +10,7 @@ namespace sonic::blackhole {
 struct BfpHalo {
   unsigned w, h, stride, pitch, height, panels;
   unsigned lines, shard, panel;
+  unsigned reciprocal;
 
   template <class Geometry>
   constexpr BfpHalo(const Geometry& s, unsigned count)
@@ -17,7 +18,13 @@ struct BfpHalo {
         panels(s.channels / 16), lines(s.batch * (h + 1)),
         shard(s.kh == 1 ? (panels * s.rows() / 8 + count - 1) / count :
                           ((panels * lines + 2 + count - 1) / count) * pitch),
-        panel(s.kh == 1 ? s.rows() / 8 : lines * pitch) {}
+        panel(s.kh == 1 ? s.rows() / 8 : lines * pitch),
+        reciprocal(shard > 1 ? ~0u / shard + 1 : 0) {}
+
+  // ceil(2^32 / shard) has error below 1/shard for every address.
+  constexpr bool reciprocal_fits() const {
+    return shard > 1 && static_cast<unsigned long long>(panels) * panel * shard <= (1ull << 32);
+  }
 
   static constexpr unsigned capacity = 64 * 1024;
   static constexpr unsigned chunk_words = 36;
@@ -84,10 +91,11 @@ struct BfpHalo {
 
   // Share a zero column between adjacent 3x3 rows and a zero row
   // between adjacent images.
-  void assemble(BfpPort& port, const BfpShard& input, float* local, unsigned index) const {
+  void assemble(BfpPort& port, const BfpShard& input, const float* expanded, float* local, unsigned index, unsigned lane) const {
     alignas(64) static constexpr float zero[64 * 8]{};
     const unsigned begin = index * shard / pitch, finish = begin + shard / pitch;
-    for (unsigned i = begin; i < finish; ++i, local += pitch * 8) {
+    local += lane * pitch * 8;
+    for (unsigned i = begin + lane; i < finish; i += 2, local += 2 * pitch * 8) {
       if (i > panels * lines + 1) break;
       unsigned y = i % (h + 1);
       if (!y || i > panels * lines) {
@@ -96,7 +104,7 @@ struct BfpHalo {
       } else {
         for (unsigned j = 0; j < 8; ++j) local[j] = 0;
         unsigned row = i / (h + 1) * h + y - 1;
-        port.span<false, true>(input, local + 8, row * w, w);
+        port.span<false, true>(input, local + 8, row * w, w, expanded);
       }
     }
     port.drain();
@@ -105,16 +113,24 @@ struct BfpHalo {
   template <unsigned Words>
   void fetch(BfpPort& port, const float* local, float* dst, unsigned base, unsigned span, unsigned reader,
              unsigned lane = 0, unsigned step = 1) const {
+    auto* cmd = port.cmd;
+    cmd[5] = port.tile;
+    cmd[7] = 0x2090;
     // Rotate requests so teams need not queue at one panel's owner.
     for (unsigned i = lane; i < panels; i += step) {
       unsigned p = (i + reader) & (panels - 1);
       unsigned src = base + p * panel;
       auto* out = dst + p * span * Words;
-      unsigned owner = src / shard, at = src % shard, left = span;
+      unsigned owner = static_cast<unsigned long long>(src) * reciprocal >> 32;
+      unsigned at = src - owner * shard, left = span;
       while (left) {
         const unsigned take = left < shard - at ? left : shard - at;
-        port.transfer<false>(grid::tile(owner), reinterpret_cast<__UINTPTR_TYPE__>(local + at * Words),
-                             reinterpret_cast<__UINTPTR_TYPE__>(out), take * Words * sizeof(float));
+        cmd[0] = reinterpret_cast<__UINTPTR_TYPE__>(local + at * Words);
+        cmd[2] = grid::tile(owner);
+        cmd[3] = reinterpret_cast<__UINTPTR_TYPE__>(out);
+        cmd[8] = take * Words * sizeof(float);
+        cmd[16] = 1;
+        while (cmd[16]) {}
         port.issue();
         left -= take;
         out += take * Words;

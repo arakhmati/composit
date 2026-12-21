@@ -9,4 +9,8 @@ extern "C" void bh_expand_bfp8(const float* src, float* dst, unsigned chunks);
 extern "C" void bh_expand_bf16(const float* src, float* dst, unsigned chunks);
 extern "C" void bh_bfp8_to_bf16(const float* src, float* dst, unsigned chunks);
 
+// Replay the disjoint case for a spatial convolution. The source is
+// preserved. The expanded bank stays live through halo assembly.
+extern "C" void bh_halo_expand(const float* input, float* expanded, unsigned count);
+
 }  // namespace sonic::blackhole

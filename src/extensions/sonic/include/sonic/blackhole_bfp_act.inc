@@ -57,3 +57,56 @@
 .Lexpanded:
     ret
 .endif
+
+.ifdef SONIC_BFP8_FOLDED
+# Expand private 8x16 chunks to BF16 rows in an unused input bank.
+# The source and destination are disjoint. Advance the packer and
+# unpacker in a single REPLAY and drain only after the final chunk.
+.global bh_halo_expand
+.type bh_halo_expand, @function
+bh_halo_expand:
+    beqz a2, .Lhalo_done
+    li t0, 0xffef0000
+    li t1, 0xffe00000
+    bh_cfg 112, 0x00800016
+    bh_cfg 120, 6
+    bh_cfg 70, 0x51
+    bh_cfg 15, 256
+    .ttinsn 0xb2260004     # Step Dst Y by four
+    .ttinsn 0xb2274004     # Advance L1 Z after second pack
+    bh_pack_address a1
+    srli a0, a0, 4
+    addi a0, a0, -1
+    sw a0, 0(t1)
+    li t3, 9
+    sw t3, 4(t1)
+    .ttinsn 0x040000c3     # Record and execute twelve instructions
+    .ttinsn 0xa2400001
+    .ttinsn 0xb000007c     # GPR0 -> unpacker 1 base
+    .ttinsn 0x58000040     # Step by nine 16-byte units
+    .ttinsn 0x428000c1     # UNPACR publish SrcB
+    .ttinsn 0xa2200008     # Preserve Dst until preceding pack completes
+    .ttinsn 0x13002000
+    .ttinsn 0x13082004
+    .ttinsn 0x36800000     # Release SrcB
+    bh_pack8
+    .ttinsn 0x51800002     # Reset Dst Y
+    j 2f
+1:  .ttinsn 0x040000c0
+2:  addi a2, a2, -1
+    bnez a2, 1b
+    .ifdef SONIC_SPLIT
+    bh_wait 8, 1
+    .else
+    bh_wait 8
+    .endif
+    .ttinsn 0x54800004     # Reset L1 Z
+    .ttinsn 0xb2270020
+    bh_cfg 112, 0x00800010
+    bh_cfg 120, 4
+    bh_cfg 70, 1
+    sw zero, 60(t0)
+.Lhalo_done:
+    ret
+.size bh_halo_expand, .-bh_halo_expand
+.endif

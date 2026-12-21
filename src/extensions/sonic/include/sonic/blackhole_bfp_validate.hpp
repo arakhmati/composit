@@ -10,11 +10,12 @@ namespace folded {
 // BfpShard advances to the next whole page, then packs each owner's
 // chunks contiguously in local memory. Map its final byte back to the
 // original striped allocation, including the partially filled last round.
-constexpr bool shard_fits(const auto& p, int i, unsigned bytes) {
+constexpr bool shard_fits(const auto& p, int i) {
+  constexpr unsigned bytes = 144;
   const auto base = p.actions[i].address;
   if (base < p.local || p.volumes[i] % 128) return false;
   const auto first = (std::size_t(base - p.local) + p.stripe - 1) / p.stripe;
-  const auto chunks = p.volumes[i] / 128;
+  const auto chunks = p.volumes[i] / 128 * folded_tiles_per_pass(p.batch_tiles);
   const auto full = chunks / (8 * p.cores), rest = chunks % (8 * p.cores);
   for (unsigned r = 0; r < p.cores; ++r) {
     const auto n = full * 8 + std::clamp<int>(int(rest) - int(8 * r), 0, 8);
@@ -48,6 +49,11 @@ constexpr bool storage(const Plan& p) {
     }
     if (p.skip[i] && !a.pinned) continue;
     if (a.address < p.local || a.address % 64) return false;
+    // The pool stores BF16 panels, the head stores packed means.
+    // Both are contiguous, unlike the per-worker BFP8_B shards.
+    const auto tiles = folded_tiles_per_pass(p.batch_tiles);
+    if (p.nodes[i].kind == Op::pool && p.volumes[i] * tiles * 2 > slot.bytes) return false;
+    if (a.spatial_mean_tile && p.volumes[i] / 128 * tiles * 144 > slot.bytes) return false;
     if (!a.pinned && (slot.bytes != p.volumes[i] * sizeof(float) || slot.last_use <= std::size_t(i) ||
                       slot.last_use >= std::size_t(p.size))) return false;
     tail = std::max(tail, a.replica_bytes);
@@ -154,11 +160,11 @@ consteval bool valid_folded_plan(const Plan& p) {
         a.replica_bytes != bytes / a.channel_teams) return false;
     const auto width = channels / a.channel_teams;
     if (width % block || width / block * (block + 16) > 320) return false;
-    // Window expansion is destructive for 3x3. A strided shortcut
-    // preserves the original packed input for its sibling projection.
+    // Spatial expansion and shortcut sampling borrow an input bank.
+    // Their source shards retain the packed BFP8_B layout.
     if (k == 3 && p.slots[src].last_use != std::size_t(i)) return false;
-    if ((k == 3 || stride == 2) && !folded::shard_fits(p, src, k == 3 ? 256 : 144)) return false;
-    return folded::shard_fits(p, i, 144);
+    if ((k == 3 || stride == 2) && !folded::shard_fits(p, src)) return false;
+    return folded::shard_fits(p, i);
   };
 
   const int stem = ops[0], pool = ops[1], t = p.actions[stem].args[0];
@@ -179,7 +185,7 @@ consteval bool valid_folded_plan(const Plan& p) {
       side /= stride;
       const auto& a = p.actions[sum];
       if (!a.local_residual || p.nodes[sum].kind != Op::relu || !shape(sum, {8, side, side, 4 * c}) ||
-          a.args[0] != shortcut || a.args[1] != expand || !folded::shard_fits(p, sum, 144)) return false;
+          a.args[0] != shortcut || a.args[1] != expand || !folded::shard_fits(p, sum)) return false;
       for (int id : {shortcut, expand, sum})
         if ((p.actions[id].address - p.local) % (p.stripe * p.cores)) return false;
       if (a.replica_for >= 0 && (a.replica_for != ops[pos] || !p.actions[ops[pos]].stream)) return false;

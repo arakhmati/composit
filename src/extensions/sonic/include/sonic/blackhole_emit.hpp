@@ -33,6 +33,11 @@ inline std::string dimensions(const Shape& values) {
 
 template <const auto& Plan>
 class Emitter {
+#ifdef SONIC_BFP8_FOLDED
+  static constexpr unsigned tiles_per_pass = folded_tiles_per_pass(Plan.batch_tiles);
+#else
+  static constexpr unsigned tiles_per_pass = 1;
+#endif
   static constexpr auto& nodes = Plan.nodes;
   static constexpr auto& steps = Plan.steps;
   static constexpr auto& actions = Plan.actions;
@@ -204,7 +209,7 @@ class Emitter {
     const Shape shape(node.shape.begin(), node.shape.end());
 #ifdef SONIC_BFP8_FOLDED
     if (task.local_residual) {
-      code << "ConvStream::residual(io," << a << "," << b << "," << out << "," << Plan.volumes[i] / 128
+      code << "ConvStream::residual(io," << a << "," << b << "," << out << "," << Plan.volumes[i] / 128 * tiles_per_pass
            << ",index," << task.workers << ");\n";
       return;
     }
@@ -212,7 +217,7 @@ class Emitter {
       const int fc = Plan.size - 2, last = Plan.size - 1;
       code << "work.stream.head(io,state.grid," << a << "," << out << "," << address(actions[fc].args[1])
            << "," << address(actions[last].args[1]) << "," << address(last)
-           << "," << Plan.volumes[first] / Plan.volumes[i] << "," << shape[0] << "," << Plan.width(i)
+           << "," << Plan.volumes[first] / Plan.volumes[i] << "," << shape[0] * tiles_per_pass << "," << Plan.width(i)
            << "," << Plan.width(last) << "," << task.workers << ");\n";
       return;
     }
@@ -249,13 +254,14 @@ class Emitter {
       scratch.insert("StemPool stem_pool");
       if constexpr (streaming) code << "stem_active() = 1;\n";
       const int source = RgbStem::planar_source(Plan, i, task.workers);
-      const unsigned images = shape[0], first = RgbStem::first_wave(images, task.workers);
+      const unsigned images = shape[0] * tiles_per_pass;
+      const unsigned first = RgbStem::first_wave(shape[0], task.workers);
       for (unsigned start = 0; start < images;) {
-        const unsigned count = start ? images - start : first;
+        const unsigned count = start % shape[0] ? shape[0] - first : first;
         if (start) code << "state.grid.barrier();\n";
         code << "work.stem_pool.run(io,";
         for (int j = 2; j < 6; ++j) code << address(task.args[j]) << ",";
-        code << (source < 0 ? a : address(source)) << "+" << start * Plan.volumes[task.args[0]] / images * (source < 0 ? 4 : RgbStem::planar_sample_bytes)
+        code << (source < 0 ? a : address(source)) << "+" << start * Plan.volumes[task.args[0]] / shape[0] * (source < 0 ? 4 : RgbStem::planar_sample_bytes)
 #ifdef SONIC_BFP8_FOLDED
              << "u," << b << "," << address(i + 1) << "+" << start * 56 * 56 * 16 * 2
              << "u," << count << ",index," << task.workers << ",state.grid," << images * 56 * 56 << ");\n";
@@ -293,7 +299,8 @@ class Emitter {
 #ifdef SONIC_BFP8_FOLDED
       code << "static constexpr ConvStream::Geometry convolution_" << i << "{"
            << address(task.args[5]) << "," << (nodes[i].kind == Op::relu) << "," << a << "," << out;
-      for (auto d : source.shape) code << "," << d;
+      code << "," << source.dim(0) * tiles_per_pass;
+      for (int axis = 1; axis < 4; ++axis) code << "," << source.dim(axis);
       code << "," << shape[1] << "," << shape[2] << "," << shape[3] << "," << node.kh << "," << node.sh
            << "," << actions[second].bfp_columns << "," << task.channel_teams
            << "," << actions[second].bfp_depth << "," << (nodes[first].kind == Op::pool) << ","
@@ -585,7 +592,7 @@ class Emitter {
     if constexpr (Plan.batch_tiles > 1) {
       static_assert(Plan.stages == 1 && !Plan.collective && !actions[Plan.batch_input].preload);
       static_assert(Plan.barrier_after(Plan.size - 1));
-      code << "for(unsigned batch_index=0;batch_index<" << Plan.batch_tiles << ";++batch_index){\n";
+      code << "for(unsigned batch_index=0;batch_index<" << Plan.batch_tiles << ";batch_index+=" << tiles_per_pass << "){\n";
     }
     if (Plan.collective) {
       // A later stage can participate in a shard before its local operations

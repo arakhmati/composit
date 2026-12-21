@@ -6,8 +6,8 @@
 namespace sonic::blackhole {
 
 // Keep each core's share contiguous. A stripe owns eight 8x16 chunks.
-// A 3x3 consumer may widen each 144-byte payload to 256 bytes in
-// place. A stride-two projection preserves the original packed view.
+// A 3x3 consumer widens each 144-byte payload to 256 bytes in a
+// separate input bank. A projection uses the original packed view.
 struct BfpShard {
   unsigned page, group, first;
   BfpShard(const SramSpace& space, unsigned address)
@@ -43,7 +43,7 @@ struct BfpPort : SramPort<SramSpace> {
   // The packed port indexes chunks. Spatial readers index individual
   // 16-channel pixels inside the expanded view of the same stripes.
   template <bool Write, bool Pixels = false>
-  void span(const BfpShard& shard, const float* ptr, unsigned start, unsigned count) {
+  void span(const BfpShard& shard, const float* ptr, unsigned start, unsigned count, const float* expanded = nullptr) {
     constexpr unsigned length = Pixels ? 64 : 8, bytes = Pixels ? 32 : 144;
     auto data = reinterpret_cast<__UINTPTR_TYPE__>(ptr);
     while (count) {
@@ -51,7 +51,7 @@ struct BfpPort : SramPort<SramSpace> {
       const unsigned round = stripe * stream.reciprocal >> 24;
       unsigned owner = shard.first + stripe - round * stream.workers;
       if (owner >= stream.workers) owner -= stream.workers;
-      unsigned remote = reinterpret_cast<__UINTPTR_TYPE__>(shard.local(stream, owner));
+      unsigned remote = reinterpret_cast<__UINTPTR_TYPE__>(Pixels ? expanded : shard.local(stream, owner));
       remote += (round * length + inside) * bytes;
       unsigned n = count < length - inside ? count : length - inside;
       transfer<Write>(grid::tile(owner), remote, data, n * bytes);

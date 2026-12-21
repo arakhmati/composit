@@ -2,6 +2,31 @@
 
 namespace sonic::blackhole {
 
+// A pair of eight-image tiles fits one FP32 tile's storage after
+// packing. Keep an odd tile count on the original uniform schedule.
+constexpr unsigned folded_tiles_per_pass(unsigned tiles) {
+  return tiles % 2 ? 1 : 2;
+}
+
+// Split the widest halo reads and deep, narrow projections into
+// two waves. Both reuse the prepared input and private filter. One
+// barrier separates their NoC reads from the previous output stores.
+constexpr unsigned folded_waves(unsigned batch, unsigned kh, unsigned stride,
+                                unsigned channels, unsigned width, unsigned teams) {
+  if (batch != 16) return 1;
+  if (kh == 3) return channels >= 512 || (stride == 2 && channels >= 256) ? 2 : 1;
+  if (channels == 512 && teams == 1) return 2;
+  return channels == 1024 && (stride == 2 || width <= 64) ? 2 : 1;
+}
+
+// Cut at whole or half SRAM stripe boundaries when the last panel
+// also ends on a stripe. Only deep contractions favor whole stripes.
+constexpr unsigned folded_strip_step(unsigned rows, unsigned kh, unsigned stride,
+                                     unsigned channels, unsigned workers) {
+  if (kh != 1 || stride != 1 || rows % 64) return 1;
+  return channels >= 512 && rows / 64 >= workers ? 8 : 4;
+}
+
 // The folded emitter and its compile-time layout checks agree on the
 // full Blackhole worker grid. Separate readers own disjoint panels.
 inline constexpr unsigned folded_workers = 120;

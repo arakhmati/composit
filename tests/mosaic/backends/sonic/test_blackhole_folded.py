@@ -99,7 +99,8 @@ def test_folded_resnet50(tmp_path):
     assert run.plan["output_format"] == "bf16"
     assert Counter(x["format"] for x in run.plan["precision_inputs"]) == {"bf16": 3, "bfp8_b": 106}
     perf = run.plan["performance"]
-    assert perf["batch_tiles"] == 2
+    assert perf["batch_tiles"] == perf["batch_tiles_per_pass"] == 2
+    assert perf["batch_tile_size"] == 8
     assert perf["mvmul"] == 2 * perf["mma"] - 6400
     assert perf["dram_write_bytes"] == 32000
     ops = perf["operations"]
@@ -111,9 +112,12 @@ def test_folded_resnet50(tmp_path):
     assert Counter(o["partial_format"] for o in convs) == {"bf16": 23, "bfp8_b": 30}
     assert Counter(o["input_format"] for o in convs) == {"bf16": 3, "bfp8_b": 50}
     assert Counter(o["reduction_step"] for o in convs[1:]) == {16: 36, 32: 16}
+    assert Counter(o["spatial_waves"] for o in convs[1:]) == {1: 39, 2: 13}
     assert {o["activation_readers"] for o in convs[1:]} == {1, 2}
     for op in convs[1:]:
         ids = op["noc_transaction_ids"]
+        if op["reduction_step"] == 32:
+            assert ids["halo"] == [11]
         assert len(ids["activation"]) == 2 * op["activation_readers"]
         used = [tag for tags in ids.values() for tag in tags]
         assert len(used) == len(set(used))

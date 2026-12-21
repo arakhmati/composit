@@ -320,8 +320,10 @@ their existing schedules.
   consuming a bank. Bias transfer overlaps the first reduction. Deep
   projections split work at 64-pixel stripe boundaries when every worker
   in the team can take at least one whole stripe.
-* Residuals use local BFP8_B shards. The 3×3 readers expand a BF16 view
-  to gather overlapping rows. For stride-two shortcuts all five RISC-V
+* Residuals use local BFP8_B shards. The 3×3 kernels use REPLAY to expand
+  a BF16 view in an input bank. Two readers gather alternating rows into
+  the halo before the bank is reused. The largest halo borrows 24 KiB
+  from each 144 KiB input bank. For stride-two shortcuts all five RISC-V
   cores per worker sample disjoint chunks directly from packed BFP8_B
   data, preserving each selected pixel’s exponent and mantissas and
   keeping the main branch input intact. Filter prefetches use a second
@@ -331,11 +333,19 @@ their existing schedules.
   bytes of BF16 output per batch. Widening the final logits preserves
   their BFP8_B values.
 
-A resident session keeps the folded parameters across calls and runs two
-eight-image tiles per forward. Use the reported `mvmul` field for the
-matrix instruction count. Multiplying every `mma` by two would double
-count the LoFi average. Compiler cycle and NoC estimates still approximate
-the cost of the fused kernels. Use simulator counters for comparisons.
+A resident session keeps the folded parameters across calls. At batch 16,
+the compiler packs two eight-image tiles into one pass through the same
+SRAM arena. Workers reuse their local filter copies across both tiles.
+Of the 52 convolutions after the stem, 39 process the combined batch in
+one wave. The other 13 split the spatial work into two waves to reduce
+NoC contention, keeping the filter and prepared inputs across the barrier.
+For odd tile counts the compiler keeps one tile per pass. The plan reports
+`batch_tiles_per_pass` and each convolution's `spatial_waves` after the stem.
+
+Use the reported `mvmul` field for the matrix instruction count.
+Multiplying every `mma` by two would double count the LoFi average.
+Compiler cycle and NoC estimates still approximate the cost of the fused
+kernels. Use simulator counters for comparisons.
 Matching dtypes does not guarantee bitwise equality across host math
 libraries or model versions.
 
@@ -379,15 +389,25 @@ for one Blackhole with 120 workers. The throughput column assumes 1 GHz.
 | --- | ---: | ---: | ---: | ---: |
 | Sonic `bfp8_b` at `190ac29` | 6,380,212 | 2,508 | 64,056,832 | 3,910,180,336 |
 | Sonic `bfp8_b_folded` at `ee3b6c3` | 3,950,071 | 4,051 | 65,267,456 | 1,977,630,608 |
-| Sonic `bfp8_b_folded` with optimized 1×1 | 3,066,137 | 5,218 | 65,267,456 | 1,946,506,688 |
+| Sonic `bfp8_b_folded` at `1e79cfd` | 3,066,137 | 5,218 | 65,267,456 | 1,946,506,688 |
+| Sonic `bfp8_b_folded` with paired tiles | 2,522,797 | 6,342 | 65,267,456 | 1,454,413,544 |
 | TTNN v0.84.0 | 2,740,751 | 5,838 | 67,504,128 | 2,103,156,664 |
 
-All 36 pointwise layers took fewer cycles. Summing their intervals
-between grid barriers, the 33 stride-one layers fell from 1,964,698 to
-1,283,188 cycles and the three stride-two projections fell from 358,214
-to 196,352. Together they saved 36.3% of their time and used the same
-33,116,160 MVMUL instructions. Pointwise NoC traffic fell from
-1,047,476,928 to 1,016,350,128 bytes.
+Pairing tiles raised simulated throughput by 21.5% over `1e79cfd` and
+8.6% over TTNN. It cut the number of grid barriers from 256 to 147 and
+NoC traffic by 25.3% compared with `1e79cfd`. All 32,000 Sonic logits
+were unchanged. The following times sum the intervals between grid
+barriers for a batch of 16, assuming 1 GHz.
+
+| Layers | `ee3b6c3` | `1e79cfd` | Paired tiles |
+| --- | ---: | ---: | ---: |
+| 36 pointwise convolutions | 2,322.9 µs | 1,479.5 µs | 1,175.7 µs |
+| 16 spatial convolutions | 1,214.2 µs | 1,173.6 µs | 999.8 µs |
+| 16 residuals | 158.6 µs | 158.6 µs | 106.5 µs |
+
+Compared with `1e79cfd`, 44 of the 52 convolutions after the stem got
+faster. Six 14×14 expansions and two stride-two spatial convolutions
+took a combined 4.2 µs longer.
 
 These estimates exclude compilation and host transfers. Sonic retains
 29,090,016 bytes of folded parameters in L1, reads 4,816,896 bytes of

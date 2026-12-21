@@ -41,9 +41,17 @@ static_assert(Classifier<16, false, true>::tiles == 1);
 static_assert(Classifier<16, false, false, true>::tiles == 1);
 static_assert(Classifier<16, false, false, false, true>::tiles == 1);
 
+using namespace sonic::blackhole;
+// Pair only complete groups. A 24-image graph still walks three tiles,
+// while a 32-image graph processes two pairs in the same arena.
+static_assert(folded_tiles_per_pass(Classifier<16>::tiles) == 2);
+static_assert(folded_tiles_per_pass(Classifier<24>::tiles) == 1);
+static_assert(folded_tiles_per_pass(Classifier<32>::tiles) == 2);
+static_assert(folded_waves(8, 3, 1, 512, 32, 16) == 1);
+static_assert(folded_waves(16, 3, 1, 512, 32, 16) == 2);
+
 // The alternating RGB port restarts at zero for every tile. Advance
 // through the complete eight-bank period and a partial final period.
-using namespace sonic::blackhole;
 static_assert([] consteval {
     constexpr unsigned stripe = 65536, tiles = 10;
     Estimate op;
