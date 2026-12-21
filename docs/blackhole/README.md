@@ -149,6 +149,46 @@ when it has fewer than 120 output tiles or a memory budget below 128 KiB.
 This path shares the instruction generator and assembler and needs only
 RISC-V binutils on the cross-compilation side.
 
+### Repeated forwards on one device
+
+For a single-stage graph, open a session to upload the frozen snapshots
+once. The C++26 compiler assigns immutable operands to disjoint L1 pages
+that survive the entire session. Other constants stay in device DRAM.
+Only mutable inputs cross from the host on each forward. For example,
+this runs two different batches through the same weight matrix.
+
+```python
+import numpy as np
+import composit as cnp
+import mosaic
+from composit.numpy.core import create_input
+
+batch = np.ones((129, 64), dtype=np.float32)
+x = create_input("x", lambda: batch, batch.shape, batch.dtype)
+w = cnp.asarray(np.ones((64, 128), dtype=np.float32))
+run = mosaic.compile(cnp.nn.relu(x @ w), backend="sonic", target="blackhole",
+                     constants=[w], output_path="build/projection", autotune=True)
+with run.session(profile_path="passes.json") as forward:
+    perf = forward.plan["performance"]
+    print(perf["persistent_input_bytes"], perf["forward_dram_read_bytes"])
+    first = forward()
+    batch *= 2
+    second = forward()
+np.testing.assert_array_equal(second, 2 * first)
+```
+
+Entering the session builds the resident firmware on first use, uploads
+the constants and runs an initialization entry point to fill the selected
+L1 pages. Each forward launches all workers and waits for each to signal
+completion. The stock simulator profile separates `initialize` from every
+`forward` in `phases`. Compare `totals.host_upload_bytes` and
+`totals.dram_read_bytes` separately. For steady-state timing, exclude
+initialization and include any remaining per-forward weight loads.
+The plan lists each retained range under `persistent_inputs` and estimates
+cold traffic under `dram_read_bytes`. Reopening reuses the compilation
+and initializes a new device. One-shot calls, multi-stage programs and
+the one-core GEMM scheduler keep their existing execution paths.
+
 ### Matrix fidelity
 
 Pass `fidelity_phases=1`, `2`, `3` or `4` to `mosaic.compile` or
@@ -474,8 +514,14 @@ The planner can reduce data movement and divide work across cores in several way
   preserve this layout when both branches and every consumer agree.
   A visible output, a view consumer, a spatial window or an incompatible
   team keeps row-contiguous NHWC. The selected operations expose
-  `output_tile` and `input_tile`. This pass runs after candidate scoring.
-  The estimates retain the original row transfer costs.
+  `output_tile` and `input_tile`. For a strided projection with at least
+  eight channel teams, each page owner can gather a subset of sampled
+  pixels into its unused second filter slot. A grid barrier publishes
+  the compact tensor to all teams. The compiler checks the per-worker
+  capacity and the end barrier before enabling this path. It charges
+  `sampled_input_bytes` and the extra synchronization to that candidate.
+  For related approaches see TT-NN's [ResNet stage layouts](https://github.com/tenstorrent/tt-metal/blob/33a2dc1ceca9a5b541344e16a487d635cdc740d6/models/demos/vision/classification/resnet50/ttnn_resnet/tt/ttnn_functional_resnet50.py#L682-L859)
+  and [convolution shard selection](https://github.com/tenstorrent/tt-metal/blob/33a2dc1ceca9a5b541344e16a487d635cdc740d6/ttnn/cpp/ttnn/operations/conv/conv2d/conv2d_utils.cpp#L1300-L1322).
 * The [row kernel](../../src/extensions/sonic/include/sonic/blackhole_tile.inc)
   (`row_input`) takes eight strided LHS rows, with either a packed or
   plain RHS.

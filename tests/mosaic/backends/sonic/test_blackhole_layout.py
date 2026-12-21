@@ -15,7 +15,8 @@ from composit.nn.layers import batch_norm
     not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),
     reason="requires the RISC-V C++26 cross-compiler",
 )
-def test_depth_tiled_stream_handoff(tmp_path):
+@pytest.mark.parametrize("stride,channels", [(1, 256), (2, 2048)])
+def test_depth_tiled_stream_handoff(tmp_path, stride, channels):
     rng = np.random.default_rng(564)
 
     def data(*shape):
@@ -23,22 +24,26 @@ def test_depth_tiled_stream_handoff(tmp_path):
 
     x = data(8, 14, 14, 256)
     a = data(1024, 1, 1, 256)
-    b = data(256, 1, 1, 1024)
+    b = data(channels, 1, 1, 1024)
 
-    def project(x, w):
-        y = cnp.nn.convolution(x, cnp.asarray(w), channels_last=True)
+    def project(x, w, step=1):
+        y = cnp.nn.convolution(x, cnp.asarray(w), strides=(step, step), channels_last=True)
         zeros = np.zeros(w.shape[0], dtype=np.float32)
         ones = np.ones_like(zeros)
         return cnp.nn.relu(batch_norm(y, *map(cnp.asarray, (zeros, ones - 1e-5, ones, zeros))))
 
     p = project(cnp.asarray(x), a)
-    q = project(p, b)
-    extra = data(256)
+    q = project(p, b, stride)
+    extra = data(channels)
     run = mosaic.compile(q + cnp.asarray(extra), output_path=tmp_path, backend="sonic", target="galaxy", autotune=True)
     plan = run.plan["performance"]
     first, second = (op for op in plan["operations"] if op["method"] == "convolution")
     assert tuple(first["output_tile"]) == tuple(second["input_tile"]) == (8, 128)
     assert "input_tile" not in first and "output_tile" not in second
+    if stride == 2:
+        assert second["sampled_input_bytes"] == 8 * 7 * 7 * 1024 * 4
+    else:
+        assert "sampled_input_bytes" not in second
     # The first packed weight is issued before normalization preparation.
     assert any(
         item["bytes"] == a.nbytes and item["issue_before"] < first["index"] and item["consume_at"] == first["index"]
@@ -46,4 +51,4 @@ def test_depth_tiled_stream_handoff(tmp_path):
     )
     if os.getenv("COMPOSIT_BLACKHOLE_X32_SIMULATOR"):
         y = np.maximum(0, x @ a[:, 0, 0, :].T)
-        np.testing.assert_array_equal(run(), np.maximum(0, y @ b[:, 0, 0, :].T) + extra)
+        np.testing.assert_array_equal(run(), np.maximum(0, y[:, ::stride, ::stride, :] @ b[:, 0, 0, :].T) + extra)
