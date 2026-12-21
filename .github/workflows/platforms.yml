@@ -39,7 +39,11 @@ jobs:
       - name: Install Linux tools
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update && sudo apt-get install -y g++-14 graphviz binutils-riscv64-linux-gnu g++-14-riscv64-linux-gnu
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y g++-14 graphviz binutils-riscv64-linux-gnu g++-14-riscv64-linux-gnu
+          for tool in as ld objcopy g++-14; do
+            command -v "riscv64-linux-gnu-$tool"
+          done
           echo "CXX=g++-14" >> "$GITHUB_ENV"
       - name: Set up Blackhole simulation
         if: runner.os == 'Linux'
