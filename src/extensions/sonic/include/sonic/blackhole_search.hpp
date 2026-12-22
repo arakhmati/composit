@@ -429,6 +429,10 @@ struct Search {
     if constexpr (calibrated) return folded_cost::predict(scheduled, best.operations);
     else return folded_cost::Prediction<Plan::size>{};
   }();
+  static constexpr auto pipeline = [] consteval {
+    if constexpr (calibrated) return folded_cost::predict<folded_cost::Profile::pipeline>(scheduled, best.operations);
+    else return folded_cost::Prediction<Plan::size>{};
+  }();
 #endif
 
   static consteval unsigned next_search() {
@@ -443,7 +447,8 @@ struct Search {
     write_cost(out, best.total);
 #ifdef SONIC_BFP8_FOLDED
     if constexpr (calibrated)
-      out << ",\"warm_calibration\":\"folded_b16_sim_v4\",\"warm_estimated_cycles\":" << warm.total;
+      out << ",\"warm_calibration\":\"folded_b16_sim_v4\",\"warm_estimated_cycles\":" << warm.total
+          << ",\"warm_pipeline_estimated_cycles\":" << pipeline.total;
     out << ",\"batch_tiles_per_pass\":" << folded_tiles_per_pass(scheduled.batch_tiles)
         << ",\"mvmul\":" << 2 * best.total.mma - best.operations[Plan::size - 3].mma;
 #endif
@@ -539,7 +544,9 @@ struct Search {
 #ifdef SONIC_BFP8_FOLDED
       constexpr int last = Plan::size - 1;
       if (filters.op[i].next >= 0) out << ",\"prefetch_filter_for\":" << filters.op[i].next;
-      if constexpr (calibrated) out << ",\"warm_estimated_cycles\":" << warm.operations[i];
+      if constexpr (calibrated)
+        out << ",\"warm_estimated_cycles\":" << warm.operations[i]
+            << ",\"warm_pipeline_estimated_cycles\":" << pipeline.operations[i];
       const bool stem = RgbStem::selected(plan, i);
       const bool pool = plan.nodes[i].kind == Op::pool;
       const bool bf16_src = stem || (a.stream && plan.nodes[a.args[0]].kind == Op::pool);

@@ -132,3 +132,62 @@ The estimates use rounded effective rates from this workload. They cannot
 resolve changes to individual instruction sequences, contention patterns,
 or synchronization that leave the modeled features unchanged. Compare new
 schedules with a fresh trace before treating a predicted gain as observed.
+
+## Pipeline timing estimate
+
+The same calibrated graph also exposes `warm_pipeline_estimated_cycles` on
+the whole plan and each operation. This estimate follows an optional v4
+observer profile called `tt-npe-pipeline`. It tracks circular buffer handoffs,
+repeated polling and DRAM requests that arrive out of order. See
+[the hardware checks](validation.md#pipeline-timing) for its limitations.
+The original `warm_estimated_cycles` and the launch score are unchanged.
+
+```python
+p = run.plan["performance"]
+cycles = p["warm_pipeline_estimated_cycles"]
+assert sum(op["warm_pipeline_estimated_cycles"] for op in p["operations"]) == cycles
+print("ms at 1 GHz", cycles / 1e6)
+```
+
+We reran the two training binaries and the current binary with the new
+observer. We verified the same logits, instruction counts and byte totals.
+We matched operations by execution order and shape, since equivalent builds
+can assign different graph indices. Each forward covers 16 images, with
+the weights already resident on one Blackhole. The last column excludes
+the final 395 cycles after the classifier, as in the original model.
+
+| Schedule | Simulator cycles | Compiler cycles | Total error | Operation WAPE |
+| --- | ---: | ---: | ---: | ---: |
+| Training, `b8b7657` | 2,062,903 | 2,045,058 | −0.87% | 3.77% |
+| Training, `1d74a4e` | 2,004,308 | 2,010,304 | +0.30% | 3.48% |
+| Check, `ebc731b` | 1,859,096 | 1,856,157 | −0.16% | 4.94% |
+
+The convolution fit uses the same 104 training samples and nonnegative
+least squares as above. The HiFi2 floor and the single-face reduction
+adjustment stay fixed. The following rounded terms replace the original
+terms. The fitted panel coefficient was zero.
+
+| Applicable work | Term in cycles |
+| --- | ---: |
+| Each wave | 1,825 |
+| Output chunks and partials | (13.5 + 0.075 U) O |
+| Planar BF16 source | 11 O |
+| Shared pointwise input | 14 I |
+| Stride-two pointwise source | 7,050 + 14 A |
+| Spatial expansion and gather | 22 A + (83 + 12 s²) I |
+| Grouped replica | 8,700 + R / 32 |
+| Overlapped grouped seed | Subtract 2,070 plus 68 per 4 KiB stripe |
+
+The seed term follows the observed 2,133–2,363 cycle preload intervals.
+The stem charges the input at 40 bytes per bank per cycle, 11,700 cycles
+per wave and six per peak tile MMA. Pooling adds 2,700 per wave and 4,300
+per row pair. Residuals use the larger of 1,000 plus 11 per chunk and
+the concurrent transfer time, estimated at 3,000 plus bytes divided by
+48 for up to four teams or 80 for more. These are effective rates that
+include overlap. The spatial mean costs 68 cycles per peak tile MMA.
+The old classifier cost 79 per peak tile MMA in the training traces.
+For the current shared classifier, the model keeps the local work and
+completion terms above and rounds the network rate to 61 bytes per cycle.
+
+The small forward error includes cancellation across layers. The model
+does not establish accuracy for other batch sizes, models, grids or clocks.

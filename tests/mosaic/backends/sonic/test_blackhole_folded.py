@@ -107,6 +107,9 @@ def test_folded_resnet50(tmp_path):
     assert sum(op["mvmul"] for op in ops) == perf["mvmul"]
     assert perf["warm_calibration"] == "folded_b16_sim_v4"
     assert 0 < perf["warm_estimated_cycles"] == sum(op["warm_estimated_cycles"] for op in ops)
+    pipeline = perf["warm_pipeline_estimated_cycles"]
+    assert 0 < pipeline == sum(op["warm_pipeline_estimated_cycles"] for op in ops)
+    assert pipeline < perf["warm_estimated_cycles"]
     convs = [o for o in ops if o.get("conv_norm")]
     assert len(convs) == 53
     assert all(o["weight_format"] == o["bias_format"] == o["output_format"] == "bfp8_b" for o in convs)

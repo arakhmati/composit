@@ -367,8 +367,10 @@ and bias. The team keeps both blocks' filters in SRAM.
 Use the reported `mvmul` field for the matrix instruction count.
 Multiplying every `mma` by two would double count the LoFi average.
 The [warm timing model](calibration.md) reports `warm_estimated_cycles`
-for this schedule separately from the generic launch estimate. Compare
-both with simulator counters and [hardware references](validation.md).
+for the original profile and `warm_pipeline_estimated_cycles` for the
+[pipeline profile](calibration.md#pipeline-timing-estimate). Both exclude
+weight preload. The generic launch estimate remains the search score.
+Compare these with simulator counters and [hardware references](validation.md).
 Matching dtypes does not guarantee bitwise equality across host math
 libraries or model versions.
 

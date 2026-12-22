@@ -71,6 +71,12 @@ static_assert(classifier(256, 2048, 1000, 2) > classifier(128, 2048, 1000, 1));
 constexpr Convolution spatial{8064, 256, 64, 64, 48, 9, 1, 1, 52, 156672, false, true, false};
 static_assert(spatial.cycles() >= 2 * spatial.peak_mma);
 static_assert(spatial.cycles() < 42000);
+static_assert(spatial.cycles(Profile::pipeline) >= 2 * spatial.peak_mma);
+static_assert(spatial.cycles(Profile::pipeline) < spatial.cycles());
+static_assert(wide.cycles(Profile::pipeline) < narrow.cycles(Profile::pipeline));
+static_assert(residual(112, 139264, 8, Profile::pipeline) == 4740);
+static_assert(seed_cycles(69632, 10, Profile::pipeline) == 2206);
+static_assert(classifier(256, 2048, 1000, 2, Profile::pipeline) == 14391);
 """
     subprocess.run(
         [os.environ.get("CXX", "g++"), "-std=c++26", "-I", INCLUDE_DIR, "-x", "c++", "-fsyntax-only", "-"],

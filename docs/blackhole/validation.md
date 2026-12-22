@@ -134,6 +134,64 @@ Changing profiles preserved each implementation's logits, MVMUL counts
 and DRAM and NoC traffic. Neither timing profile has been verified on
 a board running the compiled Sonic program.
 
+### Pipeline timing
+
+We tested a third observer profile with three changes.
+
+* Producer and consumer counters track when circular buffer data becomes
+  available. Repeating a polling loop in the functional simulator does
+  not establish how many cycles the loop would take on a board.
+* When a tracked producer advances, the model charges its actual modeled
+  availability time. It removes duplicate issue cycles for repeated
+  polling iterations with unchanged register state and no side effects.
+* An independent DRAM request can use an idle interval before a later
+  reservation. Conflicting accesses remain ordered. [P300 endpoint
+  measurements][dram-probe] inform the per-port read admission interval
+  of 17 cycles. The model retains TT-NPE’s sustained 40 bytes per cycle
+  per channel.
+
+For the same two warm P300 cases the interval after the simulated matrix
+unit finishes gets much shorter. The last matrix instruction itself moves
+later because it now depends on buffer availability. The hardware reference
+gives the full firmware span only. We cannot validate its internal split.
+
+| HiFi2 matmul | Hardware cycles | Previous profile | Pipeline | Pipeline error | Pipeline cycles after matrix |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BF16 | 268,028 | 365,541 | 236,960 | −11.59% | 2,578 |
+| BFP8_B | 217,953 | 322,382 | 220,295 | +1.07% | 1,571 |
+
+We then checked 14 additional P300 cases. The first eight are 2048³
+GEMMs from [sweeps A, B and C][p300]. They vary subblock shape, precision
+or fidelity. The other six use 32 rows and K×N of 4096×4096, 4096×14336
+and 8192×8192 with BF16 or BFP8_B weights. Their [reference][dram-probe]
+uses the median of seven host timings, each covering 50 calls. The
+simulator measures one synchronized warm device operation. This difference
+can matter for small workloads. All errors below are absolute percentages
+of reference time. Each case has equal weight.
+
+| Cases | Previous mean error | Pipeline mean error | Pipeline within 10% |
+| --- | ---: | ---: | ---: |
+| Eight square GEMMs | 46.52% | 9.58% | 6/8 |
+| Six memory-heavy GEMMs | 5.67% | 9.30% | 5/6 |
+| All 14 | 29.01% | 9.46% | 11/14 |
+
+The largest misses were underestimates of 33.88% for LoFi 2048³ and
+33.02% for 32×4096 by 4096×4096 with BFP8_B weights. A 1×1 subblock
+underestimated time by 18.06%. Three separate BFP4_B memory tests
+underestimated time by 20–32%. We kept the profile optional. It can
+underestimate contention and does not reproduce dispatch overhead.
+
+For the [same HiFi2 ResNet-50 comparison](README.md#comparing-accuracy),
+Sonic took 1,859,096 and TTNN took 2,035,383 simulated cycles. At 1 GHz,
+that is 8,606 and 7,861 images/s, a 9.5% throughput advantage for Sonic.
+Sonic keeps the weights in SRAM and moves the images and logits through
+DRAM. TTNN keeps the input and output in SRAM and loads the weights.
+The separate TTNN LoFi batch-16 check took 1,594,281 cycles, 12.4% below
+the CI target time at an assumed 1.35 GHz. These numbers are estimates.
+No physical board ran the generated Sonic firmware.
+
+[dram-probe]: https://github.com/tenstorrent/tt-metal/issues/55898
+
 [resnet-ci]: https://github.com/tenstorrent/tt-metal/blob/c40b7c5b1500895aee617f38621179d2c3d513e4/models/demos/vision/classification/resnet50/blackhole/tests/test_perf_device_resnet50.py#L17-L22
 
 [umd-sim]: https://github.com/tenstorrent/tt-umd/issues/3643
