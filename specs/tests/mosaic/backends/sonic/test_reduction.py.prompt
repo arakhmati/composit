@@ -1,0 +1,17 @@
+Test: tests/mosaic/backends/sonic/test_reduction.py
+  Behavior:
+    Compare sum, mean and max with NumPy across equal-size axes, negative and
+    tuple axes, all or no axes and scalar inputs. Include negative infinity,
+    NaN and negative-only maxima. Mutate embedding indices between calls and
+    reject either bound violation at execution.
+  Examples:
+    Given:
+      values: [-2,-3,-1]
+      operation: "max"
+    Expect:
+      result: -1
+    Given:
+      table_shape: [4,7]
+      changed_index: 4
+    Expect:
+      error: "IndexError"

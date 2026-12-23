@@ -1,0 +1,28 @@
+Test: tests/extensions/sonic/module_tests/matmul/test_module.py
+  Behavior:
+    Render and compile the Sonic C++ template and load run through ctypes.
+    Align inputs, zero the output and compare float32 matrix products with
+    PyTorch using absolute and relative tolerance 1e-5. Cover N of 128 and 3
+    for M and K of 128. Benchmark square size 128 with Torch, NumPy and Sonic.
+
+    Also time five products per square size from 1 to 4096 at selected widths,
+    generating exactly representable integer-valued floats from -3 through 3
+    with NumPy seed zero. Require exact framework agreement for these products
+    and save a log-log comparison of mean nanoseconds as
+    framework_matmul_comparison.png.
+  Examples:
+    Given:
+      input_shape: [1, 128, 128]
+      weight_shape: [128, 3]
+    Expect:
+      output_shape: [1, 128, 3]
+      atol: 1e-05
+      rtol: 1e-05
+    Given:
+      size: 1
+      input_value: -2
+      weight_value: 3
+    Expect:
+      torch: -6
+      numpy: -6
+      sonic: -6

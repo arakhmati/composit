@@ -1,0 +1,11 @@
+Script: tests/extensions/sonic/module_tests/linear_with_transposed_input_b/__init__.py
+  Behavior:
+    Mark tests.extensions.sonic.module_tests.linear_with_transposed_input_b as
+    a Python test package. Keep imports free of setup, compilation and test
+    execution.
+  Examples:
+    Given:
+      import_module: "tests.extensions.sonic.module_tests.linear_with_transposed_input_b"
+    Expect:
+      package: "tests.extensions.sonic.module_tests.linear_with_transposed_input_b"
+      tests_run: 0

@@ -1,0 +1,10 @@
+Script: src/mosaic/backends/x86/constants.py
+  Behavior:
+    Define the x86 float32 AVX lane count and corresponding byte alignment
+    for native storage.
+  Examples:
+    Given:
+      backend: "x86"
+    Expect:
+      AVX_SIZE: 8
+      MEMORY_ALIGNMENT: 32

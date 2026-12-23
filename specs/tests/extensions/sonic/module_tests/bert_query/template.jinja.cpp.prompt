@@ -1,0 +1,15 @@
+Script: tests/extensions/sonic/module_tests/bert_query/template.jinja.cpp
+  Behavior:
+    Specialize the C ABI run entry point for batch, sequence, head count and
+    head width. Hidden size equals head count times head width. Apply a square
+    query weight matrix followed by a hidden-sized bias from the first two
+    parameter pointers. Split the last dimension into heads and width and swap
+    sequence and head axes before evaluating to the output buffer.
+  Examples:
+    Given:
+      input_shape: [1, 2, 4]
+      heads: 2
+      head_size: 2
+      projected: [[[1, 2, 3, 4], [5, 6, 7, 8]]]
+    Expect:
+      output: [[[[1, 2], [5, 6]], [[3, 4], [7, 8]]]]

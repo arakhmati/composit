@@ -1,0 +1,20 @@
+Test: tests/mosaic/backends/sonic/test_fusion.py
+  Behavior:
+    Check one native entry point and inlined pointwise chains, projection
+    with bias and ReLU or GELU, convolution bias and attention reshapes and
+    transposes. Compare to NumPy and unfused results. Exercise threaded
+    projection packing, frozen-weight mutations and disqualifying mixed
+    consumers. Keep shared and requested values live even when that prevents
+    fusion.
+  Examples:
+    Given:
+      expression: "relu((x+y)*(x+y)-y)"
+    Expect:
+      final_step: "pointwise"
+      arena_bytes: 0
+      entry_points: 1
+    Given:
+      attention_split_requested: true
+    Expect:
+      split_step: "view"
+      transpose_step: "kernel"

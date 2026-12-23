@@ -1,0 +1,22 @@
+Test: tests/mosaic/backends/sonic/test_sonic.py
+  Behavior:
+    Require Sonic to execute full graphs without Python operations or x86
+    kernel fallback. Test query projection with a raw product output, frozen
+    weight and bias, changed inputs and preserved earlier results. Compare
+    traced Torch linear, odd-width pointwise, batched and threaded broadcast
+    matmul to their references. Reject unknown backends, unsupported
+    operations, float64, custom tiles and non-input constants before native
+    compilation.
+  Examples:
+    Given:
+      left: [2,3,64,128]
+      right: [2,1,128,64]
+      threads: 3
+    Expect:
+      output: [2,3,64,64]
+      x86_fallback: false
+    Given:
+      operation: "sin"
+    Expect:
+      error: "NotImplementedError"
+      compiler_called: false

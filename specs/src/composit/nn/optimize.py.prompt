@@ -1,0 +1,16 @@
+Script: src/composit/nn/optimize.py
+  Behavior:
+    Pair parameters and gradients in order with zip. Apply the optimizer to
+    each pair and evaluate the updates together, retaining a list even for
+    one parameter with the default neural network evaluator. Rewrap each
+    materialized result as a fresh lazy input using its original parameter
+    name. SGD subtracts learning rate times gradient.
+  Examples:
+    Given:
+      name: "w"
+      parameter: [1.0,-2.0]
+      gradient: [2.0,-4.0]
+      learning_rate: 0.25
+    Expect:
+      name: "w"
+      updated: [0.5,-1.0]

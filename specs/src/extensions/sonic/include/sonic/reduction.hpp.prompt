@@ -1,0 +1,25 @@
+Header: src/extensions/sonic/include/sonic/reduction.hpp
+  Behavior:
+    Implement sum, mean and max over complementary outer and inner shapes that
+    retain input rank with inactive dimensions set to one. Require their
+    volumes to multiply to the input volume. Add the tuple coordinates,
+    converting to a linear offset only for flattened expressions. Read each
+    element once, sum in double precision and divide by inner volume for the
+    mean before casting to float. Start maxima at negative infinity and
+    propagate NaNs. For embeddings copy one table row per prevalidated int64
+    ID, preserving ID order and repeats.
+  Examples:
+    Given:
+      operation: "mean"
+      shape: [2, 2]
+      outer: [2, 1]
+      inner: [1, 2]
+      input: [[1, 3], [4, 8]]
+    Expect:
+      output: [2, 6]
+    Given:
+      operation: "embedding"
+      ids: [1, 0, 1]
+      table: [[2, 3], [4, 5]]
+    Expect:
+      output: [[4, 5], [2, 3], [4, 5]]

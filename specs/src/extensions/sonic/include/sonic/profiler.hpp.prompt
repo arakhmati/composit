@@ -1,0 +1,13 @@
+Header: src/extensions/sonic/include/sonic/profiler.hpp
+  Behavior:
+    Encode the function_name literal as a compile-time sequence of characters
+    and stream them in order. With timeit, forward arguments to the chosen
+    function once, measure elapsed system time in nanoseconds and divide by
+    one billion. Print the function name and duration in seconds on a single
+    line.
+  Examples:
+    Given:
+      function_name: "add"
+      elapsed_ns: 1500000
+    Expect:
+      line: "Function add took 0.0015 seconds to execute"

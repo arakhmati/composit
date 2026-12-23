@@ -1,0 +1,3 @@
+[workspace]
+# Only optional checkouts and local environments live in these directories.
+exclude_directories = ["vendor/immer", "vendor/tracy", "wvenv"]

@@ -1,0 +1,29 @@
+Header: src/extensions/sonic/include/sonic/graph_image.hpp
+  Behavior:
+    Select the image kernel at compile time. Recover logical NHWC window
+    dimensions from the original operation even when the fused destination is
+    a bias add or the source is a smaller unexpanded image. Use nearest 2x for
+    interpolation and window maxima for pooling. A three-input convolution has
+    bias. Frozen panels need no scratch, raw filters use a private transposed
+    panel and Winograd uses its tile workspace. Fuse 2x upsampling for a
+    transformed filter when the supplied image differs from the original
+    input.
+
+    Dispatch ordinary convolutions over batch times output height and
+    transformed convolutions over blocks of tiles. Parallelize convolutions
+    for more than one thread and at least 4194304 multiply contributions,
+    using saturating products of output volume, input channels and window
+    area.
+  Examples:
+    Given:
+      operation: "convolution"
+      input_channels: 64
+      window: [1, 1]
+      output_shape: [1, 32, 32, 64]
+      threads: 2
+      filter_packing: "panels"
+    Expect:
+      work: 4194304
+      parallel: true
+      dispatch_count: 32
+      workspace_bytes: 0

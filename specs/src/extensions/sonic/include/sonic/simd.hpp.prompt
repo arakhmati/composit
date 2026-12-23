@@ -1,0 +1,18 @@
+Header: src/extensions/sonic/include/sonic/simd.hpp
+  Behavior:
+    Unroll a fixed number of calls using integral constants for indices
+    including short final tiles. Supply float32 operations for one scalar,
+    eight AVX lanes and, when AVX512F is available, sixteen lanes. Support
+    unaligned loads and stores, multiply each weight by a broadcast input and
+    add to the accumulator, and clamp negative values to zero for ReLU. Report
+    the widest compiled vector width.
+  Examples:
+    Given:
+      avx512f: false
+      scalar: 3
+      weight: -2
+      accumulator: 1
+    Expect:
+      max_lanes: 8
+      product_plus_sum: -5
+      relu: 0

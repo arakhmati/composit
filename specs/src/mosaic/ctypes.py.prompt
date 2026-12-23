@@ -1,0 +1,17 @@
+Script: src/mosaic/ctypes.py
+  Behavior:
+    Map NumPy dtypes float32, float64 and int64 to c_float, c_double and
+    c_int64 and to C++ names float, double and int64_t. Cast each data
+    address to its typed pointer. For an iterable of arrays, materialize it
+    once, assert exactly one distinct dtype and fill an ordered ctypes array
+    of pointers. Unsupported dtypes raise KeyError.
+  Examples:
+    Given:
+      dtypes: ["float32","float32"]
+    Expect:
+      pointer_count: 2
+      pointee: "c_float"
+    Given:
+      dtypes: ["int64","float64"]
+    Expect:
+      error: "AssertionError"

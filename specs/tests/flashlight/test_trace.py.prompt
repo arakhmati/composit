@@ -1,0 +1,27 @@
+Test: tests/flashlight/test_trace.py
+  Behavior:
+    Trace modules and functions, asserting no premature input reads and only
+    lazy Composit operations. Compare nested and shared outputs, preserved
+    weights and inputs after mutation, separate traces, colliding argument
+    and parameter names, buffers and constants. Check mixed precision and
+    complex absolute values, arithmetic, reductions, slicing, split,
+    concatenation, embedding and promotion against PyTorch with strict shape
+    and dtype checks. Require UnsupportedOperation during trace for floor,
+    max indices, approximate GELU, grouped convolution, causal attention,
+    input mutation and bfloat16.
+  Examples:
+    Given:
+      x: [[1,2]]
+      linear_weights: [[1,-2],[3,4]]
+      bias: [1,1]
+      activation: "relu"
+    Expect:
+      result: [[0,12]]
+      reads_before_evaluation: 0
+      reads_after_evaluation: 1
+    Given:
+      operation: "inplace_relu"
+      input: [-1,2]
+    Expect:
+      error: "UnsupportedOperation"
+      input_after: [-1,2]

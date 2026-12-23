@@ -1,0 +1,21 @@
+Test: tests/extensions/pyimmer/test_map.py
+  Behavior:
+    Use pytest to cover empty and dict-based pmap construction, membership,
+    indexing, missing keys, get defaults and persistent set and update. Test
+    updates from both dicts and persistent maps. Check direct iteration and
+    keys, values and items on zero through three entries. Match mixed string
+    and integer keys without assuming iteration order.
+  Examples:
+    Given:
+      original: {}
+      set_item: ["key", "value"]
+    Expect:
+      original_length: 0
+      new_length: 1
+      lookup: "value"
+    Given:
+      original: {}
+      key: "key"
+    Expect:
+      contains: false
+      subscript_error: "KeyError"

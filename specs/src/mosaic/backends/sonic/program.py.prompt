@@ -1,0 +1,24 @@
+Script: src/mosaic/backends/sonic/program.py
+  Behavior:
+    Serialize nodes in topological order into one constexpr C++ graph,
+    preserving operand order, shapes, dtype flags, output slots, packing and
+    operation metadata. Validate image, matmul, embedding and pointwise
+    shapes. Normalize negative axes modulo rank, reverse unspecified
+    transpose axes and reduce all axes when omitted. Number inputs and frozen
+    weights separately, deduplicate packing initializers and preserve
+    requested result order including repeats. Parameterize fusion, reuse,
+    thread count and arena capacities. Emit plan and memory queries, aligned
+    allocation and release, optional worker startup and the run_model ABI.
+  Examples:
+    Given:
+      operation: "transpose"
+      input_shape: [2,3,5]
+      axes: [-1,0,1]
+    Expect:
+      normalized_axes: [2,0,1]
+    Given:
+      topological_order: ["x","y","z"]
+      outputs: ["z","y","z"]
+    Expect:
+      results: [2,1,2]
+      external_slot_for_z: 0

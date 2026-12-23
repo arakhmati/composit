@@ -1,0 +1,20 @@
+Script: src/composit/types.py
+  Behavior:
+    Provide a persistent Node with a required string name and
+    deterministic_hash. A LazyTensor holds a graph, node and integer output
+    index defaulting to zero. Read the name from the node and select shape
+    and dtype at that output index from graph node metadata. Rank counts
+    dimensions. For visualization compose the tensor graphs, label nodes with
+    node, operation class and shapes on successive lines, flattening a single
+    shape, then pass rendering options through to visualize_graph.
+  Examples:
+    Given:
+      name: "split"
+      output_index: 1
+      shapes: [[2],[3,1]]
+      dtypes: ["float32","int32"]
+    Expect:
+      shape: [3,1]
+      rank: 2
+      dtype: "int32"
+      name: "split"

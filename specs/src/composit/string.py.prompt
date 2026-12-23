@@ -1,0 +1,15 @@
+Script: src/composit/string.py
+  Behavior:
+    Generate a suffix by choosing one lowercase hexadecimal character per
+    position from abcdef0123456789 with random.choice. Default to length ten
+    and let an empty range produce the empty string.
+  Examples:
+    Given:
+      num_characters: 3
+      choices: ["f","0","a"]
+    Expect:
+      result: "f0a"
+    Given:
+      num_characters: 0
+    Expect:
+      result: ""

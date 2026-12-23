@@ -1,0 +1,29 @@
+Test: tests/composit/nn/test_chain_rule.py
+  Behavior:
+    Compare evaluated lazy reverse gradients against PyTorch autograd using
+    matching operands and upstream gradients. Exercise batched matrix
+    multiplication, add, subtract, multiply and divide including a second
+    input broadcast across two axes. Check accumulation when the same product
+    contributes twice and a sum keeps its last dimension. Test inverse
+    transpose, reshape, a single selected split and the sum of three splits.
+    Cover exponential, square root, square, GELU and maximum and mean over
+    axis two with dimensions retained. For the exponential use a double
+    precision reference calculation, float32 input gradients and tolerances
+    1e-5 relative and 1e-8 absolute without equal NaNs.
+  Examples:
+    Given:
+      operation: "add"
+      left: [5,25,15]
+      right: [5,1,1]
+    Expect:
+      gradient_shapes: [[5,25,15],[5,1,1]]
+      right_reduction_axes: [1,2]
+    Given:
+      operation: "split"
+      input_shape: [5,25,15,3]
+      axis: 2
+      slice_size: 5
+      seeded_output: 1
+    Expect:
+      gradient_shape: [5,25,15,3]
+      zero_gradient_outputs: [0,2]

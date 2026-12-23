@@ -1,0 +1,13 @@
+Header: src/extensions/sonic/include/sonic/stride.hpp
+  Behavior:
+    For a nonempty static shape, form row-major strides recursively. Each
+    stride is the product of the dimensions after its axis. The last stride is
+    one. Require a matching number of tuple indices at compile time and sum
+    index times stride over all axes to obtain the flat offset.
+  Examples:
+    Given:
+      shape: [3, 4, 8]
+      indices: [2, 3, 1]
+    Expect:
+      strides: [32, 8, 1]
+      offset: 89

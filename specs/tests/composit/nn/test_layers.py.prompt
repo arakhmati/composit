@@ -1,0 +1,24 @@
+Test: tests/composit/nn/test_layers.py
+  Behavior:
+    Compare evaluated Composit layer and group normalization with Torch
+    eval-mode modules using matching float32 inputs, learned scale and bias.
+    Normalize the last axis of the sequence input. For images use channel
+    axis one, seed both generators with zero and reshape scale and bias to
+    channel by one by one. Match shapes and compare with absolute tolerance
+    1e-5.
+  Examples:
+    Given:
+      layer: "group_norm"
+      input_shape: [2,128,64,16]
+      groups: 32
+    Expect:
+      channels_per_group: 4
+      weight_shape: [128,1,1]
+      result_shape: [2,128,64,16]
+      allclose: true
+    Given:
+      layer: "layer_norm"
+      shape: [2,128,768]
+    Expect:
+      normalized_width: 768
+      allclose: true

@@ -1,0 +1,16 @@
+Script: install.sh
+  Behavior:
+    From the repository root check Python 3.15 and Poetry, pass all options
+    to install_native_deps.sh and stop on failure. Select g++-14 when the
+    default GCC is older than 14 and CXX was unset. Preserve a user choice.
+    Show how to reuse the compiler setting, select python3.15 for Poetry
+    and install the locked environment after native setup.
+  Examples:
+    Given:
+      args: ["-o"]
+      default_gcc: 13
+      CXX: ""
+    Expect:
+      native_args: ["-o"]
+      CXX: "g++-14"
+      final_command: "poetry install"

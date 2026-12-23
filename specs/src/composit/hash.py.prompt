@@ -1,0 +1,14 @@
+Script: src/composit/hash.py
+  Behavior:
+    Return Adler-32 of the bytes produced by pickle protocol 4. Pin this
+    serialization explicitly so a change to the default protocol cannot
+    change node hashes. Preserve the input type when serializing.
+  Examples:
+    Given:
+      value: 1
+    Expect:
+      result: 61210879
+    Given:
+      value: "x"
+    Expect:
+      result: 372310758

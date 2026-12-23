@@ -1,0 +1,22 @@
+Test: tests/mosaic/backends/sonic/test_softmax.py
+  Behavior:
+    Require last-axis softmax to subtract the maximum, exponentiate and
+    divide by the float32 cast of the double-precision sum. Check zero
+    scratch, negative shifts, tails and inline changing masks and scales.
+    Compare NaN, infinity and singly unmasked rows. Prevent fusion when
+    exponentials are requested, the axis differs or reduced dimensions are
+    dropped and column broadcasting would change.
+  Examples:
+    Given:
+      shape: [2,9,17]
+      axis: 2
+    Expect:
+      step: "softmax"
+      arena_bytes: 0
+    Given:
+      row_width: 19
+      finite_indices: [0]
+      others: "negative infinity"
+    Expect:
+      probability_at_zero: 1
+      remaining_sum: 0

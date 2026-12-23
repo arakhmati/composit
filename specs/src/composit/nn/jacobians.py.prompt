@@ -1,0 +1,32 @@
+Script: src/composit/nn/jacobians.py
+  Behavior:
+    Construct lazy reverse gradients from upstream g. For A @ B compute g @
+    transpose(B) and transpose(A) @ g on the last two dimensions, summing
+    extra leading batch axes on the second gradient. For x+y, x-y, x*y and
+    x/y return respectively (g,g), (g,-g), (g*y,g*x) and (g/y,-g*x/y²).
+    Reduce the second gradient on expanded axes with dimensions retained,
+    except sum axes zero and one for a vector broadcast to rank three. Invert
+    transpose permutations, restore original reshape dimensions and
+    concatenate split gradients on the split axis. Broadcast sum gradients to
+    the input. Max sends the full gradient to each tied maximum. Mean divides
+    by the sum of selected axis lengths in this implementation. Variance
+    raises NotImplementedError. Multiply g by 1/(2 sqrt(x)), CDF(x)+x PDF(x)
+    or exp(x) for square root, GELU or exponential respectively.
+  Examples:
+    Given:
+      operation: "divide"
+      x: [6.0]
+      y: [3.0]
+      incoming: [3.0]
+    Expect:
+      gradients: [[1.0],[-2.0]]
+    Given:
+      operation: "max"
+      x: [2,2,1]
+      incoming: [4]
+    Expect:
+      gradient: [4,4,0]
+    Given:
+      operation: "var"
+    Expect:
+      error: "NotImplementedError"

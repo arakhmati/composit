@@ -1,0 +1,35 @@
+Script: src/composit/numpy/operations.py
+  Behavior:
+    Wrap arrays as lazy inputs, reusing existing tensors. Assign supplied or
+    random names to asarray and zero-filled ndarray inputs. Name zeros, ones
+    and arange from their calls. Implement square by multiplication. Install
+    lazy NumPy abs, exp, sqrt, reciprocal, sin, cos, tanh, log, reshape,
+    transpose, split, sum, max, mean, var, broadcast_to, power, concatenate
+    and dtype casting. Bind addition, subtraction, multiplication, division
+    and matrix multiplication to tensor operators. For integer or all-integer
+    coordinate reads use an integer array input whose scalar form becomes a
+    one-element index tuple. Represent slice, integer and ellipsis components
+    as persistent records in mixed indices. Reject unsupported index
+    components. For set_item, write values into a copy so the old array stays
+    unchanged.
+  Examples:
+    Given:
+      operation: "get_item"
+      array: [[1,2],[3,4]]
+      indices: [1,0]
+    Expect:
+      value: 3
+      shape: []
+    Given:
+      operation: "set_item"
+      array: [[1,2],[3,4]]
+      indices: ["slice(None)",1]
+      values: [7,8]
+    Expect:
+      result: [[1,7],[3,8]]
+      original: [[1,2],[3,4]]
+    Given:
+      operation: "square"
+      array: [-2,3]
+    Expect:
+      result: [4,9]

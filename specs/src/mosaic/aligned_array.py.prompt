@@ -1,0 +1,23 @@
+Script: src/mosaic/aligned_array.py
+  Behavior:
+    Allocate uninitialized NumPy storage for product(shape) times dtype item
+    size plus one alignment interval, then start the array at offset
+    (-address) modulo alignment. Default to 32 bytes for both explicit shape
+    and like-array allocation. align_array defaults to 1024 bytes and reuses
+    an aligned input by identity. Otherwise copy its values into a new
+    aligned array of the same shape and dtype.
+  Examples:
+    Given:
+      shape: [2,3]
+      dtype: "float32"
+      base_remainder: 8
+      alignment: 32
+    Expect:
+      byte_offset: 24
+      payload_bytes: 24
+      allocation_bytes: 56
+    Given:
+      operation: "align_array"
+      address: 2048
+    Expect:
+      same_object: true

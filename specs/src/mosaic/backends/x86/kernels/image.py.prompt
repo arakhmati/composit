@@ -1,0 +1,22 @@
+Script: src/mosaic/backends/x86/kernels/image.py
+  Behavior:
+    Generate float32 contiguous rank-four NHWC kernels for OHWI convolution,
+    max pooling and nearest 2x interpolation. Check channels and output shape
+    with each window extent floor((size + 2*padding - kernel)/stride)+1. Skip
+    out-of-bounds pixels and propagate NaNs in max pooling. For convolution
+    pack panels when output channels are divisible by 32, output area at
+    least 49 and width at least four. Otherwise use direct dot products.
+    Above 1536 elements per filter pack one row at a time, otherwise all
+    rows. Reserve 64 floats per panel element per worker. Parallelize from
+    4194304 multiply-accumulates.
+  Examples:
+    Given:
+      input: [1,7,7,64]
+      filter: [32,3,3,64]
+      padding: [1,1]
+      strides: [1,1]
+    Expect:
+      shape: [1,7,7,32]
+      packed: true
+      scratch_bytes: 147456
+      parallel: false

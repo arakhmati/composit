@@ -1,0 +1,22 @@
+Script: src/mosaic/backends/sonic/__init__.py
+  Behavior:
+    Validate every graph node before Sonic allocation and compilation. Reject
+    custom schemes, empty dimensions, unsupported operations, non-C reshape
+    and reductions with initial or where. Accept float32 image, pointwise,
+    reshape, transpose, matmul, input and reduction operations with float32
+    operands. Allow int64 inputs and reshapes, and require int64 indices plus
+    float32 weights and output for embedding. Report unsupported
+    configurations with NotImplementedError.
+  Examples:
+    Given:
+      operation: "embedding"
+      operands: ["int64","float32"]
+      output: "float32"
+      shape: [1,2,8]
+    Expect:
+      valid: true
+    Given:
+      operation: "sum"
+      where: true
+    Expect:
+      error: "NotImplementedError"

@@ -1,0 +1,21 @@
+Test: tests/networkx_compatibility_tests/test_multigraph.py
+  Behavior:
+    Extend the NetworkX graph tester for parallel undirected edges keyed
+    within each neighbor entry. Cover adjacency, key lookup, directed
+    conversion, multigraph dictionary input, missing edges, self-loops,
+    shared edge attributes and shallow versus deep copies. Verify bulk
+    insertion with explicit keys, data and default attributes, conflicting
+    keys, malformed tuples and removal by key or endpoints. Test edge-induced
+    subgraphs and custom dictionary factories.
+  Examples:
+    Given:
+      edges: [[0,1],[0,1,{"weight":3}]]
+    Expect:
+      edge_count: 2
+      keys: [0,1]
+      weight_at_key_one: 3
+      reverse_shares_data: true
+    Given:
+      edges: [[0,1,1,{}],[0,1]]
+    Expect:
+      edge_count: 2

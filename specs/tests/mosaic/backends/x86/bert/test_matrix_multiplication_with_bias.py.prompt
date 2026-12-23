@@ -1,0 +1,14 @@
+Test: tests/mosaic/backends/x86/bert/test_matrix_multiplication_with_bias.py
+  Behavior:
+    Compare Mosaic and Composit projection plus bias on a BERT-sized hidden
+    state. Exercise both fusion modes with and without L1 tiling, transposing
+    the weight layout and broadcasting bias over sequence positions. Require
+    NumPy allclose.
+  Examples:
+    Given:
+      batch: 1
+      sequence: 128
+      hidden: 768
+    Expect:
+      output_shape: [1,128,768]
+      configurations: 4

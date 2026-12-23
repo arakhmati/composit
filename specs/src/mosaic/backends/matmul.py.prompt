@@ -1,0 +1,20 @@
+Script: src/mosaic/backends/matmul.py
+  Behavior:
+    Generate the right matrix batch index from a flat left batch. Use zero
+    for an unbatched weight and the input expression for identical shapes.
+    Right-align batch axes. For each non-singleton right axis require an
+    equal left dimension and add its left coordinate times the product of
+    trailing right dimensions. Reject extra or incompatible right axes.
+  Examples:
+    Given:
+      batch: 5
+      left_shape: [2,3]
+      right_shape: [2,1]
+    Expect:
+      index: 1
+    Given:
+      batch: 2
+      left_shape: [2,3]
+      right_shape: [4]
+    Expect:
+      error: "ValueError"

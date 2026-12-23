@@ -1,0 +1,14 @@
+Script: src/mosaic/backends/x86/kernels/tilize.py
+  Behavior:
+    Emit nested native loops over the tile hierarchy. Compute each level
+    offset by flattening its indices and multiplying by the next tile volume.
+    Apply transposed layouts to the mapping. Recover logical coordinates from
+    the weighted contributions of each level and copy the row-major element
+    into its tiled position.
+  Examples:
+    Given:
+      shape: [2,4]
+      tile: [2,2]
+      flat_input: [0,1,2,3,4,5,6,7]
+    Expect:
+      flat_output: [0,1,4,5,2,3,6,7]

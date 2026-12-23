@@ -1,0 +1,15 @@
+Test: tests/mosaic/backends/x86/kernels/test_embedding.py
+  Behavior:
+    Benchmark embedding lookup with Torch comparison enabled and validate the
+    generated lookup against reference rows. Combine full and shortened
+    sequence tiles with full or blocked weight tiles and restore the logical
+    output before comparison.
+  Examples:
+    Given:
+      ids: [1,128]
+      table: [16,256]
+      id_tile: [1,32]
+      weight_tile: [1,32]
+    Expect:
+      output: [1,128,256]
+      iterations: 1000

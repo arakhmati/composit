@@ -1,0 +1,15 @@
+Header: src/extensions/sonic/include/sonic/shape.hpp
+  Behavior:
+    Expose compile-time rank as the number of size_t dimensions and volume as
+    their product starting at one. Preserve zero extents.
+  Examples:
+    Given:
+      dimensions: [3, 4, 8]
+    Expect:
+      rank: 3
+      volume: 96
+    Given:
+      dimensions: []
+    Expect:
+      rank: 0
+      volume: 1

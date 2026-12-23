@@ -1,0 +1,11 @@
+Script: src/composit/__init__.py
+  Behavior:
+    Expose the lazy NumPy interface at the composit package root. Load the
+    numpy and nn subpackages, re-export the public names from numpy and make
+    the graph visualization function from types available.
+  Examples:
+    Given:
+      import_module: "composit"
+    Expect:
+      exports: ["numpy","nn","asarray","evaluate","visualize"]
+      evaluate_origin: "composit.numpy.evaluate"

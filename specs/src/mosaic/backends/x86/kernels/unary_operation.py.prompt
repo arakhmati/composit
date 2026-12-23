@@ -1,0 +1,22 @@
+Script: src/mosaic/backends/x86/kernels/unary_operation.py
+  Behavior:
+    Generate float32 math over all tiles, preserving positions. Cover exp,
+    sqrt with negative roots yielding NaN, ReLU clamping negative values,
+    SiLU as x divided by 1+exp(-x) and GELU as x times (1+erf(x/sqrt(2)))
+    divided by two. For contiguous atomic GELU with at least eight values use
+    eight-wide vector erf when the Linux math library exports it, and handle
+    the remainder scalarly.
+  Examples:
+    Given:
+      operation: "relu"
+      input: [-2,0,3]
+    Expect:
+      result: [0,0,3]
+    Given:
+      operation: "gelu"
+      count: 11
+      atomic: true
+      vector_erf: true
+    Expect:
+      vector_groups: 1
+      tail: 3

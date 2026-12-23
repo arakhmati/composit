@@ -1,0 +1,21 @@
+Test: tests/mosaic/backends/sonic/test_arena.py
+  Behavior:
+    Exercise compile-time arena placement, limits and first-fitting
+    capacities. Round temporary float32 bytes up to 64. Check exact manual
+    bindings, wrong dtype, alignment, undersizing, overlaps, canaries and
+    independent repeated calls. Preserve reshape aliases and requested
+    outputs with frozen bias, allow zero-byte external views and compile
+    static placement assertions.
+  Examples:
+    Given:
+      unfused_intermediate_floats: 16385
+      candidates: [65536,1048576,2097152]
+    Expect:
+      required_bytes: 65600
+      arena_bytes: 1048576
+      attempts: 2
+    Given:
+      unfused_intermediate_floats: 16385
+      limit: 0
+    Expect:
+      error: "MemoryError"

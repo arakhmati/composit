@@ -1,0 +1,10 @@
+Script: tests/extensions/sonic/module_tests/bert_query/__init__.py
+  Behavior:
+    Mark tests.extensions.sonic.module_tests.bert_query as a Python test
+    package. Keep imports free of setup, compilation and test execution.
+  Examples:
+    Given:
+      import_module: "tests.extensions.sonic.module_tests.bert_query"
+    Expect:
+      package: "tests.extensions.sonic.module_tests.bert_query"
+      tests_run: 0

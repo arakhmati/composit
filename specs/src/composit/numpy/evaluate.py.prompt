@@ -1,0 +1,22 @@
+Script: src/composit/numpy/evaluate.py
+  Behavior:
+    Compose all output graphs and run nodes once in topological order with
+    operands fetched by source node and output index in input order. Convert
+    scalars into zero-dimensional arrays. Cache arrays at index zero and list
+    items at consecutive output indices. Raise RuntimeError for other result
+    types. Return a single requested array directly or a list in request
+    order.
+  Examples:
+    Given:
+      split_input: [1,2,3,4]
+      parts: 2
+      requested_indices: [1,0,1]
+    Expect:
+      result: [[3,4],[1,2],[3,4]]
+      split_calls: 1
+    Given:
+      operation: "sum"
+      values: [1,2]
+    Expect:
+      value: 3
+      shape: []

@@ -1,0 +1,37 @@
+Script: src/composit/multidigraph.py
+  Behavior:
+    Implement a persistent directed multigraph with node and graph attributes
+    and mirrored predecessor and successor maps of keyed edge data. Preserve
+    old versions on updates. Merge node attributes, letting individual
+    attributes override bulk defaults. Add missing endpoints automatically.
+    Default an edge key to zero or the largest existing key plus one. An
+    explicit key replaces that edge's data. Accept pairs, triples with data
+    and quadruples with key and data. Remove the largest key by default and
+    raise NetworkXError for a missing edge. Serve NetworkX node, adjacency,
+    degree and keyed edge views with multiplicity, weights and node
+    filtering. Convert to and from NetworkX with metadata, support undirected
+    conversion, subgraphs and topological order. Reverse without copying by
+    swapping the maps. Compose all node records before keyed edges. For
+    graph-node merges, when all nonempty operand dependencies already exist,
+    add only the selected node and incoming edges. Otherwise merge maps down
+    to individual keys. Draw each node and each keyed edge through callbacks,
+    optionally render a temporary SVG, wait for the timeout and remove the
+    two generated files.
+  Examples:
+    Given:
+      edges: [[1,2,3,{"weight":5}],[1,2,{"weight":4}]]
+    Expect:
+      keys: [3,4]
+      weighted_out_degree_1: 9
+      weighted_in_degree_2: 9
+    Given:
+      keys: [3,4]
+      remove_key: null
+    Expect:
+      original_keys: [3,4]
+      updated_keys: [3]
+    Given:
+      edges: [[1,2]]
+      remove: [2,1]
+    Expect:
+      error: "NetworkXError"

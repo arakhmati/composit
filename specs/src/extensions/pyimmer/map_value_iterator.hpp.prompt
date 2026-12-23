@@ -1,0 +1,15 @@
+Header: src/extensions/pyimmer/map_value_iterator.hpp
+  Behavior:
+    Implement py_immer_map_value_iterator as a self-iterating CPython object.
+    Hold the supplied persistent map, start at its first entry and capture its
+    size. On each next call return the value from the second member of the
+    current entry and advance the cursor and index together. Once the index
+    reaches the captured size, signal exhaustion on every subsequent call.
+  Examples:
+    Given:
+      mapping: {"x": 7}
+      method: "values"
+    Expect:
+      first: 7
+      second: "StopIteration"
+      third: "StopIteration"

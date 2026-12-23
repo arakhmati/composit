@@ -1,0 +1,13 @@
+Script: tests/extensions/sonic/module_tests/add/template.jinja.cpp
+  Behavior:
+    Render the size as a compile-time constant. Expose a C-linkage run
+    function accepting two float input buffers and one output. Construct
+    equal-length lazy vectors, add corresponding elements and evaluate
+    directly to the output in eight-float groups.
+  Examples:
+    Given:
+      size: 8
+      left: [1, 2, 3, 4, 5, 6, 7, 8]
+      right: [2, -3, 1, 0, 1, -1, 2, 1]
+    Expect:
+      output: [3, -1, 4, 4, 6, 5, 9, 9]

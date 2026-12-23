@@ -1,0 +1,20 @@
+Script: src/composit/nn/numpy_functions.py
+  Behavior:
+    Look up each token in a batch by sequence array in a two-dimensional
+    embedding table, preserving table dtype and appending hidden width.
+    Vectorize the math error function. Compute standard normal CDF as half of
+    one plus erf(x/sqrt(2)) and PDF as exp(-x²/2)/sqrt(2π), casting both to
+    input dtype. GELU is x times CDF(x). Compute sigmoid as 1/(1+exp(-x)).
+  Examples:
+    Given:
+      tokens: [[1,0]]
+      weights: [[1,2],[3,4]]
+    Expect:
+      embedding: [[[3,4],[1,2]]]
+    Given:
+      x: 0.0
+    Expect:
+      cdf: 0.5
+      pdf: 0.3989422804014327
+      gelu: 0.0
+      sigmoid: 0.5

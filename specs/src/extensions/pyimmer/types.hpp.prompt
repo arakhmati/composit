@@ -1,0 +1,15 @@
+Header: src/extensions/pyimmer/types.hpp
+  Behavior:
+    Define immer_map_t over Python object wrappers for both keys and values
+    using the wrapper hash, equality and Python memory policy. Place the
+    CPython object header first in each exposed type. The map owns the
+    persistent collection. Key, value and item iterators each store an owner
+    pointer, native iterator, signed index and length.
+  Examples:
+    Given:
+      type_name: "py_immer_map_key_iterator_t"
+    Expect:
+      owner_type: "py_immer_map_t*"
+      cursor_type: "immer_map_t::iterator"
+      index_type: "Py_ssize_t"
+      length_type: "Py_ssize_t"

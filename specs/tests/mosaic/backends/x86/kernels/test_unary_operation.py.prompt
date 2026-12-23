@@ -1,0 +1,20 @@
+Test: tests/mosaic/backends/x86/kernels/test_unary_operation.py
+  Behavior:
+    Compile and time tiled exp, sqrt and GELU kernels against references.
+    Test ReLU and SiLU image data and GELU extremes, vector tail and forced
+    scalar path. Compare sqrt exceptional inputs to NumPy and verify signs of
+    both zeros after sqrt and GELU.
+  Examples:
+    Given:
+      operation: "sqrt"
+      inputs: ["-0.0","+0.0"]
+    Expect:
+      signbits: [true,false]
+    Given:
+      operation: "gelu"
+      shape: [1,128,128]
+      tile: [1,64,64]
+    Expect:
+      iterations: 1000
+      rtol: 0.000001
+      atol: 0.00001

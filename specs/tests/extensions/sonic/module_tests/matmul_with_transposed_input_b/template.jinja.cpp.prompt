@@ -1,0 +1,14 @@
+Script: tests/extensions/sonic/module_tests/matmul_with_transposed_input_b/template.jinja.cpp
+  Behavior:
+    Specialize the C-linkage run function with batch size, M, K and N. Wrap
+    the batch by M by K input and shared N by K weights as lazy float tensors.
+    Accumulate each input row dotted with the corresponding weight row into
+    caller-supplied batch by M by N storage. Invoke the expression before
+    returning. Start from zero for a fresh product.
+  Examples:
+    Given:
+      input: [[[2, 3]]]
+      weights: [[1, 3], [2, 4]]
+      initial_output: [[[0, 0]]]
+    Expect:
+      output: [[[11, 16]]]

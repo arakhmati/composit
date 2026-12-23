@@ -1,0 +1,18 @@
+Script: src/mosaic/tilelab/pygame.py
+  Behavior:
+    Visualize the last two dimensions as one-pixel rectangle outlines at 50
+    pixels per unit. Use green, white, red and blue by depth, flip the
+    display and stop at a Tile. Visit child indices in order with a
+    four-pixel inset per side per level. Debug on a 1000 by 1000 surface with
+    an optional second tensor one unit to the right, processing events until
+    quit.
+  Examples:
+    Given:
+      shape: [3,2,4]
+      level: 0
+      x: 0
+      y: 0
+    Expect:
+      rectangle: [0,0,200,100]
+      color: [0,255,0]
+      second_tensor_x: 250

@@ -1,0 +1,31 @@
+Script: src/mosaic/tilelab/tile_view.py
+  Behavior:
+    Propagate views in topological order from input schemes and cache by node
+    and output index. Use contiguous whole-tensor and scalar levels for
+    unspecified inputs and image operators. Append embedding width to the ID
+    dimensions, or replace the last left dimension by right width for matmul,
+    also at each tile level. Binary operations inherit the left view,
+    retiling equal-volume right operands with different hierarchies. Unary
+    operations keep their input view. For same-rank reductions with axes set
+    reduced dimensions to one, else use contiguous output. Transpose shapes
+    and levels by the permutation. Reshape to the inferred shape, using a
+    contiguous view for at most two levels and (1,t,1,t) on rank increase or
+    (1,t,t) otherwise for final tile extent t. Retiling changes hierarchy
+    without emitting steps. Reject unknown operations.
+  Examples:
+    Given:
+      operation: "matmul"
+      left: [1,32,64]
+      right: [64,16]
+      left_tile: [1,16,16]
+      right_tile: [16,8]
+    Expect:
+      shape: [1,32,16]
+      tile: [1,16,8]
+    Given:
+      operation: "sum"
+      shape: [3,5]
+      axis: -1
+      keepdims: true
+    Expect:
+      shape: [3,1]

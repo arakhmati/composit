@@ -1,0 +1,17 @@
+Test: tests/mosaic/backends/sonic/test_image.py
+  Behavior:
+    Compare NHWC convolutions to Composit across strides, padding, scalar
+    panels, channel chunks, parallelism and updated dynamic inputs or
+    weights. Verify pooling and nearest interpolation. Compare frozen
+    Winograd kernels to Torch, check inlined upsampling, bias and reduced
+    scratch against materialization, and verify shared frozen filter panels
+    with multiple strides.
+  Examples:
+    Given:
+      input: [2,5,7,3]
+      filters: [5,2,3,3]
+      strides: [2,1]
+      padding: [1,2]
+    Expect:
+      output: [2,3,9,5]
+      arena_bytes: 128

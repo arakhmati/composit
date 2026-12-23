@@ -1,0 +1,19 @@
+Script: src/extensions/pyimmer/module.cpp
+  Behavior:
+    Require C++26 and expose a CPython extension initialized by
+    PyInit_pyimmer. Register pmap as a variable-argument factory, ready the
+    PMap type and its key, value and item iterator types, then add them to the
+    module. Return a null pointer on module creation or type readiness
+    failure.
+  Examples:
+    Given:
+      module: "pyimmer"
+      factory: "pmap"
+      args: []
+    Expect:
+      type_name: "pyimmer.PMap"
+      length: 0
+    Given:
+      cplusplus: 202302
+    Expect:
+      compilation_succeeds: false

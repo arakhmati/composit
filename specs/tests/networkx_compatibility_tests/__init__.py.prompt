@@ -1,0 +1,9 @@
+Script: tests/networkx_compatibility_tests/__init__.py
+  Behavior:
+    Mark the NetworkX compatibility tests for relative imports between the
+    graph tester modules. Keep the initializer empty.
+  Examples:
+    Given:
+      import_module: "tests.networkx_compatibility_tests"
+    Expect:
+      defined_symbols: []

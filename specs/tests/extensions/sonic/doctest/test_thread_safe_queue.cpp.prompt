@@ -1,0 +1,18 @@
+Test: tests/extensions/sonic/doctest/test_thread_safe_queue.cpp
+  Behavior:
+    Check size and emptiness for an empty queue, a single push and pop, and
+    three FIFO transfers. Verify that a callable changes captured state only
+    when invoked. Run two consumers that yield when idle, submit two batches
+    of atomic decrement tasks, wait for each counter to reach zero, stop and
+    join both workers and assert the total number executed.
+  Examples:
+    Given:
+      push: [123, 321, 456]
+    Expect:
+      popped: [123, 321, 456]
+      sizes_after_pop: [2, 1, 0]
+    Given:
+      consumers: 2
+      batches: [2, 3]
+    Expect:
+      executed: 5

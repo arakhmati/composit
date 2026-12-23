@@ -1,0 +1,34 @@
+Test: tests/flashlight/test_dynamic_shapes.py
+  Behavior:
+    Exercise reusable exports for changing batch and sequence dimensions
+    while prohibiting repeated export and original model execution. Verify
+    parameter snapshots, safe mutable results, independent placeholders for
+    shared examples, nested shapes, keyword inputs, symbolic reshape, slicing
+    and broadcast. Reject mismatched types, ranks, bounds, shared dimensions,
+    parity, singleton branches and nondivisible derived dimensions. Check
+    that lazy inputs are read once on evaluation. Count graph builds and
+    reuse for smaller compatible batches, explicit exact shapes and images.
+    Ensure real rows drive reductions and batch-dependent constants are
+    recomputed. Confirm unsupported functions fail while tracing.
+  Examples:
+    Given:
+      initial_batch: 8
+      operation: "sin"
+      batches: [3,3,3,3,2]
+      exact_shape: [false,true,true,false,false]
+    Expect:
+      graph_capacities: [8,3,3,3,3]
+    Given:
+      batch: "2 * groups"
+      groups_min: 2
+      groups_max: 6
+      actual: 7
+    Expect:
+      error: "ValueError"
+    Given:
+      weight: 3
+      bias: 2
+      input: [[1],[1]]
+      overwrite_previous_outputs: 0
+    Expect:
+      next_result: [[5],[5]]

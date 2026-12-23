@@ -1,0 +1,20 @@
+Script: src/mosaic/tilelab/tile.py
+  Behavior:
+    Build nested persistent tile configurations from a TileView. When more
+    than one level remains after the current one, require matching shape and
+    tile ranks, recurse on the tile shape and count tiles per axis by integer
+    division. Otherwise store an atomic level with one tile per scalar. For
+    tilization, group counts by axis then depth, reshape, permute into
+    depth-major order with each level’s layout and flatten into aligned
+    storage. Reconstruct by reshaping to concatenated counts, interleaving by
+    axis and restoring the logical shape.
+  Examples:
+    Given:
+      shape: [4,4]
+      hierarchy: ["outer","inner","scalar"]
+      outer_tile: [2,2]
+      layout: "default"
+    Expect:
+      counts: [2,2,2,2]
+      tilize_order: [0,2,1,3]
+      first_tile_flat_indices: [0,1,4,5]

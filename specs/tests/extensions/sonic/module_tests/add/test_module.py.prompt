@@ -1,0 +1,17 @@
+Test: tests/extensions/sonic/module_tests/add/test_module.py
+  Behavior:
+    Render the size-specific C++ addition template and compile it with the
+    Sonic headers. Load run via ctypes and pass aligned input and output
+    buffers. For two random float32 vectors of length 2^20, compare against
+    PyTorch addition with absolute and relative tolerance 1e-5. Benchmark
+    Torch, NumPy and Sonic including input generation.
+  Examples:
+    Given:
+      size: 1048576
+      left_first: 1.25
+      right_first: -0.75
+    Expect:
+      output_size: 1048576
+      first_sum: 0.5
+      atol: 1e-05
+      rtol: 1e-05

@@ -1,0 +1,8 @@
+Script: tests/composit/nn/__init__.py
+  Behavior:
+    Mark the neural network test package. Keep the initializer empty.
+  Examples:
+    Given:
+      import_module: "tests.composit.nn"
+    Expect:
+      defined_symbols: []

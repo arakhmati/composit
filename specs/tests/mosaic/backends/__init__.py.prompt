@@ -1,0 +1,9 @@
+Script: tests/mosaic/backends/__init__.py
+  Behavior:
+    Mark tests.mosaic.backends as a Python package. Keep the initializer
+    empty so importing the package adds no explicit exports or startup work.
+  Examples:
+    Given:
+      module: "tests.mosaic.backends"
+    Expect:
+      declared_exports: []

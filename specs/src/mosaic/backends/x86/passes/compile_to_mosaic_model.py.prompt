@@ -1,0 +1,21 @@
+Script: src/mosaic/backends/x86/passes/compile_to_mosaic_model.py
+  Behavior:
+    Compose requested graphs after detecting distinct input bindings with one
+    name, except scalar literals named by value and dtype. Require a single
+    output per operation. Propagate tile views and reject empty dimensions
+    and mismatched shapes. Insert layout conversion nodes only for custom
+    schemes. Create the output directory and allocate buffers, protecting
+    requested outputs. Compile a fused model entry point or per-node runners
+    according to fuse_kernels.
+  Examples:
+    Given:
+      custom_scheme: false
+      fuse_kernels: true
+    Expect:
+      conversions_inserted: false
+      model: "ModelWithKernelFusion"
+    Given:
+      input_names: ["x","x"]
+      distinct_bindings: true
+    Expect:
+      error: "ValueError"

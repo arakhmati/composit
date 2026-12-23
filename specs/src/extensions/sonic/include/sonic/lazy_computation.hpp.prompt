@@ -1,0 +1,32 @@
+Header: src/extensions/sonic/include/sonic/lazy_computation.hpp
+  Behavior:
+    Carry static type, shape and strides with a callable producing a tensor or
+    expression. Wrap external storage and aligned arrays. Generate zero-based
+    arange and uniform [-1,1) values using mt19937 seeded with zero. Reshape
+    only equal volumes, materializing noncontiguous input first. Transpose by
+    permuting both shape and strides. Materialize with evaluate or write to
+    caller memory with evaluate_to.
+
+    Compose addition, exp, sqrt, abs, in-place bias addition and division. For
+    rank-four softmax subtract the maximum of zero and the row entries,
+    exponentiate, sum and divide on the last axis. Support batched matrix
+    products and attention head products. Accumulate into supplied output or a
+    zero-initialized tensor. Use 32-wide tiles when matrix dimensions permit,
+    vectorize complete eight-lane dimensions and use scalar fallback for
+    incompatible shapes. For a transposed right input reduce products along
+    its final axis. Implement the two linear variants by adding bias after
+    multiplication.
+  Examples:
+    Given:
+      shape: [1, 3, 2, 4]
+      transpose: [0, 2, 1, 3]
+    Expect:
+      output_shape: [1, 2, 3, 4]
+      strides: [24, 4, 8, 1]
+    Given:
+      operation: "linear_with_transposed_input_b"
+      input: [[[2, 1]]]
+      weights: [[1, 3], [2, 4]]
+      bias: [1, -2]
+    Expect:
+      output: [[[6, 6]]]

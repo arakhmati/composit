@@ -1,0 +1,38 @@
+Script: src/composit/nn/layers.py
+  Behavior:
+    Compose lazy tensors. Stabilize softmax by subtracting the kept maximum
+    before exponentiation and normalize by the kept sum. For layer
+    normalization center on the selected axis, divide by the square root of
+    mean squared deviation plus epsilon and apply scale and bias. Group
+    normalization splits channels into equal groups, reducing all dimensions
+    except batch and group then restoring the shape. Reject uneven groups.
+    Batch normalization uses supplied statistics. Default epsilon to 1e-5.
+    Compute attention by softmax of Q times transposed K divided by the
+    square root of head width, then multiply by V. For multi-head attention
+    project Q, K, V with biases, split hidden width across heads, add any
+    mask to scores before softmax, join contexts and project the result.
+    Feedforward uses two affine maps with GELU between them. In the residual
+    block apply three convolution and batch norm pairs, ReLU after the first
+    two, stride and unit padding in the middle. Add the optionally projected
+    and normalized shortcut and apply ReLU.
+  Examples:
+    Given:
+      operation: "softmax"
+      axis: -1
+      values: [[1000,1000]]
+    Expect:
+      result: [[0.5,0.5]]
+    Given:
+      operation: "group_norm"
+      shape: [1,5,2,2]
+      channel_axis: 1
+      num_groups: 2
+    Expect:
+      error: "ValueError"
+    Given:
+      operation: "scaled_dot_product_attention"
+      query: [[0]]
+      key: [[1],[2]]
+      value: [[4],[8]]
+    Expect:
+      result: [[6.0]]

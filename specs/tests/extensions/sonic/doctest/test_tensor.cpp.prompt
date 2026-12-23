@@ -1,0 +1,11 @@
+Test: tests/extensions/sonic/doctest/test_tensor.cpp
+  Behavior:
+    Use doctest to add two length-four float tensors. Convert the addition
+    expression to a tensor with as_tensor and check exact equality against the
+    elementwise sums.
+  Examples:
+    Given:
+      left: [0, 1, 2, 3]
+      right: [4, 5, 6, 7]
+    Expect:
+      sum: [4, 6, 8, 10]

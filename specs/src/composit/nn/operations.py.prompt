@@ -1,0 +1,41 @@
+Script: src/composit/nn/operations.py
+  Behavior:
+    Provide wrapped lazy embedding, GELU, ReLU as max(x,0), sigmoid and SiLU
+    as x times sigmoid(x). Infer convolution and pooling metadata without
+    running their numerical loops. For each spatial axis compute floor((size
+    + 2*padding - kernel)/stride + 1). Reject nonpositive kernel or stride,
+    negative padding or output dimensions and mismatched spatial ranks.
+    Require rank three or four inputs and matching filter rank and input
+    channels for convolution. Use channel axis one or last in both inputs and
+    filters, with output channels first on filters. Default to unit stride
+    and no padding. Slide over the zero-padded input in one or two
+    dimensions, summing corresponding products over the window and input
+    channels without flipping the kernel. Keep input dtype. Pool rank four
+    batches independently per channel and window, padding maxima with
+    negative infinity and averages with zeros included in the denominator.
+  Examples:
+    Given:
+      operation: "convolution"
+      input: [[[1,2,4]]]
+      filters: [[[1,-1]]]
+      channels_last: false
+    Expect:
+      result: [[[-1,-2]]]
+      shape: [1,1,2]
+    Given:
+      operation: "pool"
+      input: [[[[-4.0]]]]
+      kernel_size: [2,2]
+      padding: [1,1]
+      channels_last: false
+    Expect:
+      output_shape: [1,1,2,2]
+      each_max: -4.0
+      each_average: -1.0
+    Given:
+      operation: "convolution"
+      input_shape: [1,3,4,4]
+      filter_shape: [2,2,1,1]
+      channels_last: false
+    Expect:
+      error: "ValueError"

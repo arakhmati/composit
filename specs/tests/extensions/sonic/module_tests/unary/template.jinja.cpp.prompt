@@ -1,0 +1,12 @@
+Script: tests/extensions/sonic/module_tests/unary/template.jinja.cpp
+  Behavior:
+    Render static batch, height and width for the C-linkage run entry point.
+    Wrap the input as a lazy rank-three float tensor and chain absolute value,
+    exponential and square root in that order. Evaluate in eight-lane groups
+    into the supplied output buffer.
+  Examples:
+    Given:
+      shape: [1, 1, 8]
+      values: [0, 2, -2, 0, 2, -2, 0, 0]
+    Expect:
+      rounded_to_six_decimals: [1, 2.718282, 2.718282, 1, 2.718282, 2.718282, 1, 1]

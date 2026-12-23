@@ -1,0 +1,18 @@
+Script: src/mosaic/backends/x86/avx.py
+  Behavior:
+    Construct codegen invocations for aligned 256-bit float loads and fused
+    multiply-add. Emit shared local vector operations for unaligned load,
+    store, broadcast and FMA. Default to 256 bits and conditionally use 512
+    bits only with caller permission and the AVX512F macro. Derive lane count
+    from vector and float sizes.
+  Examples:
+    Given:
+      allow_avx512: true
+      AVX512F: true
+    Expect:
+      lanes: 16
+    Given:
+      allow_avx512: false
+      AVX512F: true
+    Expect:
+      lanes: 8

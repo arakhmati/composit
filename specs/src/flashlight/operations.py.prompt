@@ -1,0 +1,37 @@
+Script: src/flashlight/operations.py
+  Behavior:
+    Lower explicit ATen overloads and neural network mappings to lazy
+    operations. Resolve sym_size and sym_numel from shapes, perform scalar
+    shape arithmetic and comparisons on concrete dimensions, check boolean
+    guards and unpack multi-output nodes by index. For max by dimension and
+    native batch norm support consumers of output zero only. Cache torch to
+    NumPy dtype conversion through empty CPU tensors. Promote arithmetic
+    inputs and concatenations using output metadata, swap operands for
+    reverse subtraction and apply alpha to the right operand. Preserve clone
+    and cast copies and detach identity. Support reductions, variance with
+    correction or unbiased flag, softmax, views, flatten, unflatten,
+    singleton axes, transpose, permutation, slices and selection. Align
+    expand from the right, preserving -1 dimensions. Form split boundaries
+    from step sizes or cumulative lengths. Verify tensor result rank,
+    concrete dimensions and dtype while leaving symbolic dimensions free.
+    Reject unknown mappings and metadata mismatches with NotImplementedError.
+    Reuse batches only when every call is in the explicit set of operations
+    independent of captured sizes.
+  Examples:
+    Given:
+      operation: "split_with_sizes"
+      values: [1,2,3,4,5]
+      sizes: [2,3]
+    Expect:
+      outputs: [[1,2],[3,4,5]]
+    Given:
+      operation: "expand"
+      input_shape: [1,3]
+      size: [4,-1]
+    Expect:
+      shape: [4,3]
+    Given:
+      operation: "max.dim"
+      selected_output: 1
+    Expect:
+      error: "NotImplementedError"

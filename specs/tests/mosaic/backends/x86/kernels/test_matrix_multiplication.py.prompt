@@ -1,0 +1,15 @@
+Test: tests/mosaic/backends/x86/kernels/test_matrix_multiplication.py
+  Behavior:
+    Check generated shared and batched matrix products against NumPy. Combine
+    manual AVX on and off with independent default and transposed right-hand
+    layouts at cache and scalar levels. Benchmark repeated calls with
+    optional alternative implementations. Use the final matrix dimensions
+    to compute GFLOP/s as (2 * M * K * N) / (mean_ms * 1000000).
+  Examples:
+    Given:
+      left_shape: [1,128,128]
+      right_shape: [128,128]
+      mean_ms: 1
+    Expect:
+      output_shape: [1,128,128]
+      gflops: 4.194304

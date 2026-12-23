@@ -1,0 +1,16 @@
+Test: tests/model_zoo/stable_diffusion/test_autoencoder_kl.py
+  Behavior:
+    With seed zero construct a small Diffusers AutoencoderKL using four
+    stages of widths 32, 64, 128 and 128 and two layers per block. Run the
+    Torch decoder without gradients. Convert its parameters and evaluate the
+    channels-last Composit decoder on the same latents. Require identical
+    NCHW shapes and compare without equal NaNs at absolute tolerance 1e-4 and
+    relative tolerance 1e-5.
+  Examples:
+    Given:
+      latents: [1,4,2,2]
+      sample_size: 16
+    Expect:
+      torch_shape: [1,3,16,16]
+      composit_shape: [1,3,16,16]
+      allclose: true

@@ -1,0 +1,10 @@
+Script: src/mosaic/passes/__init__.py
+  Behavior:
+    Re-export the graph inspection function from the inspect submodule
+    through mosaic.passes.
+  Examples:
+    Given:
+      import_from: "mosaic.passes"
+      name: "inspect"
+    Expect:
+      callable: true

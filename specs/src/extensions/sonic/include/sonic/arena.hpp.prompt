@@ -1,0 +1,43 @@
+Header: src/extensions/sonic/include/sonic/arena.hpp
+  Behavior:
+    Plan the tensor arena at compile time. Round nonzero allocations and the
+    additional scratch region up to 64-byte boundaries with checked size
+    arithmetic. When reuse is disabled, lay out distinct intermediates
+    sequentially. For reuse, treat a value as live from its producing node
+    through its last reader inclusive. Place ranges in descending last-use
+    order, breaking ties by earlier start, in the first address gap large
+    enough among intersecting lifetimes. Nonoverlapping lifetimes may share
+    even partial ranges.
+
+    If at most 256 ranges remain and the high-water mark exceeds the live byte
+    lower bound, retry in descending size order and keep the smaller layout.
+    Apply explicit reuse offsets from their source slots. Add scratch after
+    the peak. Round the limit down to 64 bytes. With no explicit capacities,
+    take the exact requirement in one attempt. Otherwise choose the first
+    candidate at least as large as required and no larger than the aligned
+    limit, then round it up. Report attempts, offsets, required bytes and fit.
+    Fail constant evaluation on an unfittable plan or size overflow.
+  Examples:
+    Given:
+      bytes: [5, 12]
+      last_use: [0, 1]
+      reuse: true
+      scratch_bytes: 1
+      limit: 256
+      candidates: [64, 150, 256]
+    Expect:
+      offsets: [0, 0]
+      scratch_offset: 64
+      required_bytes: 128
+      attempts: 2
+      bytes: 192
+      fits: true
+    Given:
+      bytes: [64, 64]
+      last_use: [1, 1]
+      reuse: true
+      scratch_bytes: 0
+      limit: 64
+    Expect:
+      required_bytes: 128
+      error: "SONIC_MEMORY_BUDGET_EXCEEDED"

@@ -1,0 +1,17 @@
+Header: src/extensions/pyimmer/memory_policy.hpp
+  Behavior:
+    Define the Immer memory policy using the Python heap. The void allocator
+    requests size times the pointer width in bytes from PyMem_Malloc. Throw
+    std::bad_alloc on failure and return memory through PyMem_Free. Use no
+    reference counting for Immer nodes, the default lock policy and
+    garbage-collected transience.
+  Examples:
+    Given:
+      size: 4
+      pointer_bytes: 8
+    Expect:
+      requested_bytes: 32
+    Given:
+      allocation_succeeded: false
+    Expect:
+      exception: "std::bad_alloc"

@@ -1,0 +1,34 @@
+Header: src/extensions/sonic/include/sonic/normalization.hpp
+  Behavior:
+    Compute population mean and variance in separate passes. Accumulate in
+    double precision, round the mean to float before centering and squaring,
+    and round the variance to float before adding epsilon. Return (x - mean) /
+    sqrt(variance + epsilon) times the per-channel scale plus bias, optionally
+    followed by SiLU.
+
+    Use contiguous rows for last-axis layer normalization or channels-first
+    group normalization. For channels-last groups, require evenly divisible
+    channels and reduce each batch over all pixels and the channels in one
+    group. Choose fixed spatial partitions using the minimum of pixel count,
+    ceiling of volume divided by 8192, 16 and integer 16384 divided by channel
+    count. Combine partials in block and channel order independently of worker
+    count. Apply the affine transform with vector lanes and a scalar tail.
+  Examples:
+    Given:
+      row: [1, 3]
+      scale: [2, 3]
+      bias: [1, 1]
+      epsilon: 0
+      silu: false
+    Expect:
+      mean: 2
+      variance: 1
+      output: [-1, 4]
+    Given:
+      pixels: [[1, 3, 8, 12]]
+      groups: 2
+      epsilon: 0
+      scale: [1, 1, 1, 1]
+      bias: [0, 0, 0, 0]
+    Expect:
+      output: [[-1, 1, -1, 1]]

@@ -1,0 +1,20 @@
+Test: tests/mosaic/tilelab/test_tilelab.py
+  Behavior:
+    Check inferred reshape dimensions and view replacement across
+    concatenating, slicing and mixed tile hierarchies with no emitted steps.
+    Evaluate a matmul used twice with add, subtract and a last-axis keepdims
+    sum. Propagate multilevel views and verify the resulting buffer, block
+    and tile shapes and numerical round trip through flat tiled storage.
+  Examples:
+    Given:
+      input_shape: [1,2,4]
+      reshape: [1,2,-1,2]
+    Expect:
+      shape: [1,2,2,2]
+    Given:
+      left: [1,32,64]
+      right: [64,16]
+    Expect:
+      output: [1,32,16]
+      hierarchy: [[1,16,8],[1,8,4],[1,4,4]]
+      roundtrip_allclose: true

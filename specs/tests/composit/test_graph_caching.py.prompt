@@ -1,0 +1,26 @@
+Test: tests/composit/test_graph_caching.py
+  Behavior:
+    Require equal graph hashes for repeated matrix multiplication plus bias
+    with the same input name, shape and dtype even when the backing arrays
+    differ. Evaluate reductions on separate axes and distinct slices together
+    to expose collisions. Distinguish elementwise addition from dot product
+    in shape inference and absolute value from exponentiation in dtype
+    inference. Use a weak reference and garbage collection to ensure a cached
+    transpose signature releases its original weights when output and array
+    are dropped.
+  Examples:
+    Given:
+      input: [[0,1,2],[3,4,5]]
+    Expect:
+      columns: [3,5,7]
+      rows: [3,12]
+      left: [[0],[3]]
+      right: [[1,2],[4,5]]
+    Given:
+      input_shape: [3]
+      dtype: "int32"
+    Expect:
+      add_shape: [3]
+      matmul_shape: []
+      abs_dtype: "int32"
+      exp_dtype: "float64"

@@ -1,0 +1,19 @@
+Test: tests/composit/nn/test_train.py
+  Behavior:
+    Check that an SGD step from the mean of a batched matrix product changes
+    the weight. Then use the same ten input arrays, three starting parameters
+    and ten upstream gradients for Composit and Torch. The shared matrix
+    product contributes twice, once with an additive parameter. Subtract the
+    last-axis sum of the third parameter with dimensions retained. Update the
+    three parameters after each iteration at rate 0.001. Clear Torch
+    gradients before backward. Compare final materialized parameters with
+    NumPy allclose.
+  Examples:
+    Given:
+      iterations: 10
+      input_shape: [5,25,15]
+      weight_shape: [15,30]
+      learning_rate: 0.001
+    Expect:
+      output_shape: [5,25,30]
+      matching_parameter_count: 3

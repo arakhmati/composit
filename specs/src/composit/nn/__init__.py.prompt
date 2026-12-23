@@ -1,0 +1,11 @@
+Script: src/composit/nn/__init__.py
+  Behavior:
+    Export the operations and layers selected by their public lists together
+    with Cache, evaluate, chain_rule and optimize. Use the neural network
+    evaluator that can return intermediate values.
+  Examples:
+    Given:
+      import_module: "composit.nn"
+    Expect:
+      exports: ["Cache","evaluate","chain_rule","optimize","embedding","softmax"]
+      evaluate_origin: "composit.nn.evaluate"

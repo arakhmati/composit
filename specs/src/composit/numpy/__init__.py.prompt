@@ -1,0 +1,13 @@
+Script: src/composit/numpy/__init__.py
+  Behavior:
+    Expose lazy array operations, wrap_as_operation, the NumPy graph
+    evaluator and the core and random submodules under composit.numpy. Import
+    operations to install arithmetic and indexing methods on LazyTensor.
+  Examples:
+    Given:
+      import_module: "composit.numpy"
+      create: "ones"
+      shape: [1,2]
+    Expect:
+      evaluated: [[1.0,1.0]]
+      random_module: "composit.numpy.random"

@@ -1,0 +1,15 @@
+Script: src/mosaic/backends/x86/passes/visualize_buffer_graph.py
+  Behavior:
+    Group nodes by their first buffer descriptor and memoize filled colors
+    from HSV hue index divided by 100 and saturation and value of 0.5. Use
+    black for constants, white text and labels combining node and descriptor
+    name. Reject unknown descriptors and visualize with a five-second
+    timeout.
+  Examples:
+    Given:
+      descriptor: "ConstantBufferDescriptor"
+      name: "weights"
+    Expect:
+      color: "black"
+      style: "filled"
+      fontcolor: "white"

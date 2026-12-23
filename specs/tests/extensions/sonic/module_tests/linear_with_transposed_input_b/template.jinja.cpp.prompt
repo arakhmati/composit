@@ -1,0 +1,16 @@
+Script: tests/extensions/sonic/module_tests/linear_with_transposed_input_b/template.jinja.cpp
+  Behavior:
+    Render batch size, M, K and N as compile-time constants. Expose run
+    through the C ABI taking an input buffer, output buffer and array of
+    parameter pointers. Interpret the input as batch by M by K floats,
+    parameter zero as N by K weights and parameter one as N biases. Compute
+    each dot product with the corresponding weight row, add its bias and
+    evaluate the batch by M by N result in groups of eight floats.
+  Examples:
+    Given:
+      input: [[[2, 1]]]
+      weight_shape: [8, 2]
+      weight_fill: 2
+      bias: [0, 1, 2, 3, 4, 5, 6, 7]
+    Expect:
+      output: [[[6, 7, 8, 9, 10, 11, 12, 13]]]

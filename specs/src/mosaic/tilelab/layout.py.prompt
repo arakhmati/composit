@@ -1,0 +1,11 @@
+Script: src/mosaic/tilelab/layout.py
+  Behavior:
+    Define persistent layout descriptors. DefaultLayout carries no
+    permutation. TransposedLayout preserves the specified tuple of
+    destination axes for a tile level.
+  Examples:
+    Given:
+      layout: "TransposedLayout"
+      order: [1,0]
+    Expect:
+      stored_order: [1,0]

@@ -84,6 +84,53 @@ weights and a sample image. The Stable Diffusion tests use small seeded models
 by default. Set `COMPOSIT_TEST_PRETRAINED=1` to also run the pretrained
 Stable Diffusion check used in CI, which downloads weights from Hugging Face.
 
+## PromptC contracts
+
+Composit uses [PromptC 0.2.0](https://github.com/arakhmati/promptc/releases/tag/v0.2.0)
+for development. The Python package and native backends run independently
+of PromptC. In a Python 3.15 environment with Git, run these commands
+from the repository root. The coverage check needs only PromptC.
+
+```sh
+python -m pip install -r requirements-promptc.txt
+promptc coverage
+promptc coverage --json
+```
+
+The JSON output maps each source to its prompt, including tests, scripts,
+headers and C++ templates. For example, compare the
+[chain rule specification](specs/src/composit/nn/chain_rule.py.prompt)
+with [its implementation](src/composit/nn/chain_rule.py). Coverage
+validates these descriptions without running the code.
+
+After installing Composit in the same environment, run the executable
+checks. The native audit also needs the x86-64 CPU features and C++26
+compiler described above. Linux CI runs both audits.
+
+```sh
+promptc audit contracts/composit.prompt
+promptc audit contracts/native.prompt
+```
+
+| Contract | What it measures |
+| --- | --- |
+| [Core](contracts/composit.prompt) | A shared matrix product with bias, gradients for both operands and a repeated input, and stable softmax on shifted logits |
+| [Native](contracts/native.prompt) | Compile the same projection on x86 and Sonic. Change the live input and the original weight array to check frozen constants and output ownership |
+
+The [adapter](contracts/adapter.py) runs this checkout. For instance,
+the softmax case compares `[0, 1]` and `[1000, 1001]` against the same
+probabilities. PromptC requires matching shapes and checks each value
+against the tolerances written in the contract.
+
+To measure only the core timing case, run
+`promptc performance contracts/composit.prompt`. It evaluates an existing
+32 × 64 by 64 × 16 graph 20 times after three warmups. The p95 budget
+is 10 ms. The all-ones result must sum to 32 × 64 × 16 = 32,768.
+This measures CPU graph evaluation, excluding compilation and startup.
+
+See [the contribution instructions](AGENTS.md) before changing code.
+Continue to run the relevant pytest suites for broader coverage.
+
 # Why `composit`?
 There are plenty of ML frameworks out there, so what's the point of this one?
 The best way to answer this question is to let the reader try to add a new hardware-specific feature to an existing framework.

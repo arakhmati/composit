@@ -1,0 +1,43 @@
+Header: src/extensions/sonic/include/sonic/fusion.hpp
+  Behavior:
+    Lower an ordered array of graph nodes to typed execution steps at compile
+    time. Require at most four inputs, all earlier node IDs. Reject
+    nonpositive dimensions or a saturating volume that exceeds the addressable
+    number of floats. Count distinct consumers, treating repeated operands at
+    the same node as one consumer. Only eliminate internal values with the
+    expected number of consumers. Preserve requested outputs.
+
+    When enabled, match affine normalization around the division by the square
+    root of centered variance plus scalar epsilon. Validate both
+    keep-dimension reductions, weight and bias shapes, group reshapes and
+    channel layout. Bound channels-last group normalization at 4096 channels.
+    Allow a private following SiLU. Match stable softmax only for last-axis
+    maximum subtraction, exponentiation and division by the keep-dimension sum
+    of the same exponentials.
+
+    Fold a last-axis bias on either side of an add into a private projection
+    or channels-last convolution. Only a projection may also absorb a
+    following ReLU or GELU. Fold attention transpose [0,2,1,3] through a
+    private optional reshape into projection stores when the head width is
+    divisible by 16 and divides the projected width. Let Winograd consume a
+    private nearest-neighbor interpolation directly. Recount uses before
+    deferring private pointwise expressions into same-shape maps, reductions
+    or softmax. Collapse reshape views to roots, propagate their output slots
+    where possible and schedule only materialized steps in original order.
+  Examples:
+    Given:
+      fused: true
+      operations: ["matmul", "add_bias", "relu"]
+      matmul_shape: [2, 4]
+      bias_shape: [4]
+      relu_shape: [2, 4]
+      requested: ["relu"]
+    Expect:
+      materialized: ["projection"]
+      activation: "relu"
+      operand_count: 3
+    Given:
+      node: 2
+      input_ids: [0, 2]
+    Expect:
+      error: "SONIC_INVALID_ARENA_GRAPH"

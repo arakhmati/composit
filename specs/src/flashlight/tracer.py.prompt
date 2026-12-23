@@ -1,0 +1,42 @@
+Script: src/flashlight/tracer.py
+  Behavior:
+    Export a PyTorch module or wrapped function with strict mode off, then
+    functionalize internal mutations with an empty decomposition table. Use
+    shape and dtype placeholders for lazy arguments without evaluating them.
+    Reject outputs other than user outputs and report unsupported calls with
+    target and node name. Snapshot tensor constants, parameters and buffers
+    as read-only CPU copies with unique names. Restore output tree structure
+    when lowering calls. Static traces return lazy outputs for the supplied
+    snapshots. Dynamic traces take distinct example placeholders, accept
+    per-argument shapes or a ShapesCollection and validate a concrete graph
+    at trace time. Validate subsequent arguments against structure,
+    constants, dtype, rank, dimension ranges, shared and derived dimensions
+    and exported branch guards. Calling the trace makes fresh lazy outputs.
+    Forward binds arrays per call through ContextVar, evaluates related lazy
+    inputs together and copies read-only outputs. Cache up to eight concrete
+    graphs in insertion order. Prefer exact shapes, then the smallest
+    compatible capacity for batch-flexible operations when only leading
+    dimensions shrink and all ranks are below four. Build exact graphs for
+    images and explicit exact_shape requests.
+  Examples:
+    Given:
+      batch_capacity: 8
+      input_shape: [2,4]
+      operation: "sin"
+      exact_shape: false
+    Expect:
+      reuse: true
+      output_shape: [2,4]
+    Given:
+      batch_capacity: 8
+      input_shape: [2,3,5,7]
+      operation: "sin"
+      exact_shape: false
+    Expect:
+      reuse: false
+      output_shape: [2,3,5,7]
+    Given:
+      operation: "floor"
+    Expect:
+      error: "UnsupportedOperation"
+      target: "aten.floor.default"

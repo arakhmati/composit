@@ -1,0 +1,8 @@
+Script: tests/flashlight/__init__.py
+  Behavior:
+    Mark the Flashlight tracing tests. Keep the initializer empty.
+  Examples:
+    Given:
+      import_module: "tests.flashlight"
+    Expect:
+      defined_symbols: []

@@ -1,0 +1,18 @@
+Test: tests/composit/test_multidigraph.py
+  Behavior:
+    Use named persistent nodes with deterministic hashes. Compare empty
+    instances and verify that adding an identical node to the same original
+    graph twice creates equal results while leaving the original unchanged.
+    Compare node views with NetworkX before and after insertion and assert
+    the particular topological order of the two-parent fixture.
+  Examples:
+    Given:
+      edges: [["0","2"],["1","2"]]
+    Expect:
+      order: ["0","1","2"]
+    Given:
+      original_nodes: []
+      add: "0"
+    Expect:
+      original_nodes: []
+      updated_nodes: ["0"]

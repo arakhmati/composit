@@ -1,0 +1,16 @@
+Test: tests/mosaic/backends/x86/kernels/test_image.py
+  Behavior:
+    Load compiled image kernels through ctypes. Compare direct and packed
+    convolutions against Composit with stride, padding, RGB, large channel
+    counts, partial panels and multiple output blocks. Check max pooling and
+    nearest interpolation exactly. Reject invalid dtype, layout, output shape
+    and unsupported pooling functions.
+  Examples:
+    Given:
+      input: [2,15,19,3]
+      filter: [64,7,7,3]
+      stride: [2,2]
+      padding: [3,3]
+    Expect:
+      output: [2,8,10,64]
+      packed: true
