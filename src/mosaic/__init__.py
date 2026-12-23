@@ -1,4 +1,4 @@
-"""Native compilation of Composit graphs with the x86 and Sonic CPU backends."""
+"""Compile Composit graphs with x86 or Sonic, including the Sonic Blackhole target."""
 
 from mosaic.backends.x86.passes.evaluate import compile, evaluate
 from mosaic.backends.sonic.runtime import compile_graph

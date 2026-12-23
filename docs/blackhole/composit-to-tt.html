@@ -1,0 +1,777 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Trace a Composit graph through Mosaic and Sonic into Blackhole firmware. Explore a measured Tensix core map and a 32-chip Galaxy schedule.">
+<title>Composit to Tensix · A guide to the Tenstorrent compiler path</title>
+<style>
+:root{--paper:#f6f7f2;--white:#fff;--ink:#122e2b;--sub:#4b635f;--line:#cedad3;--accent:#006d5d;--mint:#dff3e9;--lime:#cbf58b;--orange:#bf4a23;--code:#102e2b;--mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.58 Inter,"Helvetica Neue",Arial,sans-serif;-webkit-font-smoothing:antialiased}
+button,select{font:inherit;color:inherit;cursor:pointer}
+button{border:0;background:none}
+a{color:var(--accent);text-underline-offset:.23em}
+a:focus-visible,button:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #df6b32;outline-offset:3px;position:relative;z-index:2}
+.wrap{max-width:1180px;margin:auto;padding:0 44px}
+header{border-bottom:1px solid var(--line)}
+header .wrap,nav,.row,.brand,.actions,.legend{display:flex;align-items:center;gap:20px;flex-wrap:wrap}
+header .wrap,.row{justify-content:space-between}
+header .wrap{min-height:74px;padding-top:13px;padding-bottom:13px}
+.brand{font-weight:750;letter-spacing:-.045em;font-size:21px;gap:10px;text-decoration:none;color:var(--ink)}
+.brand span{font:11px var(--mono);letter-spacing:.06em;border-left:1px solid var(--line);padding-left:16px;margin-left:6px;color:var(--sub)}
+nav{font-size:14px;gap:26px}
+nav a{text-decoration:none;font-weight:550;color:var(--sub)}
+nav a:hover{text-decoration:underline}
+#hero{display:grid;grid-template-columns:1.45fr 1fr;align-items:center;gap:18px;padding:60px 0 44px}
+#hero p{font-size:clamp(17px,1.6vw,20px);line-height:1.52;max-width:590px;margin:0}
+.art{width:100%;max-width:460px;justify-self:end}
+h1,h2,h3,h4{line-height:1.12;margin:0;text-wrap:balance}
+h1{font-size:clamp(44px,5.65vw,70px);letter-spacing:-.067em;margin:14px 0 17px}
+h1 span{color:var(--accent);font-weight:450}
+h2{font-size:clamp(31px,3.5vw,46px);letter-spacing:-.052em;margin:10px 0 14px}
+h3{font-size:25px;line-height:1.17;letter-spacing:-.035em}
+h4{font-size:19px;letter-spacing:-.02em}
+p{color:var(--sub);margin:.75em 0}
+strong,b{color:var(--ink)}
+p:last-child{margin-bottom:0}
+small,.note,figcaption{display:block;font-size:14px;color:var(--sub);line-height:1.55}
+.label,.sectionno{font:600 12px/1.42 var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--accent)}
+.sectionno{display:flex;align-items:center;gap:10px}
+.sectionno:before{content:"";height:2px;width:27px;background:var(--accent)}
+code,pre,.mono{font: .91em/1.55 var(--mono);overflow-wrap:anywhere}
+p code,li code,td code{color:#005e50;background:#e4eee7;border-radius:4px;padding:2px 4px}
+section{scroll-margin-top:28px}
+section+section{margin-top:70px;padding-top:52px;border-top:1px solid var(--line)}
+.lead{font-size:18px;max-width:800px;margin:0 0 27px}
+.panel{background:var(--white);border:1px solid var(--line);border-radius:17px;overflow:hidden}
+.steps{display:grid;grid-template-columns:repeat(6,1fr);border-bottom:1px solid var(--line)}
+.steps button{text-align:left;padding:19px 12px 19px 20px;position:relative;font-size:16px;font-weight:650;letter-spacing:-.02em}
+.steps button+button{border-left:1px solid var(--line)}
+.steps button:hover,.btn:hover{background:var(--mint)}
+.steps button[aria-selected=true]{background:var(--accent);color:white}
+.steps b{display:block;color:inherit;font:12px/1.4 var(--mono);letter-spacing:.08em;margin-bottom:5px}
+.steps button[aria-selected=true] b{color:var(--lime)}
+.steps button:focus-visible{outline-offset:-4px}
+.frame{display:grid;grid-template-columns:0.88fr 1.12fr;gap:32px;align-items:center;padding:30px;min-height:324px}
+html:not(.js) :is(.steps,.toolbar,.interactive),.js .frame:not(.current),.js .static{display:none}
+.frame h3{margin-top:8px}
+.file{display:block;margin-top:18px;padding-top:12px;border-top:1px solid var(--line);font:12px/1.6 var(--mono);color:var(--accent);overflow-wrap:anywhere}
+.snippet{background:var(--code);border-radius:12px;overflow:hidden;align-self:stretch;display:flex;flex-direction:column;justify-content:center;color:#f6fcf5;min-width:0}
+.snippet .label{color:#a4c7bd;font-size:11px;padding:16px 21px 12px;border-bottom:1px solid #33514d;display:flex;justify-content:space-between;gap:12px}
+pre{margin:auto 0;padding:20px 21px;white-space:pre-wrap;font-size:clamp(12px,1.14vw,14px);tab-size:2}
+pre i{color:#aac5bf;font-style:normal}
+pre em{color:var(--lime);font-style:normal}
+pre b{color:#ffb393;font-weight:500}
+pre code{font:inherit}
+.toolbar{border-top:1px solid var(--line);padding:14px 24px}
+.btn,select{border:1px solid #baccc3;border-radius:8px;background:#fff;padding:9px 14px;font-size:14px;font-weight:600}
+.btn:disabled{opacity:.4;cursor:default;background:#fff}
+.primary{background:var(--ink);color:#fff;border-color:var(--ink)}
+.primary:hover{background:#135b51}
+.actions{gap:9px}
+.actions .label{margin-right:4px}
+.circuit{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:center;margin-top:20px;font:13px var(--mono);color:#49665e}
+.circuit span{display:flex;align-items:center;gap:clamp(3px,1.5vw,12px);white-space:nowrap}
+.circuit b{border-radius:5px;color:var(--accent);background:var(--mint);padding:5px clamp(4px,1.5vw,9px)}
+.circuit b.hot{color:#904122;background:#f8e6db}
+.circuit small{font-family:inherit;font-size:12px}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:25px}
+.pad{padding:28px}
+.tilebox{background:#e6f1e9;border-color:#c9e1d4}
+.tiles{display:flex;align-items:center;justify-content:space-between;gap:6px;margin:29px 0 23px}
+.tiles>div{align-self:end;flex:1;min-width:0;text-align:center;font:bold 13px/1.5 var(--mono);white-space:nowrap}
+.tiles .square{display:grid;align-items:end;justify-items:center;margin:0 auto 9px}
+.square i{aspect-ratio:2;width:100%;max-width:106px;background-color:#007761;background-image:linear-gradient(#ecfff856 1px,transparent 1px),linear-gradient(90deg,#ecfff856 1px,transparent 1px);background-size:6.25% 12.5%;border:1px solid var(--accent)}
+.square i.weight{aspect-ratio:1;background-size:6.25% 6.25%;background-color:#1b4945}
+.square i.acc{background-color:#86c84c;border-color:#527b30}
+.tiles>span{font-size:23px;line-height:1;color:var(--accent);margin-bottom:10px}
+.math{border-top:1px solid #bdd6ca;padding:13px 0 0;font-size:15px;margin-top:14px}
+.math b{font-family:var(--mono)}
+details{margin-top:20px;border:1px solid var(--line);border-radius:11px;background:#fff;padding:16px 21px}
+summary{cursor:pointer;font-weight:650}
+details[open] summary{margin-bottom:15px}
+.detailcode pre{font-size:13px}
+.targets{display:grid;grid-template-columns:repeat(3,1fr);gap:15px;margin-top:24px}
+.target{padding:23px}
+.target strong{display:block;font-size:27px;line-height:1.2;letter-spacing:-.045em;margin-top:12px}
+.target p{font-size:15px;margin-top:11px}
+.target.selected{background:var(--ink);border-color:var(--ink)}
+.target.selected .label,.target.selected strong{color:var(--lime)}
+.target.selected p{color:#e2f2e9}
+figure{margin:0}
+#cores .row{gap:12px;margin-bottom:22px}
+#cores .row label{font-weight:600;font-size:14px}
+#cores select{margin-left:6px}
+#corelayout{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:32px;align-items:center}
+#heatmap{display:grid;grid-template-columns:repeat(13,1fr);gap:4px;margin-bottom:12px}
+#heatmap svg{width:100%;grid-column:1/-1}
+#heatmap button{min-width:0;aspect-ratio:1.25;border:1px solid #00000006;border-radius:4px;padding:0}
+#heatmap button[aria-pressed=true]{outline:3px solid #d55728;outline-offset:0;z-index:1}
+.legend{font:12px/1.4 var(--mono);gap:8px;color:var(--sub)}
+.legend i{width:77px;height:10px;background:linear-gradient(90deg,#e6f2e8,#73ba9c,#005747);border-radius:4px}
+.js #inspect{border-radius:7px;background:var(--paper);padding:10px 13px;margin-top:14px;display:block;font:13px/1.5 var(--mono);min-height:59px}
+#totals{display:grid;grid-template-columns:1fr 1fr;gap:16px 8px;margin:15px 0}
+#totals b{font-size:clamp(19px,2.2vw,26px);font-variant-numeric:tabular-nums;letter-spacing:-.04em;line-height:1.24;display:block}
+#totals small{font-size:13px}
+#observation{font-size:15px}
+.fine{margin-top:15px}
+#map{margin:26px 0}
+#mapgrid{display:grid;grid-template-columns:1.13fr 1fr;gap:36px;align-items:center}
+#mesh{--dx:10px;--dy:13px;display:grid;gap:var(--dy);margin:16px 0}
+#mesh>div{display:grid;grid-template-columns:repeat(8,1fr);gap:var(--dx)}
+#mesh>div:nth-child(even){direction:rtl}
+#mesh button{aspect-ratio:1;position:relative;border-radius:7px;padding:0;background:#ecf3ee;border:1px solid #c8d8ce;font:600 16px var(--mono);min-width:0}
+#mesh button:not(:last-child):after,#mesh>div:not(:last-child)>:last-child:after{position:absolute;background:#91aca2;content:""}
+#mesh button:not(:last-child):after{height:2px;width:calc(var(--dx) + 2px);inset-inline-start:100%;top:50%}
+#mesh>div:not(:last-child)>:last-child:after{height:calc(var(--dy) + 2px);width:2px;top:100%;left:50%}
+#mesh button:hover{background:#daeadc}
+#mesh button.near{background:#d1ed92;border-color:#85ad57}
+#mesh button[aria-pressed=true]{background:var(--accent);color:#fff;border-color:var(--accent)}
+.key{display:inline-flex;align-items:center;gap:6px}
+.key:before{content:"";width:11px;height:11px;border-radius:3px;background:var(--accent)}
+.key.near:before{background:#d1ed92;border:1px solid #85ad57}
+#mapgrid h3{margin:5px 0 12px}
+.bands{font:13px/1.5 var(--mono);text-align:center;display:grid;gap:3px}
+.bands span{padding:6px;border-radius:5px;background:#d1ed92}
+.bands span.own{background:var(--accent);padding:18px 8px;color:#fff}
+.bands .padrow{background:#e8ebe6;color:var(--sub)}
+#explain{font-size:15px}
+.bar{height:17px;border-radius:4px;background:#eef2ee;overflow:hidden}
+.bar i{display:block;height:100%;background:#89a39a}
+.bar.after i{background:var(--accent)}
+.barline{display:flex;justify-content:space-between;align-items:center;font-size:15px;margin:14px 0 5px}
+#traffic{margin-top:18px;display:grid;grid-template-columns:1.1fr 1fr;gap:30px;align-items:center}
+#traffic h3{font-size:30px;margin:8px 0 18px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:14px}
+td,th{text-align:right;padding:9px 0;white-space:nowrap}
+td:first-child,th:first-child{text-align:left;white-space:normal}
+tr+tr,tbody tr{border-top:1px solid var(--line)}
+th{color:var(--sub);font-weight:500}
+#traffic tbody tr:last-child{font-weight:700}
+#source{margin-bottom:60px}
+.refs{display:grid;grid-template-columns:.78fr 1.22fr}
+.refs div{padding:14px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.refs .mono{color:var(--accent)}
+footer{border-top:1px solid var(--line);padding:22px 0 38px}
+@media(max-width:950px){
+.wrap{padding:0 26px}
+#hero{grid-template-columns:1.6fr 1fr;padding:42px 0}
+.frame,.pad{padding:22px}
+.frame{gap:20px}
+.steps button{padding:14px 10px;font-size:14px}
+#corelayout,#mapgrid,#traffic,.cols{gap:18px}
+#heatmap{gap:3px}
+#mesh{--dx:7px;--dy:12px}
+#mesh button{font-size:14px}
+#traffic{grid-template-columns:1fr 1.2fr}
+.art{margin-top:15px}
+}
+@media(max-width:760px){
+#hero{grid-template-columns:1fr;gap:8px;padding:34px 0 24px}
+.art{width:88%;max-width:365px;justify-self:center;margin-top:6px}
+h1{font-size:clamp(37px,8.95vw,58px)}
+#corelayout,#mapgrid,#traffic,.cols,.frame,.targets{grid-template-columns:1fr}
+.frame{min-height:0}
+#mesh{max-width:520px}
+.steps{grid-template-columns:repeat(3,1fr)}
+.steps button:nth-child(n+4){border-top:1px solid var(--line)}
+.steps button:nth-child(4){border-left:0}
+section+section{margin-top:44px;padding-top:34px}
+nav{gap:19px;font-size:13px}
+header .wrap{gap:10px}
+.actions{gap:7px}
+.cols{gap:14px}
+.target{padding:18px}
+.target strong{margin-top:6px;font-size:23px}
+.targets{gap:10px}
+#totals b{font-size:23px}
+#cores .row{justify-content:start}
+#cores select{margin-left:0;display:block;margin-top:4px}
+.refs{grid-template-columns:1fr}
+.refs div:nth-child(odd){border-bottom:0;padding:14px 0 0}
+.refs div:nth-child(even){padding:3px 0 14px}
+#traffic h3{font-size:25px}
+}
+@media(max-width:520px){
+.wrap{padding:0 17px}
+nav{width:100%;justify-content:space-between;gap:5px}
+.frame,.pad{padding:17px}
+.lead{font-size:16px}
+pre,.detailcode pre{padding:15px 12px;font-size:12px}
+.snippet .label{padding:12px;font-size:10px}
+.steps button{font-size:13px;padding:12px 9px}
+.steps b{font-size:11px}
+.toolbar{padding:13px;gap:10px}
+.toolbar .mono{font-size:12px}
+.btn,select{font-size:13px;padding:8px 10px}
+#mesh{--dx:5px;--dy:10px}
+#mesh button{font-size:13px}
+.circuit span{font-size:clamp(11px,3.2vw,13px)}
+.circuit small{width:100%;text-align:center}
+.tiles>div{font-size:clamp(11px,3.4vw,13px)}
+td,th{font-size:12px}
+details{padding:13px}
+#cores .row{gap:9px;align-items:end}
+#cores select{padding:8px 4px;font-size:12px}
+#heatmap button{aspect-ratio:1}
+.brand span{font-size:10px}
+}
+@media print{
+body{background:white;font-size:11pt}
+*{print-color-adjust:exact}
+.wrap{padding:0}
+nav,.steps,.toolbar,.no-print{display:none}
+.js .frame:not(.current){display:grid}
+.frame,.pad{break-inside:avoid;padding:15px}
+.frame{min-height:0;border-top:1px solid #ccc}
+section+section{margin-top:20px;padding-top:22px}
+h2,h3{break-after:avoid}
+#hero{padding:24px 0}
+h1{font-size:35pt}
+.panel{overflow:visible}
+}
+</style>
+</head>
+<body id="top">
+<header><div class="wrap">
+<a class="brand" href="#top"><svg width="31" height="33" viewBox="0 0 32 34" aria-hidden="true"><path fill="#113c34" d="M16 1 31 9 16 17 1 9Z"/><path fill="#00836a" d="M1 13 16 21 31 13V19L16 27 1 19Z"/><path fill="#8bbf46" d="M1 22 16 30 31 22 31 26 16 34 1 26Z"/></svg>Composit<span>COMPILER GUIDE</span></a>
+<nav aria-label="Contents"><a href="#trace">Compilation</a><a href="#tiles">Tiles</a><a href="#cores">Cores</a><a href="#galaxy">Galaxy</a><a href="#source">Source</a></nav>
+</div></header>
+<main class="wrap">
+<div id="hero">
+<div><div class="sectionno">Tenstorrent &nbsp;/&nbsp; Blackhole</div>
+<h1>Composit <span>→</span> Tensix</h1>
+<p>Follow a tensor expression from Python to the matrix engine in a Tenstorrent Tensix core. Mosaic selects the backend. Sonic plans the work in C++26 and emits the firmware that runs it.</p></div>
+<svg class="art" viewBox="0 0 458 214" role="img" aria-label="A tensor graph becomes tiled data, then instructions on a grid of Tensix cores.">
+<defs>
+<pattern id="dot" width="11" height="11" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r=".9" fill="#b5cbc1"/></pattern>
+<pattern id="chipgrid" width="14" height="14" patternUnits="userSpaceOnUse"><rect width="11" height="11" rx="2" fill="#2f6159"/></pattern>
+<path id="tile" d="M0 0 61 -31 122 0 61 31Z"/>
+<path id="tilelines" d="M15 8 76 -23M30 16 91 -15M46 23 107 -8M15 -8 76 23M30 -16 91 15M46 -23 107 8"/>
+<g id="pins" stroke="#63867e" stroke-width="2"><path d="M0 1h9m-9 10h9m-9 10h9m-9 10h9m-9 10h9m-9 10h9m-9 10h9m-9 10h9m-9 10h9m-9 10h9"/></g>
+</defs>
+<rect y="4" width="457" height="172" fill="url(#dot)" opacity=".65"/>
+<g stroke="#007660" fill="none" stroke-width="2.2"><path d="M19 43H39Q50 43 50 55V79Q50 90 61 90H147M19 134H39Q50 134 50 123V99Q50 90 61 90M18 90H94"/><path d="m127 84 7 6-7 6M247 90H305m-22-6 7 6-7 6"/></g>
+<g stroke="#007660" stroke-width="2"><g fill="#f6f7f2"><circle cx="18" cy="43" r="9"/><circle cx="18" cy="90" r="9"/><circle cx="18" cy="134" r="9"/></g><rect x="72" y="74" width="32" height="32" rx="7" fill="#cbf58b"/><path d="M80 90H96M88 82V98"/></g>
+<g transform="translate(146 70)" stroke-linejoin="round"><use href="#tile" y="44" fill="#103e36" stroke="#0a5449"/><use href="#tilelines" y="44" stroke="#66978a"/><use href="#tile" y="22" fill="#00856d" stroke="#0b6757"/><use href="#tilelines" y="22" stroke="#78c6af"/><use href="#tile" fill="#cbf58b" stroke="#006d5d" stroke-width="1.6"/><use href="#tilelines" stroke="#71a55d"/></g>
+<g transform="translate(304 30)">
+<use href="#pins" x="-9" y="14"/><use href="#pins" x="122" y="14"/><use href="#pins" transform="translate(106 -9) rotate(90)"/><use href="#pins" transform="translate(106 122) rotate(90)"/>
+<rect width="122" height="122" rx="12" fill="#102e2b"/><rect x="9" y="9" width="104" height="104" rx="6" fill="none" stroke="#55887a"/>
+<g transform="translate(14 14)"><rect width="95" height="95" fill="url(#chipgrid)"/><path fill="#cbf58b" d="M14 14h11v11H14zM28 14h11v11H28zM14 28h11v11H14zM28 28h11v11H28zM56 56h11v11H56zM70 56h11v11H70zM56 70h11v11H56zM70 70h11v11H70z"/><rect x="42" y="42" width="11" height="11" fill="#ea8b5d" rx="2"/></g></g>
+<g text-anchor="middle" fill="#41635d" font-family="monospace" font-size="12" letter-spacing="1"><text x="55" y="200">GRAPH</text><text x="207" y="200">TILES</text><text x="365" y="200">TENSIX</text></g>
+</svg>
+</div>
+
+<section id="trace" aria-labelledby="trace-title">
+<div class="row" style="margin-bottom:15px">
+<div class="sectionno" id="trace-title">01 &nbsp; Trace one forward pass</div>
+<span class="mono" style="font-size:13px">ReLU(X) @ W + bias &nbsp;·&nbsp; Galaxy</span>
+</div>
+<div class="panel">
+<div class="steps" role="tablist" aria-label="Compilation steps">
+<button role="tab" aria-selected="true" id="t1" aria-controls="s1"><b>01</b>Composit</button>
+<button role="tab" aria-selected="false" id="t2" aria-controls="s2"><b>02</b>Mosaic</button>
+<button role="tab" aria-selected="false" id="t3" aria-controls="s3"><b>03</b>C++26 plan</button>
+<button role="tab" aria-selected="false" id="t4" aria-controls="s4"><b>04</b>Device C++</button>
+<button role="tab" aria-selected="false" id="t5" aria-controls="s5"><b>05</b>Assembly</button>
+<button role="tab" aria-selected="false" id="t6" aria-controls="s6"><b>06</b>Launch</button>
+</div>
+<article class="frame current" id="s1" role="tabpanel" aria-labelledby="t1">
+<div><div class="label">Python &nbsp;·&nbsp; Graph construction</div>
+<h3>Record the dependencies</h3>
+<p>Each Composit operation returns a <code>LazyTensor</code>. It records the operation, the ordered inputs, the output shape and the data type. The array values stay available for execution later.</p>
+<p>Here, each of 256 rows passes through ReLU, a matrix multiply and the same 2,065 bias values.</p>
+<span class="file">src/composit/numpy/core.py</span></div>
+<div class="snippet"><div class="label">Python <span>FP32 inputs</span></div>
+<pre><code>import composit as cnp
+import mosaic
+
+<i># x, w and bias are NumPy arrays.</i>
+X = cnp.asarray(x)       <i># 256 × 128</i>
+W = cnp.asarray(w)       <i># 128 × 2065</i>
+B = cnp.asarray(bias)    <i># 2065</i>
+
+Y = <em>cnp.nn.relu(X) @ W + B</em></code></pre></div>
+</article>
+<article class="frame" id="s2" role="tabpanel" aria-labelledby="t2">
+<div><div class="label">Python &nbsp;·&nbsp; Backend selection</div>
+<h3>Give each expression an ID</h3>
+<p><code>mosaic.compile</code> selects Sonic. Sonic combines the requested outputs, validates supported operations and lists the nodes in dependency order. Unsupported graphs fail compilation.</p>
+<p>In this build, node 4 multiplies node 3 (ReLU) by node 1 (weights). Two uses of the same node share its ID.</p>
+<span class="file">src/mosaic/backends/sonic/runtime.py<br>program.py → blackhole_program.py</span></div>
+<div class="snippet"><div class="label">Host call <span>Generated table excerpt</span></div>
+<pre><code>run = mosaic.compile(
+    Y, backend=<b>"sonic"</b>, target=<b>"galaxy"</b>
+)
+
+<i>// One generated C++ node, wrapped for display</i>
+{<em>Op::matmul</em>, {3, 1}, {256, 2065}, {},
+ -1, 0, 0, -1, -1, 0, Packing::plain}
+
+<i>// Node 5 adds bias 0 to result 4.</i></code></pre></div>
+</article>
+<article class="frame" id="s3" role="tabpanel" aria-labelledby="t3">
+<div><div class="label">Host C++26 &nbsp;·&nbsp; Constant evaluation</div>
+<h3>Plan the work and memory</h3>
+<p>The host compiler evaluates the model and the <code>consteval Graph()</code> constructor. They determine fusion, ownership, lifetimes and buffer offsets. The host shared library exposes this plan to Python.</p>
+<p>All three operations can use the same row boundaries, so Sonic assigns each chip eight complete rows. The full K dimension stays local.</p>
+<span class="file">fusion.hpp → blackhole_graph.hpp</span></div>
+<div class="snippet"><div class="label">mosaic_*.cpp <span>Host compiler → .so</span></div>
+<pre><code>constexpr sonic::graph::model
+    model(expressions, 1, 1, true);
+
+constexpr sonic::blackhole::<em>Graph</em>&lt;
+    model, <b>32</b>, 1, 9223372036854775807ULL
+&gt; plan;
+
+<i>// The template arguments select the model,
+// chips, buffer reuse and user memory limit.
+// The linker still enforces the L1 limit.</i></code></pre></div>
+</article>
+<article class="frame" id="s4" role="tabpanel" aria-labelledby="t4">
+<div><div class="label">Host emitter &nbsp;·&nbsp; Device program</div>
+<h3>Write direct kernel calls</h3>
+<p>The host calls <code>Emitter&lt;plan&gt;{}.generate(32)</code>. It writes a freestanding C++ program with the selected kernels, addresses and barriers. Each chip looks up its assigned <code>first</code> and <code>last</code> row.</p>
+<p>In FP32, an input row occupies 512 bytes and a result row occupies 8,260. Each chip preloads the same weights. Later the bias reuses that SRAM address.</p>
+<span class="file">blackhole_emit.hpp → blackhole_product.hpp</span></div>
+<div class="snippet"><div class="label">blackhole_*.cpp <span>Generated excerpt</span></div>
+<pre><code>io.preload(4028777472u,8320u,1057280u);
+state.grid.barrier();
+io.invalidate();
+<em>work.product.run</em>(io,
+    4028646400u + first * <b>512</b>,
+    4028777472u,
+    4026531840u + first * <b>8260</b>,
+    last-first, 128, 2065, index, 130);
+state.grid.barrier();</code></pre></div>
+</article>
+<article class="frame" id="s5" role="tabpanel" aria-labelledby="t5">
+<div><div class="label">Cross-compiler &nbsp;·&nbsp; RV32IMF + Tensix</div>
+<h3>Combine two instruction sets</h3>
+<p>GNU RISC-V C++ compiles the control code for BRISC, the core’s RISC-V controller. Sonic adds startup code and the Tensix instructions for unpacking, matrix arithmetic and packing in one <code>.S</code> file.</p>
+<p>The tile loop advances through K in slices of 16. Each iteration consumes 512 bytes on the left and 1,024 on the right. The final pack stores the accumulated tile.</p>
+<span class="file">blackhole_compiler.py → blackhole_isa.hpp<br>blackhole_ops.inc + blackhole_tile.inc</span></div>
+<div class="snippet"><div class="label">blackhole_*.S <span>bh_tile excerpt</span></div>
+<pre><code>    bh_zero
+.Ltile_depth:
+    <em>bh_matmul</em> a0, a1, 0
+    addi a0, a0, <b>512</b>
+    addi a1, a1, <b>1024</b>
+    addi a3, a3, -1
+    bnez a3, .Ltile_depth
+    bh_pack_reg a2
+    ret</code></pre></div>
+</article>
+<article class="frame" id="s6" role="tabpanel" aria-labelledby="t6">
+<div><div class="label">Firmware &nbsp;·&nbsp; Stock TTSim</div>
+<h3>Launch one image across chips</h3>
+<p>The assembler and linker build an ELF file. Sonic extracts firmware, memory offsets and link routes. The worker verifies both ends of each link, uploads inputs and launches the same firmware with a different stage ID on each chip.</p>
+<p>The host reads back the requested rows in order. Device kernels compute the entire graph. Supplying a profile path selects an instrumented build for that call.</p>
+<span class="file">blackhole_worker.py → blackhole_cores.py<br>blackhole_profile.py</span></div>
+<div class="snippet"><div class="label">Python <span>After compilation</span></div>
+<pre><code><i># Inspect the model-specific assembly.</i>
+print(run.assembly_path)
+print(run.plan[<b>"op_chips"</b>])
+
+<i># Execute with firmware counters enabled.</i>
+result = <em>run</em>(profile_path=<b>"shards.json"</b>)
+
+<i># Observed shape (256, 2065)
+# 4,160 cores, 33,280 tile MMAs
+# 0 bytes of Ethernet payload</i></code></pre></div>
+</article>
+<div class="toolbar row"><span id="stepnum" class="mono" aria-live="polite">Step 1 of 6</span>
+<div class="actions"><button class="btn" id="prev" disabled>← Back</button><button class="btn primary" id="next">Next step →</button></div></div>
+</div>
+<div class="circuit" aria-label="Data flow"><span><b>X</b> → <b>ReLU</b> → <b class="hot">matmul × W</b> → <b>+ bias</b> → <b>Y</b></span><small>256 × 2,065</small></div>
+</section>
+
+<section id="tiles">
+<div class="sectionno">02 &nbsp; Inside one core</div>
+<h2>How a matrix becomes tiles</h2>
+<p class="lead">One Tensix matrix multiply-accumulate (MMA) updates eight rows and sixteen columns of the result. Sixteen values along the shared dimension K contribute to each output element.</p>
+<div class="cols">
+<figure class="pad panel tilebox">
+<h3>One update along K</h3>
+<div class="tiles" aria-label="An 8 by 16 left tile times a 16 by 16 right tile accumulates into an 8 by 16 result">
+<div><div class="square"><i></i></div>A · 8×16</div><span>×</span>
+<div><div class="square"><i class="weight"></i></div>B · 16×16</div><span>→</span>
+<div><div class="square"><i class="acc"></i></div>C · 8×16</div>
+</div>
+<figcaption>The kernel stages tiles in local SRAM (L1). TTSim truncates matrix operands to TF32 and accumulates into FP32. K = 128 takes eight updates.</figcaption>
+</figure>
+<div class="panel pad">
+<h3>Count the work</h3>
+<div class="math"><b>256 ÷ 8 = 32</b> strips of output rows</div>
+<div class="math"><b>⌈2,065 ÷ 16⌉ = 130</b> tiles per strip</div>
+<div class="math"><b>32 × 130 × 8 = 33,280</b> tile MMAs</div>
+<p class="note">This shape fits one output tile per worker across 32 chips. Only one column of the last tile is valid. The kernel pads the tail for arithmetic and writes just that column.</p>
+</div>
+</div>
+<details><summary>Why do the counters show 133,120 MVMUL instructions?</summary>
+<div class="cols">
+<div><p>For this TF32 kernel, one tile update uses four matrix-vector multiply instructions. They implement the precision phases of the same update. The profile counts 33,280 tile MMAs and derives 4 × 33,280 MVMULs.</p><p class="note">The <code>bh_matmul</code> macro unpacks operands, calls <code>bh_mma8</code> and waits. The assembler’s <code>.ttinsn</code> macro rotates each encoded instruction word left by two bits for BRISC.</p></div>
+<div class="snippet detailcode"><pre><code>.macro bh_mma8
+    .ttinsn <em>0x26004000</em>  # MVMUL
+    .ttinsn <em>0x26004000</em>  # MVMUL
+    .ttinsn <em>0x26004000</em>  # MVMUL
+    .ttinsn <b>0x26c08000</b>  # MVMUL
+.endm</code></pre></div></div>
+</details>
+<details><summary>How does matrix fidelity change the result?</summary>
+<p>The matrix engine splits each significand into high and low parts. For <code>X @ W</code>, the first instruction multiplies both high parts. The next two add the high × low and low × high terms. The last adds low × low. Each phase contributes to the same FP32 accumulators.</p>
+<p>For a dot product of 64 equal pairs, take X = 1 + 1/128 and W = 1 + 1/32. The four contributions are 64, 2, 0.5 and 0.015625. Setting <code>fidelity_phases=3</code> in <code>mosaic.compile</code> gives 66.5 here. The default of four gives 66.515625.</p>
+<p class="note">Sonic accepts one to four phases. At three phases the example above issues 99,840 MVMULs for the same 33,280 tile MMAs. Stored tensors stay FP32. Fewer instructions may have little effect when data movement limits throughput.</p>
+</details>
+<details><summary>What happens to convolutions, softmax and other operations?</summary>
+<p><strong>Convolution.</strong> For a 512 × 512 image with 128 channels and a padded 3 × 3 filter with 128 outputs, each output pixel is a row of an implicit matrix. Its shape is [262,144, 1,152], multiplied by [1,152, 128]. The kernel keeps activations in NHWC order and can pack OHWI filters into 16-column panels. It builds the current patch slice in L1, then calls the tile kernel. That gives 18,874,368 MMA updates. For a 14-pixel row, a strip of eight pixels can cross a row boundary. Sonic updates two slots in the same ten-pixel window so all three horizontal taps get the correct neighbors.</p>
+<p><strong>Convolution → BatchNorm → ReLU.</strong> In the single-chip <code>conv_norm</code> schedule, Sonic prepares the inverse standard deviation once per channel per forward pass. After the last K slice, each worker reuses its filter buffer for the mean, inverse, gain and bias. It normalizes the block, optionally applies ReLU and writes the final values once. This saves a separate write and read of the convolution result. Requesting that result or sharing it with another branch keeps the operations separate.</p>
+<p><strong>ResNet-50 classifier.</strong> The final 1 × 2,048 by 2,048 × 1,000 product divides the output into 63 panels. The host pads the last panel with eight zero columns. Each worker broadcasts one input row with MVMUL and packs one result row. The last worker writes only its eight valid values.</p>
+<p><strong>Attention.</strong> For a supported private score → softmax → value product, Sonic emits FlashAttention. It tracks a running maximum and denominator while updating the partial weighted sum. This avoids storing the whole probability matrix. A requested intermediate can prevent this fusion.</p>
+<p><strong>Pointwise operations.</strong> With autotuning, the compiler can keep a channel transform in one worker’s local memory. The Tensix special function unit (SFPU) adds, subtracts or multiplies groups of 64 FP32 values. It can replay the same instructions for the next group. A residual add can apply ReLU in the same pass. A private BatchNorm denominator can be prepared once per channel and reused by all row teams. For bias plus GELU and scale plus bias plus SiLU, a longer SFPU loop interleaves two groups of 32 values and keeps temporaries in destination registers.</p>
+<p><strong>Other operations.</strong> Reshapes can be views. Reductions, row-local LayerNorm, indexing and control flow run on the RISC-V side. A core can do useful work even if its MMA count is zero.</p>
+</details>
+</section>
+
+<section id="cores">
+<div class="sectionno">03 &nbsp; Measured on stock TTSim</div>
+<h2>What each core did</h2>
+<p class="lead">Each of the 32 Galaxy chips has 130 worker cores. The totals cover all 4,160 workers.<span class="interactive"> Choose a graph, chip and metric to explore three simulator runs.</span></p>
+<div class="panel pad">
+<div class="row interactive">
+<label>Graph <select id="example"><option value="0">ReLU + matmul + bias</option><option value="1">Spatial residual block</option><option value="2">2× upsampling</option></select></label>
+<label>Physical chip <select id="workerchip"></select></label>
+<label>Color by <select id="metric"><option value="0">Tile MMAs</option><option value="1">DRAM read bytes</option><option value="2">DRAM write bytes</option></select></label>
+</div>
+<div id="corelayout"><figure>
+<div class="label" id="mapcaption" style="margin-bottom:12px">Chip 0 · ReLU + matmul + bias</div>
+<div id="heatmap" role="group" aria-label="Core activity">
+<svg class="static" viewBox="0 0 390 240" role="img" aria-label="All 130 cores on chip 0 performed eight tile MMAs each">
+<defs><pattern id="worker" width="30" height="24" patternUnits="userSpaceOnUse">
+<rect x="1" y="1" width="28" height="22" rx="3" fill="#005747"/>
+<text x="15" y="17" fill="white" text-anchor="middle" font-size="14">8</text>
+</pattern></defs>
+<rect width="390" height="240" fill="url(#worker)"/>
+</svg>
+</div>
+<div class="legend"><span>0</span><i></i><span id="hi">8 Tile MMAs</span></div>
+<output class="interactive" id="inspect"></output>
+<figcaption class="fine"><span class="interactive">Select a core or use the arrow keys. </span>The axes use translated coordinates on the on-chip network (NoC). Gaps between worker columns are removed.</figcaption>
+</figure>
+<div aria-live="polite">
+<div class="label">Galaxy totals &nbsp;·&nbsp; one forward pass</div>
+<div id="totals"></div>
+<p id="observation">Each worker ran eight tile MMAs. The matrix example recorded 33,280 MMAs, 34,228,352 DRAM read bytes, 2,114,560 DRAM write bytes and zero Ethernet bytes.</p>
+<p class="static note">Open this file in a browser with JavaScript enabled to explore other chips and measurements.</p>
+</div></div>
+</div>
+<small class="fine">These are instrumented firmware counts on stock TTSim v1.19.0. DRAM counters cover device kernel traffic. They exclude host uploads and downloads. The counters measure work and bytes. They cannot establish hardware latency or percentage utilization.</small>
+
+<details><summary>How does Sonic decide what fits in SRAM?</summary>
+<p>During compilation, Sonic tracks each tensor until its last reader and reuses expired slots. Shared L1 uses 4 KiB stripes across workers. Larger tensors can spill to DRAM, which uses 64 KiB stripes across eight banks. For a single stage with one-use preloads, the tuner also tries placing each weight in space vacated by earlier activations.</p>
+<p>Read the per-worker reservation immediately after compiling a graph. The compiler sizes the tensor arena, kernel scratch and worker state. Sonic adds the linked firmware rounded up to 64 bytes and checks the total against the 1.5 MiB L1 capacity and any smaller requested limit.</p>
+<div class="snippet"><div class="label">Python <span>Memory before execution</span></div>
+<pre><code>plan = run.plan
+parts = (<b>"arena"</b>, <b>"scratch"</b>, <b>"state"</b>,
+         <b>"stack"</b>, <b>"completion"</b>, <b>"firmware"</b>)
+l1 = {k: plan[f"l1_{k}_bytes"] for k in parts}
+assert sum(l1.values()) == plan[<b>"l1_bytes"</b>]
+print(l1)
+print(plan[<b>"dram_bytes"</b>])</code></pre></div>
+<p>Scratch covers the largest selected kernel. The stack reserves 16 KiB. The <code>dram_bytes</code> field gives the logical address space. The read and write counters above measure bytes transferred during a forward pass, including repeated access to the same addresses.</p>
+<p><strong>ResNet-50 on one Galaxy chip.</strong> The tuned graph combines all 53 convolutions with BatchNorm, including 33 with ReLU. Reusing expired activation storage reduces the shared arena from 148 to 80 KiB per worker. Including scratch and firmware, the L1 reservation falls from 339,264 to 303,616 bytes per worker.</p>
+<p>In the matrix example, the weights occupy 1,057,280 bytes per chip. All 32 chips read those weights and 8,260 bytes of bias each. The input rows add 131,072 bytes across the system. The total is 34,228,352 DRAM read bytes. Reusing the weights’ SRAM slot for bias reduces peak storage.</p>
+</details>
+</section>
+<section id="galaxy">
+<div class="sectionno">04 &nbsp; From a chip to a system</div>
+<h2>What changes on Galaxy?</h2>
+<p class="lead">Blackhole is the chip architecture. Galaxy is a multi-chip system. The same graph, emitter and Tensix kernels serve all three targets. The target changes the compiled schedule, worker counts and Ethernet routes.</p>
+<div class="targets">
+<div class="panel target"><span class="label">blackhole</span><strong>1 × 120 cores</strong><p>One chip executes the graph. Its workers exchange data over the on-chip network (NoC).</p></div>
+<div class="panel target"><span class="label">quietbox</span><strong>4 × 120 cores</strong><p>Up to four stages run on a chain. The firmware forwards live tensors at stage boundaries.</p></div>
+<div class="panel target selected"><span class="label">galaxy</span><strong>32 × 130 cores</strong><p>Pipeline stages and large operations can share the same machine. Selected products split across all 32 chips.</p></div>
+</div>
+<details><summary>When should one operation span all 32 chips?</summary>
+<p><strong>Sharding</strong> divides a large product into bands of output rows. A chip computes every K step for its own rows. The planner requires at least 32 strips and 4,160 output tiles. For batched matrices, each matrix must have a multiple of eight rows. Each potential operand exchange or downstream result transfer raises the minimum reduction depth by 64.</p>
+<p><strong>Pipelining</strong> assigns consecutive operations to stages and sends only values still needed later. The planner moves stage boundaries to reduce live bytes. A single forward pass still follows dependencies. This implementation does not overlap different requests.</p>
+<p>These cutoffs are compiler heuristics. FlashAttention stays on one stage. A small, direct two-input GEMM on a single Blackhole can use a dedicated one-core scheduler. The DeepSeek-V4-Pro decoder has separate four-chip firmware and its own KV cache path.</p>
+</details>
+
+<div id="map" class="pad panel">
+<div class="label">Worked example &nbsp;·&nbsp; Stable Diffusion VAE decoder</div>
+<h3 style="margin:8px 0 10px">Keep image rows close to the convolution</h3>
+<p>Consider a 512 × 512 feature map with 128 FP32 channels, one image and a padded 3 × 3 filter. Each chip keeps 16 rows, or 4 MiB. A convolution needs one additional row from each adjacent chip. These boundary rows are called a halo.</p>
+<div id="mapgrid">
+<div>
+<div id="mesh" role="group" aria-label="Galaxy route in rank order" inert>
+<div><button>0</button><button>1</button><button>2</button><button class="near">3</button><button aria-pressed="true">27</button><button class="near">26</button><button>25</button><button>24</button></div>
+<div><button>28</button><button>29</button><button>30</button><button>31</button><button>7</button><button>6</button><button>5</button><button>4</button></div>
+<div><button>12</button><button>13</button><button>14</button><button>15</button><button>23</button><button>22</button><button>21</button><button>20</button></div>
+<div><button>16</button><button>17</button><button>18</button><button>19</button><button>11</button><button>10</button><button>9</button><button>8</button></div>
+</div>
+<div class="legend"><span class="key">Selected chip</span><span class="key near">Direct neighbors</span></div>
+<p class="note"><span class="interactive">Select a chip. </span>The lines follow the 31 links used by the compiler’s folded route. Numbers identify physical chips. Rank is the position along the route, starting at zero.</p>
+</div>
+<div aria-live="polite">
+<div class="label" id="rank">Physical chip 27 · Rank 4</div><h3 id="chiptitle">Rows 64–79</h3>
+<div class="bands"><span id="above">Row 63 from chip 3</span><span class="own" id="own">16 local rows · 8,192 pixels</span><span id="below">Row 80 from chip 26</span></div>
+<p id="explain">This chip receives 512 KiB and sends 512 KiB for this convolution.</p></div>
+</div>
+<details class="interactive"><summary>Inspect the selected chip’s links over the full decoder</summary>
+<div id="linkinfo"></div>
+<p class="note">Each row counts the payload on one physical link, summed over both directions and every operation. These values come from the two compiled schedules. The green chips above illustrate just one convolution.</p></details>
+</div>
+<div class="cols">
+<div><h4>Convolution shares boundary rows</h4>
+<p>A row is 512 × 128 × 4 = 262,144 bytes. A pair of neighbors exchanges two rows. Across 31 boundaries this layer sends <strong>16,252,928 bytes</strong>. Padding at the image edges requires no transfer.</p></div>
+<div><h4>GroupNorm shares statistics</h4>
+<p>Each core computes partial sums for its groups. Workers combine them on-chip, then chips reduce and distribute the totals. A second pass handles the centered variance. For 32 groups, both passes use <strong>15,872 bytes</strong> of Ethernet payload in total.</p></div>
+</div>
+<div class="panel pad" id="traffic">
+<div>
+<div class="label">Compiled schedule &nbsp;·&nbsp; Full VAE</div>
+<h3>97.95% less Ethernet payload</h3>
+<div class="barline"><span>Earlier schedule</span><b>54.58 GB</b></div>
+<div class="bar"><i style="width:100%"></i></div>
+<div class="barline"><span>Keep compatible rows local</span><b>1.12 GB</b></div>
+<div class="bar after"><i style="width:2.047%"></i></div>
+<p class="note">Both schedules use the same graph and count each link hop once. GB uses decimal units. The totals exclude packet trailers and acknowledgments.</p>
+</div>
+<table aria-label="Estimated Ethernet payload in bytes for the full VAE"><thead><tr><th>Payload (B)</th><th>Earlier</th><th>New</th></tr></thead>
+<tbody>
+<tr><td>Scatter</td><td>29,174,792,192</td><td>231,735,296</td></tr>
+<tr><td>Gather</td><td>23,113,236,480</td><td>372,768,768</td></tr>
+<tr><td>Stage transfers</td><td>2,290,090,240</td><td>8,388,608</td></tr>
+<tr><td>Halos</td><td>0</td><td>503,840,768</td></tr>
+<tr><td>Group statistics</td><td>0</td><td>476,160</td></tr>
+<tr><td>Total</td><td>54,578,118,912</td><td>1,117,209,600</td></tr>
+</tbody></table>
+</div>
+<p class="note fine">The previous schedule repeatedly brought full activations together and split them again. The new one keeps compatible residual branches, 30 GroupNorm operations and three upsampling operations sharded. These full-decoder figures are static estimates from emitted code. The smaller residual test above verified 1,087,232 bytes on TTSim across 62 link directions. No hardware speedup is inferred.</p>
+</section>
+<section id="source">
+<div class="sectionno">05 &nbsp; Source guide</div>
+<h2>Follow the code</h2>
+<p class="lead">Start with the exact matrix example, then compare the emitted C++ and assembly. The run needs the RISC-V cross-compiler and Galaxy simulator setup in <code>docs/blackhole/README.md</code>.</p>
+<div class="snippet detailcode">
+<div class="label">From the repository root <span>Linux · stock TTSim</span></div>
+<pre><code>trace_dir=$(mktemp -d)
+python -m pytest -q tests/mosaic/backends/sonic/test_blackhole_sharding.py \
+  -k <em>test_galaxy_pointwise_shards</em> --basetemp="$trace_dir"
+echo "$trace_dir"
+
+<i># In the test output directory, inspect mosaic_*.cpp for the host plan,
+# blackhole_*.cpp for the device program, blackhole_*.S for assembly
+# and shards.json for the instrumented run.</i></code></pre>
+</div>
+<div class="refs">
+<div><strong>Composit graph and operations</strong></div><div class="mono">src/composit/numpy/core.py<br>src/composit/nn/layers.py</div>
+<div><strong>Mosaic entry and dispatch</strong></div><div class="mono">src/mosaic/backends/x86/passes/evaluate.py<br>src/mosaic/backends/sonic/runtime.py</div>
+<div><strong>Expression table and compilation</strong></div><div class="mono">src/mosaic/backends/sonic/<br>program.py · blackhole_program.py · blackhole_compiler.py</div>
+<div><strong>C++26 graph and memory plan</strong></div><div class="mono">src/extensions/sonic/include/sonic/<br>fusion.hpp · blackhole_graph.hpp · blackhole_emit.hpp · arena.hpp</div>
+<div><strong>Tiles and device instructions</strong></div><div class="mono">blackhole_product.hpp · blackhole_image.hpp · blackhole_tile.inc · blackhole_isa.hpp · blackhole_ops.inc</div>
+<div><strong>Sharding and links</strong></div><div class="mono">blackhole_shard.hpp · blackhole_pipeline.hpp · blackhole_halo.hpp · blackhole_group_norm.hpp</div>
+<div><strong>Run and inspect</strong></div><div class="mono">src/mosaic/backends/sonic/<br>blackhole_worker.py · blackhole_profile.py</div>
+<div><strong>Reference tests</strong></div><div class="mono">tests/mosaic/backends/sonic/<br>test_blackhole_sharding.py · test_blackhole_spatial.py · test_blackhole_zoo.py</div>
+</div>
+</section>
+</main>
+<footer><div class="wrap row"><span class="label">Composit &nbsp;/&nbsp; Mosaic &nbsp;/&nbsp; Sonic</span><a href="#top">Back to top ↑</a></div></footer>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const format = n => n.toLocaleString('en-US');
+const tabs = Array.from(document.querySelectorAll('[role=tab]'));
+let step = 0;
+function showStep(i, focus = false) {
+  step = (i + tabs.length) % tabs.length;
+  tabs.forEach((tab, j) => {
+    tab.setAttribute('aria-selected', step === j);
+    tab.tabIndex = step === j ? 0 : -1;
+    $(tab.getAttribute('aria-controls')).classList.toggle('current', step === j);
+  });
+  if (focus) tabs[step].focus();
+  if ($('trace').getBoundingClientRect().top < -90 &&
+      document.activeElement?.closest('.toolbar')) $('trace').scrollIntoView();
+  $('prev').disabled = step === 0;
+  $('next').textContent = step === 5 ? 'Start over ↺' : 'Next step →';
+  $('stepnum').textContent = 'Step ' + (step + 1) + ' of 6';
+}
+tabs.forEach((tab, i) => {
+  tab.onclick = () => showStep(i);
+  tab.onkeydown = e => {
+    const to = {ArrowRight: i+1, ArrowLeft: i-1, Home: 0, End: 5}[e.key];
+    if (to !== undefined) { e.preventDefault(); showStep(to, true); }
+  };
+});
+$('prev').onclick = () => showStep(step - 1);
+$('next').onclick = () => showStep(step + 1);
+showStep(0);
+
+// Stock TTSim profiles. Per-core samples are [run length, value]
+// pairs in worker index order, for MMA count, DRAM bytes read and written.
+// Identical rows are stored just once when all 32 chips agree.
+const profiles = [{"totals":[33280,133120,34228352,2114560,0,4160],"chipsets":[[[[130,8]]],[[[26,8224],[1,5664],[1,4128],[1,10272],[1,12320],[1,9316],[83,8224],[16,8220]]],[[[123,512],[6,448],[1,416]]]]},
+{"totals":[69632,278528,4350080,2228224,1087232,4160],"chipsets":[[[[6,32],[124,16]]],[[[72,0],[1,8964],[11,8192],[5,4096],[7,0],[4,4096],[30,0]],[[72,0],[1,4868],[11,4096],[5,0],[7,4096],[4,8192],[6,4096],[24,0]],[[72,0],[1,4868],[11,4096],[12,0],[4,4096],[6,0],[17,4096],[7,0]],[[10,4096],[62,0],[1,4868],[11,4096],[12,0],[4,4096],[23,0],[7,4096]],[[67,0],[5,4096],[1,8964],[11,8192],[12,0],[4,4096],[30,0]],[[50,0],[17,4096],[5,0],[1,4868],[11,4096],[12,0],[4,4096],[30,0]],[[33,0],[17,4096],[22,0],[1,4868],[11,4096],[12,0],[4,4096],[30,0]],[[16,0],[17,4096],[39,0],[1,4868],[11,4096],[12,0],[4,4096],[30,0]],[[72,0],[1,4868],[6,4096],[5,8192],[16,4096],[30,0]],[[62,0],[10,4096],[1,8964],[6,8192],[5,4096],[12,0],[4,4096],[30,0]],[[45,0],[17,4096],[10,0],[1,4868],[11,4096],[12,0],[4,4096],[30,0]],[[28,0],[17,4096],[27,0],[1,4868],[11,4096],[12,0],[4,4096],[30,0]],[[72,0],[1,4868],[23,4096],[4,8192],[1,4096],[29,0]],[[72,0],[1,4868],[11,4096],[12,0],[4,4096],[1,0],[17,4096],[12,0]],[[5,4096],[67,0],[1,4868],[11,4096],[12,0],[4,4096],[18,0],[12,4096]],[[5,0],[17,4096],[50,0],[1,4868],[11,4096],[12,0],[4,4096],[30,0]],[[72,0],[1,4868],[11,4096],[6,0],[6,4096],[4,8192],[7,4096],[23,0]],[[72,0],[1,4868],[11,4096],[12,0],[4,4096],[7,0],[17,4096],[6,0]],[[11,4096],[61,0],[1,4868],[11,4096],[12,0],[4,4096],[24,0],[6,4096]],[[11,0],[17,4096],[44,0],[1,4868],[11,4096],[12,0],[4,4096],[30,0]],[[72,0],[1,4868],[11,8192],[6,4096],[6,0],[4,4096],[30,0]],[[56,0],[16,4096],[1,8964],[11,4096],[12,0],[4,4096],[30,0]],[[39,0],[17,4096],[16,0],[1,4868],[11,4096],[12,0],[4,4096],[30,0]],[[22,0],[17,4096],[33,0],[1,4868],[11,4096],[12,0],[4,4096],[30,0]],[[61,0],[11,4096],[1,8964],[5,8192],[6,4096],[12,0],[4,4096],[30,0]],[[44,0],[17,4096],[11,0],[1,4868],[11,4096],[12,0],[4,4096],[30,0]],[[27,0],[17,4096],[28,0],[1,4868],[11,4096],[12,0],[4,4096],[30,0]],[[10,0],[17,4096],[45,0],[1,4868],[11,4096],[12,0],[4,4096],[30,0]],[[72,0],[1,4868],[5,4096],[6,8192],[11,4096],[1,0],[4,4096],[30,0]],[[72,0],[1,4868],[11,4096],[11,0],[1,4096],[4,8192],[12,4096],[18,0]],[[72,0],[1,4868],[11,4096],[12,0],[4,4096],[12,0],[17,4096],[1,0]],[[16,4096],[56,0],[1,4868],[11,4096],[12,0],[4,4096],[29,0],[1,4096]]],[[[48,576],[82,512]]]]},
+{"totals":[17408,69632,2752512,8912896,0,4160],"chipsets":[[[[6,8],[124,4]]],[[[24,0],[17,4096],[7,0],[4,4096],[78,0]],[[41,0],[7,4096],[4,8192],[6,4096],[72,0]],[[48,0],[4,4096],[6,0],[17,4096],[55,0]],[[48,0],[4,4096],[23,0],[17,4096],[38,0]],[[19,0],[17,4096],[12,0],[4,4096],[78,0]],[[2,0],[17,4096],[29,0],[4,4096],[78,0]],[[2,4096],[46,0],[4,4096],[63,0],[15,4096]],[[48,0],[4,4096],[46,0],[17,4096],[15,0]],[[31,0],[21,4096],[78,0]],[[14,0],[17,4096],[17,0],[4,4096],[78,0]],[[14,4096],[34,0],[4,4096],[75,0],[3,4096]],[[48,0],[4,4096],[58,0],[17,4096],[3,0]],[[36,0],[12,4096],[4,8192],[1,4096],[77,0]],[[48,0],[4,4096],[1,0],[17,4096],[60,0]],[[48,0],[4,4096],[18,0],[17,4096],[43,0]],[[48,0],[4,4096],[35,0],[17,4096],[26,0]],[[42,0],[6,4096],[4,8192],[7,4096],[71,0]],[[48,0],[4,4096],[7,0],[17,4096],[54,0]],[[48,0],[4,4096],[24,0],[17,4096],[37,0]],[[48,0],[4,4096],[41,0],[17,4096],[20,0]],[[25,0],[17,4096],[6,0],[4,4096],[78,0]],[[8,0],[17,4096],[23,0],[4,4096],[78,0]],[[8,4096],[40,0],[4,4096],[69,0],[9,4096]],[[48,0],[4,4096],[52,0],[17,4096],[9,0]],[[13,0],[17,4096],[18,0],[4,4096],[78,0]],[[13,4096],[35,0],[4,4096],[74,0],[4,4096]],[[48,0],[4,4096],[57,0],[17,4096],[4,0]],[[48,0],[4,4096],[40,0],[17,4096],[21,0]],[[30,0],[17,4096],[1,0],[4,4096],[78,0]],[[47,0],[1,4096],[4,8192],[12,4096],[66,0]],[[48,0],[4,4096],[12,0],[17,4096],[49,0]],[[48,0],[4,4096],[29,0],[17,4096],[32,0]]],[[[12,3072],[118,2048]]]]}];
+const observations = [
+  'All workers compute eight updates each. The three operations agree on row ownership. The host supplies the inputs directly and reads results in order, so the chips exchange no activations.',
+  'A 1 × 128 × 68 × 64 image passes through a 1×1 convolution, GroupNorm, affine transform, SiLU, a 3×1 convolution and a residual add. Six workers per chip take a second tile in each convolution. The halo uses 1,079,296 bytes and group statistics use 7,936.',
+  'A 1×1 convolution on the same input shape feeds 2× nearest-neighbor upsampling. Each chip expands its own complete image rows. The convolution accounts for all MMAs. Upsampling writes four output pixels per input pixel.'
+];
+const labels = ['Tile MMAs','MVMUL instructions','DRAM read bytes','DRAM write bytes','Ethernet payload (B)','Cores with MMAs'];
+const columns = [2,1,3,4,5,6,7,10,11,12,13,14,15];
+const coordinates = Array.from({length:130}, (_, id) => ({
+  id, x:columns[Math.floor(id/10)], y:id%10+2
+})).sort((a,b) => a.y-b.y || a.x-b.x);
+for (let i=0; i<32; ++i) $('workerchip').add(new Option(i,i));
+let selected = 1;
+let values = [];
+const coordButtons = coordinates.map(({id,x,y}, pos) => {
+  const btn = document.createElement('button');
+  btn.onclick = () => inspect(pos);
+  btn.onkeydown = e => {
+    const delta = {ArrowRight:1, ArrowLeft:-1, ArrowDown:13, ArrowUp:-13}[e.key];
+    if (!delta) return;
+    e.preventDefault();
+    const dest = pos + delta;
+    if (dest >= 0 && dest < 130 && (Math.abs(delta) === 13 || coordinates[dest].y === y)) {
+      inspect(dest);
+      coordButtons[dest].focus();
+    }
+  };
+  $('heatmap').append(btn);
+  return btn;
+});
+function inspect(pos) {
+  selected = pos;
+  const {id,x,y} = coordinates[pos];
+  coordButtons.forEach((b,i) => {
+    b.setAttribute('aria-pressed', i===pos);
+    b.tabIndex = i===pos ? 0 : -1;
+  });
+  $('inspect').innerHTML = 'Core ' + id + ' · (x ' + x + ', y ' + y + ') · ' +
+    format(values[0][id]) + ' MMAs<br>DRAM ' + format(values[1][id]) +
+    ' B read · ' + format(values[2][id]) + ' B written';
+  if ($('example').value === '0') {
+    const row = 8*order.indexOf(Number($('workerchip').value));
+    const col = id*16;
+    $('inspect').innerHTML += '<br>Matmul rows ' + row + '–' + (row+7) +
+      (id===129 ? ' · column 2,064 only' : ' · columns ' + format(col) + '–' + format(col+15));
+  }
+}
+function showProfile() {
+  const index = Number($('example').value), metric = Number($('metric').value);
+  const profile = profiles[index];
+  const chip = Number($('workerchip').value);
+  $('mapcaption').textContent = 'Chip ' + chip + ' · Rank ' + order.indexOf(chip) + ' · Worker coordinates';
+  values = profile.chipsets.map(sets => (sets[chip] || sets[0]).flatMap(([n,v]) => Array(n).fill(v)));
+  const max = Math.max(...values[metric]);
+  const title = $('metric').selectedOptions[0].textContent;
+  $('hi').textContent = format(max) + ' ' + title;
+  $('totals').innerHTML = labels.map((name,i) =>
+    '<div><b>' + format(profile.totals[i]) + '</b><small>' + name + '</small></div>').join('');
+  $('observation').textContent = observations[index];
+  coordButtons.forEach((btn,i) => {
+    const {id,x,y} = coordinates[i], n = values[metric][id];
+    const t = n/max;
+    const rgb = [230,242,232].map((start,i) => Math.round(start + ([0,87,71][i]-start)*t));
+    btn.style.backgroundColor = 'rgb(' + rgb.join(',') + ')';
+    btn.title = 'Core ' + id + ' (' + x + ', ' + y + ') · ' + format(n) + ' ' + title;
+    btn.setAttribute('aria-label', btn.title);
+  });
+  inspect(selected);
+}
+$('example').onchange = $('workerchip').onchange = $('metric').onchange = showProfile;
+
+// The diagram lists chips in route order. Each consecutive pair has two
+// ports and two payload counts (earlier and current, both directions).
+const chips = Array.from($('mesh').querySelectorAll('button'));
+const order = chips.map(btn => Number(btn.textContent));
+const links = [
+  [4,2,176521216,25541632],
+  [4,2,342818816,26426368],
+  [4,2,515407872,27311104],
+  [4,4,700579840,55458816],
+  [2,4,866353152,52149248],
+  [2,4,1013252096,50936832],
+  [2,4,1174831104,49724416],
+  [6,0,1317535744,48512000],
+  [4,2,1474920448,47299584],
+  [4,2,1613430784,46087168],
+  [4,2,1766621184,44874752],
+  [4,4,1900937216,43662336],
+  [2,4,2082439168,42449920],
+  [2,4,2221998080,41237504],
+  [2,4,2353168384,40025088],
+  [6,6,2475950080,38812672],
+  [4,2,2590343168,37600256],
+  [4,2,2696347648,36387840],
+  [4,2,2825420800,35175424],
+  [4,4,2790916096,33963008],
+  [2,4,2798354560,32750592],
+  [2,4,2872901632,31538176],
+  [2,4,2796454016,30325760],
+  [0,6,2837446656,29113344],
+  [4,2,2475786240,27900928],
+  [4,2,2063794176,26688512],
+  [4,2,1735688192,25476096],
+  [4,4,1592131584,24263680],
+  [2,4,1146585088,23051264],
+  [2,4,935919616,21838848],
+  [2,4,423264256,20626432]
+].map(([p,q,before,after],i) => [order[i],p,order[i+1],q,before,after]);
+chips.forEach((btn,rank) => {
+  const row = Math.floor(rank/8);
+  const column = row%2 ? 7-rank%8 : rank%8;
+  btn.setAttribute('aria-label','Chip ' + order[rank] + ', rank ' + rank);
+  btn.onclick = () => chooseChip(rank);
+  btn.onkeydown = e => {
+    let r = row + (e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0);
+    let c = column + (e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0);
+    if (r===row && c===column) return;
+    e.preventDefault();
+    if (r < 0 || r > 3 || c < 0 || c > 7) return;
+    const next = 8*r + (r%2 ? 7-c : c);
+    chooseChip(next);
+    chips[next].focus();
+  };
+});
+function chooseChip(rank) {
+  chips.forEach((btn,i) => {
+    btn.classList.toggle('near',Math.abs(i-rank)===1);
+    btn.setAttribute('aria-pressed', i===rank);
+    btn.tabIndex = i===rank ? 0 : -1;
+  });
+  const start = 16*rank, end = start+15;
+  $('rank').textContent = 'Physical chip ' + order[rank] + ' · Rank ' + rank;
+  $('chiptitle').textContent = 'Rows ' + start + '–' + end;
+  $('above').textContent = rank ? 'Row ' + (start-1) + ' from chip ' + order[rank-1] : 'Top edge · zero padding';
+  $('below').textContent = rank < 31 ? 'Row ' + (end+1) + ' from chip ' + order[rank+1] : 'Bottom edge · zero padding';
+  $('above').classList.toggle('padrow',rank===0);
+  $('below').classList.toggle('padrow',rank===31);
+  const adjacent = links.filter((l,i) => i===rank-1 || i===rank);
+  const size = adjacent.length*256;
+  $('explain').textContent = 'This chip receives ' + size + ' KiB and sends ' + size + ' KiB for this convolution.';
+  $('linkinfo').innerHTML = '<table><thead><tr><th>Chip / port</th><th>Earlier (B)</th><th>New (B)</th></tr></thead><tbody>' +
+    adjacent.map(([a,p,b,q,before,after]) => '<tr><td>' + a + '/' + p + ' ↔ ' + b + '/' + q +
+       '</td><td>' + format(before) + '</td><td>' + format(after) + '</td></tr>').join('') + '</tbody></table>';
+}
+showProfile();
+chooseChip(4);
+$('mesh').removeAttribute('inert');
+document.documentElement.classList.add('js');
+const panels = Array.from(document.querySelectorAll('details'));
+let expanded;
+window.addEventListener('beforeprint', () => {
+  expanded = panels.map(d => d.open);
+  panels.forEach(d => d.open = true);
+});
+window.addEventListener('afterprint', () => {
+  panels.forEach((d,i) => d.open = expanded[i]);
+});
+</script>
+</body>
+</html>

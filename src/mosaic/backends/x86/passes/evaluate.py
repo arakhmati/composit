@@ -52,17 +52,37 @@ def compile(
     constants=(),
     num_threads=1,
     backend="x86",
+    target="cpu",
+    autotune=False,
+    performance_model=None,
+    fidelity_phases=4,
+    precision="fp32",
     memory_limit_bytes=None,
     arena_sizes=(),
 ):
-    """Compile fixed-shape Composit outputs to a callable CPU model.
+    """Compile fixed-shape Composit outputs to a callable model.
 
     Calling the returned function reads the current input arrays and returns
     independent NumPy results. Pass input tensors in constants to copy them
     once during compilation. Each callable owns its scratch buffers and
     worker pool. num_threads includes the caller and defaults to one.
     Choose backend="sonic" to lower supported FP32 graphs to Sonic C++ templates.
+    Sonic supports simulated Blackhole devices via target="blackhole", "quietbox" or "galaxy".
+    Set autotune=True to search Blackhole schedules at compile time. Supply
+    performance_model to override individual cost model rates. Set fidelity_phases
+    to 1–4 to select Blackhole matrix precision. Four phases are the default.
+    For fused, autotuned single-Blackhole convolution graphs, set precision to
+    "bfp8_b_weights" for compact filters or "bfp8_b" to also round activations.
+    Both accept FP32 inputs. Inspect run.plan["precision_inputs"] for physical formats.
     """
+    if backend != "sonic" and precision != "fp32":
+        raise ValueError("Reduced precision requires a Sonic Blackhole target")
+    if backend != "sonic" and (type(fidelity_phases) is not int or fidelity_phases != 4):
+        raise ValueError("fidelity_phases requires a Sonic Blackhole target")
+    if backend != "sonic" and (autotune is not False or performance_model is not None):
+        raise ValueError("Performance tuning requires a Sonic Blackhole target")
+    if backend != "sonic" and target != "cpu":
+        raise ValueError("Only Sonic supports a non-CPU target")
     if backend == "sonic":
         from mosaic.backends.sonic.runtime import compile_graph
 
@@ -70,6 +90,11 @@ def compile(
             *output_vars,
             output_path=output_path,
             constants=constants,
+            target=target,
+            autotune=autotune,
+            performance_model=performance_model,
+            fidelity_phases=fidelity_phases,
+            precision=precision,
             reuse_buffers=reuse_buffers,
             fuse_kernels=fuse_kernels,
             num_threads=num_threads,
@@ -181,11 +206,24 @@ def evaluate(
     fuse_kernels=True,
     num_threads=1,
     backend="x86",
+    target="cpu",
+    autotune=False,
+    performance_model=None,
+    fidelity_phases=4,
+    precision="fp32",
     memory_limit_bytes=None,
     arena_sizes=(),
 ):
     """Run a native graph with current inputs. Use compile to freeze inputs."""
     scheme = pmap({var: tuple(levels) for var, levels in (input_var_to_scheme or {}).items()})
+    if type(fidelity_phases) is not int:
+        raise TypeError("fidelity_phases must be an integer")
+    if performance_model is not None:
+        from mosaic.backends.sonic.blackhole_performance import rates
+
+        performance_model = pmap(rates(performance_model, fidelity_phases))
+    if type(autotune) is not bool:
+        raise TypeError("autotune must be a bool")
     run = _cached_compile(
         *output_vars,
         output_path=Path(output_path),
@@ -194,6 +232,11 @@ def evaluate(
         fuse_kernels=fuse_kernels,
         num_threads=_thread_count(num_threads),
         backend=backend,
+        target=target,
+        autotune=autotune,
+        performance_model=performance_model,
+        fidelity_phases=fidelity_phases,
+        precision=precision,
         memory_limit_bytes=memory_limit_bytes,
         arena_sizes=tuple(arena_sizes),
     )

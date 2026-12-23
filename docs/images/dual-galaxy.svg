@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="640" height="234" viewBox="0 0 640 234" role="img" aria-labelledby="title desc"
+     font-family="Arial, Helvetica, sans-serif" font-weight="bold" text-anchor="middle" fill="#122e2b">
+  <title id="title">Two Blackhole Galaxies in a 16×4 mesh</title>
+  <desc id="desc">The highlighted chips exchange data on channels 2 and 3. From top to bottom,
+    the pairs are 24 and 32, 28 and 36, 20 and 44, and 16 and 40.</desc>
+  <defs>
+    <rect id="chip" x="-16" y="-18" width="32" height="36" rx="5"/>
+    <g id="bank" fill="#dff3e9">
+      <use xlink:href="#chip" x="28"/>
+      <use xlink:href="#chip" x="64"/>
+      <use xlink:href="#chip" x="100"/>
+      <use xlink:href="#chip" x="136"/>
+      <use xlink:href="#chip" x="172"/>
+      <use xlink:href="#chip" x="208"/>
+      <use xlink:href="#chip" x="244"/>
+      <use xlink:href="#chip" x="280" fill="#006d5d"/>
+    </g>
+    <g id="row">
+      <use xlink:href="#bank"/>
+      <use xlink:href="#bank" transform="translate(640) scale(-1 1)"/>
+      <path d="M302 -6h36m-6 -5 6 5-6 5m-24 0-6-5 6-5
+               M302 6h36m-6 -5 6 5-6 5m-24 0-6-5 6-5"
+            fill="none" stroke="#006d5d" stroke-width="2.5" stroke-linejoin="round"/>
+    </g>
+  </defs>
+  <rect width="640" height="234" rx="12" fill="#fff"/>
+  <g font-size="26">
+    <text x="154" y="34">Galaxy A</text>
+    <text x="486" y="34">Galaxy B</text>
+  </g>
+  <use xlink:href="#row" y="66"/>
+  <use xlink:href="#row" y="111"/>
+  <use xlink:href="#row" y="156"/>
+  <use xlink:href="#row" y="201"/>
+  <g font-size="23">
+    <text y="74"><tspan x="28">0</tspan><tspan x="64">1</tspan><tspan x="100">2</tspan><tspan x="136">3</tspan><tspan x="172">27</tspan><tspan x="208">26</tspan><tspan x="244">25</tspan><tspan x="280" fill="#fff">24</tspan></text>
+    <text y="74"><tspan x="360" fill="#fff">32</tspan><tspan x="396">33</tspan><tspan x="432">34</tspan><tspan x="468">35</tspan><tspan x="504">59</tspan><tspan x="540">58</tspan><tspan x="576">57</tspan><tspan x="612">56</tspan></text>
+    <text y="119"><tspan x="28">4</tspan><tspan x="64">5</tspan><tspan x="100">6</tspan><tspan x="136">7</tspan><tspan x="172">31</tspan><tspan x="208">30</tspan><tspan x="244">29</tspan><tspan x="280" fill="#fff">28</tspan></text>
+    <text y="119"><tspan x="360" fill="#fff">36</tspan><tspan x="396">37</tspan><tspan x="432">38</tspan><tspan x="468">39</tspan><tspan x="504">63</tspan><tspan x="540">62</tspan><tspan x="576">61</tspan><tspan x="612">60</tspan></text>
+    <text y="164"><tspan x="28">12</tspan><tspan x="64">13</tspan><tspan x="100">14</tspan><tspan x="136">15</tspan><tspan x="172">23</tspan><tspan x="208">22</tspan><tspan x="244">21</tspan><tspan x="280" fill="#fff">20</tspan></text>
+    <text y="164"><tspan x="360" fill="#fff">44</tspan><tspan x="396">45</tspan><tspan x="432">46</tspan><tspan x="468">47</tspan><tspan x="504">55</tspan><tspan x="540">54</tspan><tspan x="576">53</tspan><tspan x="612">52</tspan></text>
+    <text y="209"><tspan x="28">8</tspan><tspan x="64">9</tspan><tspan x="100">10</tspan><tspan x="136">11</tspan><tspan x="172">19</tspan><tspan x="208">18</tspan><tspan x="244">17</tspan><tspan x="280" fill="#fff">16</tspan></text>
+    <text y="209"><tspan x="360" fill="#fff">40</tspan><tspan x="396">41</tspan><tspan x="432">42</tspan><tspan x="468">43</tspan><tspan x="504">51</tspan><tspan x="540">50</tspan><tspan x="576">49</tspan><tspan x="612">48</tspan></text>
+  </g>
+</svg>
