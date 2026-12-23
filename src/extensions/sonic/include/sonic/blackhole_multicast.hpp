@@ -5,11 +5,20 @@
 
 namespace sonic::blackhole {
 
-// Untagged replica reads use ID zero on NoC0. Drain them before
-// the grid barrier or any other user of that command buffer.
-inline void finish_filter() {
-  auto* const noc = reinterpret_cast<volatile unsigned*>(0xffb20000);
-  while (noc[0x240 / 4] & 255) {}
+// NoC1 receives filter traffic while the activation readers use NoC0.
+// A residual uses neither network. Alternate readers over both for the
+// direct residual prefetch to balance the pinned weight owners.
+inline volatile unsigned* filter_port(unsigned port = 1) {
+#ifdef SONIC_BFP8_FOLDED
+  return reinterpret_cast<volatile unsigned*>(0xffb20000u + (port << 16));
+#else
+  (void)port;
+  return reinterpret_cast<volatile unsigned*>(0xffb20000);
+#endif
+}
+inline void finish_filter(unsigned id = 0, unsigned port = 1) {
+  auto* const noc = filter_port(port);
+  while (noc[0x240 / 4 + id] & 255) {}
   asm volatile("" ::: "memory");
 }
 
@@ -20,10 +29,14 @@ inline void finish_filter() {
 // the grid. The caller owns the completion tag on both async paths.
 template <unsigned Group = 1, bool Async = false, bool PeersOnly = false, class IO>
 [[gnu::noinline]] const float* replicate_filter(IO& io, grid::Grid& grid, unsigned source,
-                                               float* replica, unsigned bytes, unsigned teams = 1) {
+                                               float* replica, unsigned bytes, unsigned teams = 1, unsigned port = 1) {
   const ChannelTeam team(grid.index, grid.count, teams);
   const unsigned base = source + team.id * bytes - IO::sram_base;
-  auto* const noc = reinterpret_cast<volatile unsigned*>(0xffb20000);
+  auto* const noc = filter_port(port);
+#ifdef SONIC_BFP8_FOLDED
+  noc[1] = 0;
+  noc[4] = 0;
+#endif
   asm volatile("" ::: "memory");
   noc[5] = noc[0x148 / 4] & 0xfff;
   noc[7] = 0x2090;
@@ -53,7 +66,7 @@ template <unsigned Group = 1, bool Async = false, bool PeersOnly = false, class 
       if (++i == pages) i = 0;
     }
   }
-  if constexpr (!Async) finish_filter();
+  if constexpr (!Async) finish_filter(0, port);
   if constexpr (Group > 1 && (!Async || PeersOnly)) {
     if constexpr (!PeersOnly) grid.barrier();
     const unsigned dest = reinterpret_cast<__UINTPTR_TYPE__>(replica);
@@ -76,7 +89,7 @@ template <unsigned Group = 1, bool Async = false, bool PeersOnly = false, class 
         while (noc[16]) {}
       }
     }
-    if constexpr (!Async) finish_filter();
+    if constexpr (!Async) finish_filter(0, port);
   }
   // The consumer barrier also protects every range that peers might
   // still be reading. No worker writes its replica until then.

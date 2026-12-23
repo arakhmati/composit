@@ -11,6 +11,7 @@ namespace sonic::blackhole {
 struct IssueRoofline {
   Count cores{}, matrix_cycles{}, placed_matrix_cycles{}, busiest_matrix_cycles{};
   Count dram_cycles{}, noc_cycles{};
+  Count noc0_cycles{}, noc1_cycles{};
   constexpr void add(const Cost& op, Count lanes, Rates r) {
     const auto issues = times(op.mma, r.fidelity_phases);
     placed_matrix_cycles = plus(placed_matrix_cycles, round_up_div(issues, lanes));

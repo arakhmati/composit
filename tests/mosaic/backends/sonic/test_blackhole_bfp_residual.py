@@ -12,12 +12,13 @@ import pytest
     or not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),
     reason="requires Blackhole TTSim and a RISC-V C++26 compiler",
 )
-def test_bfp8_residual_aliases_and_format_restore(tmp_path):
+@pytest.mark.parametrize("chunks", [131, 896])
+def test_bfp8_residual_aliases_and_format_restore(tmp_path, chunks):
     from mosaic.backends.sonic import blackhole_compiler, ttsim
 
-    # Cross the 128-chunk Dst capacity. Include independent row scales
-    # as well as exact sums, cancellations and a fully negative row.
-    chunks = 131
+    # Exercise a short Dst tail and the full 56x56 direct shard.
+    # Include independent row scales, exact sums, cancellations and
+    # a fully negative row.
     rng = np.random.default_rng(325)
     inputs = np.zeros((2, chunks, 144), dtype=np.uint8)
     inputs[:, :, :8] = rng.integers(122, 132, (2, chunks, 8))
@@ -44,37 +45,77 @@ def test_bfp8_residual_aliases_and_format_restore(tmp_path):
     source = tmp_path / "residual.cpp"
     source.write_text("""
 #include "blackhole_bfp_residual.hpp"
-#include "blackhole_io.hpp"
+#include "blackhole_harts.hpp"
+#include "blackhole_noc.hpp"
+#include "blackhole_split.hpp"
 #include "blackhole_tile.hpp"
 asm(".equ SONIC_BFP8_ACTIVATIONS, 1");
+asm(".equ SONIC_SPLIT, 1");
 using namespace sonic::blackhole;
 struct Entry { char name[24]; unsigned value; };
 extern "C" [[gnu::section(".layout"), gnu::used]] const Entry layout[] = {{"done", 0xfffc}};
+struct Job {
+  const float* lhs;
+  const float* rhs;
+  float* dst;
+  unsigned chunks;
+  volatile unsigned finished[4];
+};
+auto& job = *reinterpret_cast<Job*>(0xf000);
+extern "C" [[noreturn]] void bh_worker(unsigned role) {
+  if (role == 0) bh_add_read(job.lhs, job.chunks);
+  if (role == 1) bh_add_math(job.rhs, job.chunks);
+  if (role == 2) bh_add_pack(job.dst, job.chunks);
+  harts::fence();
+  job.finished[role] = 1;
+  for (;;) harts::pause();
+}
+void split(const float* lhs, const float* rhs, float* dst, unsigned chunks) {
+  job = {lhs, rhs, dst, chunks};
+  bh_split_init();
+  harts::start();
+  for (auto& done : job.finished)
+    while (!done) harts::pause();
+  harts::stop();
+}
+// The fixture occupies a single DRAM bank, even beyond 64 KiB.
+template <bool Write>
+void transfer(unsigned offset, float* data, unsigned bytes) {
+  constexpr unsigned dram = 17 | (12 << 6);
+  for (unsigned i = 0; i < bytes; i += noc::max_transfer) {
+    const auto n = bytes - i;
+    noc::transfer<Write>(dram, reinterpret_cast<unsigned>(data) + i, 0x10000 + offset + i,
+                         n < noc::max_transfer ? n : noc::max_transfer);
+  }
+}
 extern "C" void block() {
-  auto& io = *reinterpret_cast<DeviceIO*>(0x10000);
-  constexpr unsigned chunks = 131, words = chunks * 36;
+  constexpr unsigned chunks = CHUNKS, words = chunks * 36;
   auto* lhs = reinterpret_cast<float*>(0x20000);
   auto* rhs = lhs + words;
-  auto* out = reinterpret_cast<float*>(0x40000);
-  auto* tile = reinterpret_cast<float*>(0x50000);
-  io.read(0, lhs, 8 * words);
-  io.read(8 * words, tile, 1536);
+  auto* tile = rhs + words;
+  auto* out = tile + 512;
+  transfer<false>(0, lhs, 8 * words);
+  transfer<false>(8 * words, tile, 1536);
   bh_residual_bfp8(lhs, rhs, out, chunks);
-  bh_residual_bfp8(lhs, rhs, lhs, chunks);
-  io.write(4 * words, lhs, 4 * words);
-  io.read(0, lhs, 4 * words);
-  bh_residual_bfp8(lhs, rhs, rhs, 1);
-  bh_residual_bfp8(lhs + 36, rhs + 36, rhs + 36, chunks - 1);
+  // Compare both parallel in-place directions with the serial kernel.
+  split(lhs, rhs, lhs, chunks);
+  transfer<true>(4 * words, lhs, 4 * words);
+  transfer<false>(0, lhs, 4 * words);
+  split(lhs, rhs, rhs, 1);
+  split(lhs + 36, rhs + 36, rhs + 36, chunks - 1);
   bh_residual_bfp8(lhs, rhs, out, 0);
   bh_tile(tile, tile + 128, tile + 384, 1);
-  io.write(0, out, 4 * words);
-  io.write(8 * words, rhs, 4 * words);
-  io.write(12 * words, tile + 384, 512);
+  transfer<true>(0, out, 4 * words);
+  transfer<true>(8 * words, rhs, 4 * words);
+  transfer<true>(12 * words, tile + 384, 512);
   *reinterpret_cast<volatile unsigned*>(0xfffc) = 1;
 }
 """)
     firmware, plan = blackhole_compiler.build(
-        tmp_path / "residual.S", source, kernels=("blackhole_tile.inc", "blackhole_bfp_residual.inc")
+        tmp_path / "residual.S",
+        source,
+        defines=(f"CHUNKS={chunks}",),
+        kernels=("blackhole_tile.inc", "blackhole_split.inc", "blackhole_bfp_residual.inc"),
     )
     result = ttsim.run(
         firmware,

@@ -56,6 +56,7 @@ enum class Policy { baseline, blocked, streaming, single_stage, pipeline, separa
 template <const auto& Model, unsigned Chips, bool Reuse, std::size_t Limit>
 struct Graph {
   static constexpr bool fuse = Model.fused;
+  static constexpr bool reuse_storage = Reuse;
   using Batch = ImageBatch<Model>;
   static constexpr auto& expressions = Model.nodes;
   const Node (&nodes)[Model.size];

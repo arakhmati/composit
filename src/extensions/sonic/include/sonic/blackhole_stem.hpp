@@ -69,7 +69,7 @@ struct RgbStem {
 #endif
 #ifdef SONIC_BFP8_FOLDED
   static constexpr unsigned pooled_param_bytes = 16 + channels;  // Shared exponent prefix and four bias rows.
-  static constexpr unsigned gather_harts = 5;
+  static constexpr unsigned gather_harts = 3;
   static constexpr unsigned pool_sample_bytes = 2;
 #else
   static constexpr unsigned pooled_param_bytes = 4 * channels * sizeof(float);

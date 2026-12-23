@@ -8,6 +8,8 @@ namespace sonic::blackhole {
 // rhs is packed as for bh_split_unpack_bfp8, in slices of slice_tiles
 // 16-channel tiles, with an exact final slice. Both bases are 16B-aligned.
 // A slice has 1..64 tiles, a block has 1..8 strips and 1..8 panels.
+// A single-slice 256-column projection pairs two 8-panel blocks in
+// one call to either dense unpacker and bh_bfp_reduce_math_k16.
 // Math consumes slice, panel group (up to 64 columns), then K tile.
 extern "C" void bh_bfp_dot_unpack(const void* lhs, const void* rhs, unsigned tiles, unsigned columns,
                                   unsigned strips, unsigned slice_tiles);

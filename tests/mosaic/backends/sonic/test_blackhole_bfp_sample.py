@@ -46,7 +46,9 @@ extern "C" void block() {
     SramSpace space(io);
     BfpPort port(space, 0);
     port.select(0);
-    halo.read_samples(port, BfpShard(space, DeviceIO::sram_base), bank, grid.index);
+    for (unsigned lane = 0; lane < 4; ++lane)
+      halo.read_samples(port, BfpShard(space, DeviceIO::sram_base), bank, grid.index,
+                      ResidualLayout(BATCH * halo.w * halo.w, halo.panels * 16), lane);
     for (unsigned lane = 0; lane < 5; ++lane) halo.compact(bank, local, grid.index, lane);
     grid.barrier();
     const unsigned span = (halo.panel + grid.count - 1) / grid.count;
@@ -72,7 +74,14 @@ extern "C" void block() {
             inputs.append((side, panels, chunks))
             stripes = chunks.reshape(-1, 8, 144)
             for core in range(120):
-                device.write_l1(0, 0x20000 + i * 0x20000, stripes[core::120].tobytes(), core)
+                if batch == 16 and side in (56, 28):
+                    teams = 1 if side == 56 else 4
+                    group, worker = divmod(core, 120 // teams)
+                    packed = stripes.reshape(teams, panels // teams, -1, 8, 144)[group].swapaxes(0, 1)
+                    shard = np.array_split(packed, 120 // teams)[worker]
+                else:
+                    shard = stripes[core::120]
+                device.write_l1(0, 0x20000 + i * 0x20000, shard.tobytes(), core)
         device.start_cores(0, firmware, plan["done"], plan["grid"], 120)
         device.wait([0], 200_000, drain=120)
         for i, (side, panels, chunks) in enumerate(inputs):

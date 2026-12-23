@@ -40,18 +40,17 @@ struct BfpPort : SramPort<SramSpace> {
   void issue() {
     if (++pending >= 128) drain();
   }
-  // The packed port indexes chunks. Spatial readers index individual
-  // 16-channel pixels inside the expanded view of the same stripes.
-  template <bool Write, bool Pixels = false>
-  void span(const BfpShard& shard, const float* ptr, unsigned start, unsigned count, const float* expanded = nullptr) {
-    constexpr unsigned length = Pixels ? 64 : 8, bytes = Pixels ? 32 : 144;
+  // Packed activations are striped in groups of eight 8x16 chunks.
+  template <bool Write>
+  void span(const BfpShard& shard, const float* ptr, unsigned start, unsigned count) {
+    constexpr unsigned length = 8, bytes = 144;
     auto data = reinterpret_cast<__UINTPTR_TYPE__>(ptr);
     while (count) {
       const unsigned stripe = start / length, inside = start % length;
       const unsigned round = stripe * stream.reciprocal >> 24;
       unsigned owner = shard.first + stripe - round * stream.workers;
       if (owner >= stream.workers) owner -= stream.workers;
-      unsigned remote = reinterpret_cast<__UINTPTR_TYPE__>(Pixels ? expanded : shard.local(stream, owner));
+      unsigned remote = reinterpret_cast<__UINTPTR_TYPE__>(shard.local(stream, owner));
       remote += (round * length + inside) * bytes;
       unsigned n = count < length - inside ? count : length - inside;
       transfer<Write>(grid::tile(owner), remote, data, n * bytes);
@@ -59,6 +58,33 @@ struct BfpPort : SramPort<SramSpace> {
       data += n * bytes;
       start += n;
       count -= n;
+    }
+  }
+
+  void read_chunks(const BfpShard& src, ResidualLayout::Address a, unsigned offset, float* dst, unsigned n) {
+    const auto* p = src.local(stream, a.owner) + (a.chunk + offset) * 36;
+    transfer<false>(grid::tile(a.owner), reinterpret_cast<__UINTPTR_TYPE__>(p),
+                    reinterpret_cast<__UINTPTR_TYPE__>(dst), n * 144);
+    issue();
+  }
+
+  // Fetch an entire team's block with one read. Only split blocks
+  // need separate commands per panel to keep their tight output pitch.
+  void projection(const BfpShard& src, const ResidualLayout& layout, float* dst, unsigned rotate,
+                  unsigned lane, unsigned step, unsigned start, unsigned strips) {
+    for (unsigned i = lane; i < layout.teams; i += step) {
+      const auto panel = ((rotate + i) % layout.teams) * layout.panels;
+      for (unsigned pos = start; pos < start + strips;) {
+        const unsigned offset = pos % 8;
+        const unsigned left = start + strips - pos;
+        const unsigned n = left < 8 - offset ? left : 8 - offset;
+        auto a = layout.locate(pos / 8, panel);
+        auto* out = dst + (panel * strips + pos - start) * 36;
+        if (n == 8) read_chunks(src, a, 0, out, layout.panels * 8);
+        else for (unsigned j = 0; j < layout.panels; ++j)
+          read_chunks(src, a, offset + j * 8, out + j * strips * 36, n);
+        pos += n;
+      }
     }
   }
 

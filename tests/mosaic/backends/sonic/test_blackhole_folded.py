@@ -110,6 +110,39 @@ def test_folded_resnet50(tmp_path):
     pipeline = perf["warm_pipeline_estimated_cycles"]
     assert 0 < pipeline == sum(op["warm_pipeline_estimated_cycles"] for op in ops)
     assert pipeline < perf["warm_estimated_cycles"]
+    # The default (non-session) forward includes one prepare call.
+    # Multicast releases charge one four-byte delivery per peer.
+    issue = perf["issue_roofline"]
+    assert issue == perf["forward_issue_roofline"]
+    assert issue["matrix_cycles"] == (perf["mvmul"] + 119) // 120
+    assert issue["placed_matrix_cycles"] == sum((o["mvmul"] + o["workers"] - 1) // o["workers"] for o in ops)
+    assert issue["busiest_matrix_cycles"] == sum(o["max_mvmul_per_core"] for o in ops)
+    assert perf["prepare_noc_bytes"] == perf["batch_shared_input_bytes"] + 2 * 119 * 4
+    assert perf["noc_bytes"] == perf["forward_noc_bytes"] == perf["prepare_noc_bytes"] + perf["warm_noc_bytes"]
+    assert issue["noc_cycles"] == (perf["noc_bytes"] + 3839) // 3840
+    assert issue["noc0_cycles"] == (perf["prepare_noc_bytes"] + perf["warm_noc0_bytes"] + 3839) // 3840
+    assert issue["noc1_cycles"] == (perf["warm_noc1_bytes"] + 3839) // 3840
+    assert issue["independent_noc_cycles"] == max(issue["noc0_cycles"], issue["noc1_cycles"]) < issue["noc_cycles"]
+    assert all(o["warm_noc_bytes"] == o["warm_noc0_bytes"] + o["warm_noc1_bytes"] for o in ops)
+    for key in (
+        "noc_bytes",
+        "warm_noc_bytes",
+        "prepare_noc_bytes",
+        "forward_noc_bytes",
+        "warm_noc0_bytes",
+        "warm_noc1_bytes",
+    ):
+        assert perf[key] == sum(o[key] for o in ops)
+    for key, count in perf["warm_noc"].items():
+        assert count == sum(o["warm_noc"][key] for o in ops)
+    assert all(o["warm_noc_bytes"] == sum(o["warm_noc"].values()) for o in ops)
+    # Independent counts from the two NoC fabrics on this schedule.
+    # These include the final release to the other 119 workers.
+    assert (perf["warm_noc0_bytes"], perf["warm_noc1_bytes"]) == (726_080_856, 538_951_680)
+    assert perf["warm_noc"]["sync"] == 95 * 2 * 119 * 4
+    assert perf["warm_noc"]["dram"] == 16 * (3 * 224 * 224 + 1000) * 2
+    assert ops[-3]["warm_noc_bytes"] == (49 + 1) * 256 * 144 + 952
+    assert ops[-2]["warm_noc_bytes"] == 63 * (65536 + 256 * 144) + 2000 + 32000 + 952
     convs = [o for o in ops if o.get("conv_norm")]
     assert len(convs) == 53
     assert all(o["weight_format"] == o["bias_format"] == o["output_format"] == "bfp8_b" for o in convs)
@@ -117,7 +150,7 @@ def test_folded_resnet50(tmp_path):
     assert Counter(o["partial_format"] for o in convs) == {"bf16": 23, "bfp8_b": 30}
     assert Counter(o["input_format"] for o in convs) == {"bf16": 3, "bfp8_b": 50}
     assert Counter(o["reduction_step"] for o in convs[1:]) == {16: 46, 32: 6}
-    assert Counter(o["spatial_waves"] for o in convs[1:]) == {1: 44, 2: 8}
+    assert Counter(o["spatial_waves"] for o in convs[1:]) == {1: 50, 2: 2}
     # In the 14x14 stage each contraction reads one 128-column filter
     # per team. Each expansion shares inputs between two such blocks.
     projections = Counter(
@@ -129,14 +162,17 @@ def test_folded_resnet50(tmp_path):
     assert projections[((64, 128, 256), 4, 288, 4096)] == 6
     # Half-stripe cuts keep the 28x28 projection to 28 strips per worker.
     assert projections[((64, 128, 512), 2, 144, 7168)] == 1
-    assert {o["activation_readers"] for o in convs[1:]} == {1, 2}
+    assert {o["activation_readers"] for o in convs[1:]} == {0, 1, 2}
     # The first filter uses a synchronous grid barrier after pooling.
     # Subsequent convolutions reuse the preceding producer's barrier.
     prefetches = {op["prefetch_filter_for"] for op in ops if "prefetch_filter_for" in op}
     assert prefetches == {op["index"] for op in convs[2:]}
+    assert Counter(tuple(op["filter_nocs"]) for op in convs[1:]) == {(1,): 42, (0, 1): 10}
     for producer, consumer in zip(ops, ops[1:]):
         if "prefetch_filter_for" in producer:
             assert producer["prefetch_filter_for"] == consumer["index"]
+            divisor = len(consumer["filter_nocs"])
+            assert producer["warm_noc1_bytes"] * divisor == producer["warm_noc"]["filters"]
     assert Counter(tuple(op["noc_transaction_ids"]["filter"]) for op in convs[1:]) == {
         (): 11,
         (6,): 25,
@@ -147,13 +183,19 @@ def test_folded_resnet50(tmp_path):
         if 12 in ids["filter"]:
             assert op["filter_replica_group"] == 10 and op["index"] in prefetches
         if op["reduction_step"] == 32:
-            assert ids["halo"] == [11]
+            assert ids["halo"] == [11, 13, 14]
+        assert bool(ids["output"]) == bool(op["warm_noc"]["outputs"])
+        assert bool(ids["activation"]) == bool(op["warm_noc"]["activations"] or op["warm_noc"]["gathers"])
         assert len(ids["activation"]) == 2 * op["activation_readers"]
         used = [tag for tags in ids.values() for tag in tags]
         assert len(used) == len(set(used))
-        assert all(0 < tag < 16 for tag in used)
+        assert all(0 < tag < 15 for tag in used)
+    assert sum(not op["activation_readers"] for op in convs[1:]) == 3
+    assert sum(not op["noc_transaction_ids"]["output"] for op in convs[1:]) == 9
+    assert sum(op["noc_transaction_ids"].get("halo") == [11, 12, 13, 14] for op in convs[1:]) == 3
     assert convs[0]["block"] == [8, 64, 256]
     assert convs[0]["pool_halo_bytes"] == 14464
+    assert convs[0]["gather_harts"] == 3
     assert convs[0]["resident_filter_bytes"] == 17408
     assert convs[0]["resident_norm_bytes"] == 80
     assert ops[-3]["fidelity_phases"] == 1

@@ -308,8 +308,11 @@ their existing schedules.
   covers the padded 7×7 stem. The packer rounds patches and convolution
   results to BFP8_B. At batch 16 the stem uses a single wave, with
   at most 15 complete rows per worker. Its scratch fits inside the space
-  reserved for subsequent convolutions. Stride-two max pooling reuses
-  the shared column between windows and produces BF16.
+  reserved for subsequent convolutions. BRISC, NCRISC and TRISC2 fold
+  new rows while TRISC0 and TRISC1 start the first four-row window.
+  Each biased 56×16 panel shares a padded BFP8_B exponent header, so
+  one unpack supplies all 56 pixels. Stride-two max pooling loads
+  15 pixels per input row and emits seven BF16 pixels per strip.
 * The matrix unit accumulates into BF16 Dst. The 1×1 kernels run both
   HiFi2 phases on each 16-channel face before advancing. The 3×3 kernels at
   128 and 256 input channels use the same order. The narrowest and
@@ -319,8 +322,21 @@ their existing schedules.
   The first 56×56 spatial convolution and the later ones at that same
   resolution differ here. The deepest spatial filters consume all nine
   taps for each 64-channel group.
-* For 1×1 convolutions with at least 256 input channels, NCRISC and
-  TRISC2 read alternating channel panels concurrently. Each reader tags
+* The compiler sizes each packed activation from the busiest worker's
+  physical allocation. It reserves whole rounds of 4 KiB pages and
+  checks the last addressed byte on every worker. A local add may reuse
+  its operand's storage after that operand's final read. With two tiles
+  per pass, this frees enough SRAM to widen the 512-channel 3×3
+  convolutions from 32 to 64 output columns per team. Eight teams share
+  the input, and each team uses one wave.
+* At 56×56 and 28×28 the expansion and shortcut pack directly into the
+  same spatial partition as the residual add. Each worker keeps six or
+  seven blocks of 64 pixels. For 56×56, one team owns all 256 channels
+  and the next dense projection reads the local result directly. At
+  28×28, four teams split the 512 channels. An aligned reader collects
+  one 9,216-byte block per team. Only partial blocks need panel reads.
+* For other 1×1 inputs of at least 256 channels, NCRISC and TRISC2
+  read alternating channel panels concurrently. Each reader tags
   its two input banks separately. Unpack waits for both readers before
   consuming a bank. Bias transfer overlaps the first reduction. Deep
   projections use whole 64-pixel stripes when every worker can take at
@@ -328,17 +344,33 @@ their existing schedules.
   from 512 to 256 channels, half stripes reduce the busiest worker's
   share from 32 to 28 eight-pixel strips.
 * Residuals use local BFP8_B shards. The 3×3 kernels use REPLAY to expand
-  a BF16 view in an input bank. Two readers gather alternating rows into
-  the halo before the bank is reused. The largest halo borrows 24 KiB
-  from each 144 KiB input bank. For stride-two shortcuts all five RISC-V
-  cores per worker sample disjoint chunks directly from packed BFP8_B
-  data, preserving each selected pixel’s exponent and mantissas and
-  keeping the main branch input intact. Filter prefetches use a second
+  one half of a BF16 input bank at a time. Neighboring workers start at
+  opposite ends. As soon as TRISC0 finishes expanding a half, NCRISC,
+  TRISC2 and TRISC1 send disjoint stripes to their padded row owners.
+  BRISC fills the padding while these writes are in flight. A single
+  grid barrier protects both the halo reads and input-bank reuse.
+  Stride-one kernels take seven 8-pixel strips at a time. The resulting
+  56 pixels span complete rows at all four resolutions. The unpacker
+  uses single-pixel reads until a four-row SrcB burst is aligned, then
+  reads the rest of that row in one instruction. At 56×56 each worker
+  keeps overlapping rows and appends only the new part of each window.
+  The largest halo borrows 24 KiB from each 144 KiB input bank.
+* Four readers gather the stride-two shortcut input using NoC0 IDs
+  11–14. ID 15 stays reserved for grid multicast. At 56×56 and 28×28
+  they skip packed chunks entirely inside a discarded row. All five
+  RISC-V cores then compact disjoint chunks. This preserves each
+  selected pixel’s exponent and mantissas and leaves the main branch
+  input intact.
+* Filter prefetches use a second
   bank with a separate completion counter. For grouped reads, each
   worker fetches a disjoint piece of the next filter, waits on ID 6,
   then joins the producer barrier. Workers read their peers’ pieces
   on ID 12 and wait before unpack. The compiled plan records the
-  consumer in `prefetch_filter_for`.
+  consumer in `prefetch_filter_for`. Streamed convolutions read filters
+  over NoC1 while activation reads and output writes use NoC0. During
+  a local residual, direct filter reads use both NoCs, alternating by
+  worker index. Both use translated worker coordinates as described in
+  the [Blackhole ISA](https://github.com/tenstorrent/tt-isa-documentation/blob/main/BlackholeA0/NoC/Coordinates.md#coordinate-translation).
 * The 7×7 average uses LoFi with BF16 coefficients. The classifier uses
   HiFi2 with BF16 weights, bias and partials. The mean tiles occupy
   stripes in the workers’ existing transfer buffers. Each of 63 workers
@@ -350,8 +382,8 @@ their existing schedules.
 A resident session keeps the folded parameters across calls. At batch 16,
 the compiler packs two eight-image tiles into one pass through the same
 SRAM arena. Workers reuse their local filter copies across both tiles.
-Of the 52 convolutions after the stem, 44 process the combined batch in
-one wave. The other eight split the spatial work into two waves, keeping
+Of the 52 convolutions after the stem, 50 process the combined batch in
+one wave. The other two split the spatial work into two waves, keeping
 the filter and prepared inputs across the barrier. For two-wave 3×3
 convolutions, neighboring channel teams start with opposite halves of the
 batch to spread requests across SRAM owners.
@@ -362,7 +394,9 @@ The compiler uses the number of images in a pass when it chooses channel
 teams. At 14×14, two teams each produce 128 channels in the 1024→256
 contractions. In the 256→1024 expansions, four teams each reuse their
 input for two 128-column blocks. Each block has its own packed filter
-and bias. The team keeps both blocks' filters in SRAM.
+and bias. The team keeps both blocks' filters in SRAM. The two blocks
+share one 256-column reduction and bias pass using both halves of Dst.
+The wider scratch occupies unused space at the ends of the input banks.
 
 Use the reported `mvmul` field for the matrix instruction count.
 Multiplying every `mma` by two would double count the LoFi average.
@@ -406,8 +440,8 @@ normalized images. The earlier paired reduction at `ee3b6c3` reproduced
 all 32,000 TTNN logits bit for bit on this x86 host. The current schedule
 changes BF16 rounding order and reproduced 12,310 exactly.
 
-The following warm forward counts came from a cycle-approximate simulator
-for one Blackhole with 120 workers. The throughput column assumes 1 GHz.
+The following historical warm forward counts used the original timing profile
+for one simulated Blackhole with 120 workers. Throughput assumes 1 GHz.
 
 | Path | Estimated cycles | Images/s | MVMUL | NoC bytes |
 | --- | ---: | ---: | ---: | ---: |
@@ -437,9 +471,9 @@ of 16. Residual intervals include prefetching the next filter.
 | 16 spatial convolutions | 1,214.2 µs | 1,173.6 µs | 999.8 µs | 968.7 µs | 876.0 µs |
 | 16 residuals | 158.6 µs | 158.6 µs | 106.5 µs | 126.0 µs | 127.0 µs |
 
-These estimates exclude compilation and host transfers. Sonic retains
-29,089,856 bytes of folded parameters in L1, reads 4,816,896 bytes of
-images from DRAM and writes 32,000 bytes of logits per forward. TTNN uses
+These estimates exclude compilation and host transfers. The grouped-prefetch build retained
+29,089,856 bytes of folded parameters in L1, read 4,816,896 bytes of
+images from DRAM and wrote 32,000 bytes of logits per forward. TTNN uses
 L1 input and output tensors and reads 30,181,440 bytes from DRAM. Both
 Sonic batches gave the same cycle count. The TTNN warm timing used the
 first batch. These numbers require hardware validation.
@@ -1396,6 +1430,11 @@ compile time.
 * For a graph session, `forward_issue_roofline` excludes the reads
   performed during initialization. Matrix work is unchanged. The
   original `issue_roofline` includes the initial reads.
+* For a selected `bfp8_b_folded` schedule, the compiler counts
+  [NoC deliveries](calibration.md#counting-noc-deliveries) using the
+  final shard geometry. The matrix bounds use the reported `mvmul`
+  counts, including LoFi average pooling. The busiest-worker bound sums
+  `max_mvmul_per_core` across operations.
 
 For example, ResNet-50 with eight 224×224 inputs needs 65.427 GFLOPs
 of useful matrix work. One 130-worker chip at an illustrative 1 GHz

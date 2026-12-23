@@ -88,6 +88,33 @@
     mv a6, t6
     sw a6, 4(t2)
     bh_math_low
+.if \step == 1
+    li t3, 12
+    bne a1, t3, .Lreduce_normal\@
+    # Four SrcA groups of four panels. Keep two adjacent groups in
+    # each Dst half, starting the second at strips * 4 * 8 rows.
+    li t6, 0xffe40000
+    li t4, 0xb2010000
+    slli t3, a2, 5
+    or t4, t4, t3
+    mv a5, a0
+    bh_reduce_k a5, 1
+    sw t4, 0(t6)
+    mv a5, a0
+    bh_reduce_k a5, 1
+    bh_publish_low
+    .ttinsn 0xa6ff800a
+    .ttinsn 0x10100001
+    .ttinsn 0xb2010200
+    mv a5, a0
+    bh_reduce_k a5, 1
+    addi t4, t4, 512
+    sw t4, 0(t6)
+    bh_reduce_k a0, 1
+    bh_publish_high
+    j .Lreduce_done\@
+.Lreduce_normal\@:
+.endif
     bnez a1, .Lreduce_two\@
     # A single SrcA group sees uninterrupted K across all slices.
     bh_reduce_k a0, \step

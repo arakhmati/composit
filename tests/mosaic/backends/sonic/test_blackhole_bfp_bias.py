@@ -13,7 +13,7 @@ def _pack_rows(rows):
     rows = rows.reshape(-1, 16)
     peak = np.abs(rows).max(axis=1)
     exponent = np.frexp(peak)[1]
-    header = np.zeros(16, dtype=np.uint8)
+    header = np.zeros((len(rows) + 15) // 16 * 16, dtype=np.uint8)
     header[: len(rows)] = np.where(peak == 0, 0, exponent + 126)
     step = np.exp2(exponent - 7)[:, None]
     codes = np.minimum(np.floor(np.abs(rows) / step + 0.5), 127).astype(np.uint8)
@@ -30,14 +30,23 @@ def _panels(x):
     or not (shutil.which("riscv64-linux-gnu-g++-14") or shutil.which("riscv64-linux-gnu-g++")),
     reason="requires Blackhole TTSim and a RISC-V C++26 compiler",
 )
-@pytest.mark.parametrize("columns,strips,relu", [(48, 3, False), (80, 5, True), (128, 8, True)])
-@pytest.mark.parametrize("partial", ["dst", "bfp8", "bf16"])
+@pytest.mark.parametrize(
+    "columns,strips,relu,partial",
+    [
+        (columns, strips, relu, partial)
+        for columns, strips, relu in [(48, 3, False), (64, 1, True), (80, 5, True), (128, 8, True)]
+        for partial in ("dst", "bfp8", "bf16")
+    ]
+    + [(256, 5, True, "bfp8"), (256, 8, False, "bfp8")],
+)
 def test_bfp_bias_and_pack(tmp_path, columns, strips, relu, partial):
     from mosaic.backends.sonic import blackhole_compiler, ttsim
     from mosaic.backends.sonic.blackhole_bfp import pack_stream_filter
 
-    # Exact dot products across two K slices. Vary the bias exponent
-    # across panels and include negative values larger than the sums.
+    # The widest projection pairs two packed blocks and their bias
+    # headers in a single K slice. All other cases use two K slices.
+    width = min(columns, 128)
+    tiles = 2 if columns == 256 else 1
     rng = np.random.default_rng(635)
     x = rng.integers(-1, 2, (8 * strips, 32)).astype(np.float32)
     weights = rng.integers(-1, 2, (columns, 1, 1, 32)).astype(np.float32)
@@ -77,11 +86,15 @@ def test_bfp_bias_and_pack(tmp_path, columns, strips, relu, partial):
     guard = bytes([0xA5]) * 64
     expected = guard + _panels(y) + guard
     if partial == "bfp8":
-        expected += _panels(sums) + guard
+        # A single exponent prefix spans both halves of Dst. The signed
+        # temporary ends on a 16-byte boundary even for odd chunk counts.
+        panels = sums.reshape(len(sums), -1, 16).transpose(1, 0, 2)
+        expected += _pack_rows(panels) + guard
     elif partial == "bf16":
         panels = sums.reshape(len(sums), -1, 16).transpose(1, 0, 2)
         expected += (panels.view("<u4") >> 16).astype("<u2").tobytes() + guard
 
+    packed_bias = b"".join(_pack_rows(block) for block in bias.reshape(-1, width))
     source = tmp_path / "bias.cpp"
     source.write_text("""
 #include "blackhole_bfp_bias.hpp"
@@ -91,6 +104,9 @@ def test_bfp_bias_and_pack(tmp_path, columns, strips, relu, partial):
 #include "blackhole_bfp_staged.hpp"
 #include "blackhole_harts.hpp"
 #include "blackhole_noc.hpp"
+#if COLUMNS == 256
+asm(".equ SONIC_BFP8_FOLDED, 1");
+#endif
 asm(".equ SONIC_SPLIT, 1");
 asm(".equ SONIC_BFP8_WEIGHTS, 1");
 asm(".equ SONIC_BFP8_ACTIVATIONS, 1");
@@ -105,7 +121,7 @@ extern "C" [[noreturn]] void bh_worker(unsigned role) {
     auto* rhs = reinterpret_cast<const void*>(0x20000);
     auto* bias = reinterpret_cast<const float*>(0x30000);
     auto* output = reinterpret_cast<float*>(0x40040);
-    bh_bfp_dot_unpack(lhs, rhs, 2, COLUMNS, STRIPS, 1);
+    bh_bfp_dot_unpack(lhs, rhs, 2, COLUMNS, STRIPS, TILES);
     while (!finished[1]) harts::pause();
     harts::fence();
     if constexpr (BFP8_PARTIAL) bh_staged_bias(output, bias, COLUMNS, RELU, STRIPS, partial);
@@ -113,7 +129,8 @@ extern "C" [[noreturn]] void bh_worker(unsigned role) {
     else bh_bias_bfp8(output, bias, COLUMNS, RELU, STRIPS);
   } else if (role == 1) {
     if constexpr (BF16_PARTIAL) bh_partial_math(2, COLUMNS, STRIPS, 1, 1, partial);
-    else bh_bfp_reduce_math(2, COLUMNS, STRIPS, 1);
+    else if constexpr (COLUMNS == 256) bh_bfp_reduce_math_k16(2, COLUMNS, STRIPS, TILES);
+    else bh_bfp_reduce_math(2, COLUMNS, STRIPS, TILES);
   }
   harts::fence();
   finished[role] = 1;
@@ -132,7 +149,7 @@ template<bool Write> void transfer_results() {
 extern "C" void block() {
   noc::transfer<false>(dram, 0x10000, 0x10000, 2 * STRIPS * 144);
   noc::transfer<false>(dram, 0x20000, 0x20000, (COLUMNS / 16) * 32 * 17);
-  noc::transfer<false>(dram, 0x30000, 0x30000, 16 + COLUMNS);
+  noc::transfer<false>(dram, 0x30000, 0x30000, BIAS_BYTES);
   transfer_results<false>();
   for (unsigned i = 0; i < 4; ++i) finished[i] = 0;
   bh_split_init();
@@ -157,6 +174,8 @@ extern "C" void block() {
         ),
         defines=(
             f"COLUMNS={columns}",
+            f"TILES={tiles}",
+            f"BIAS_BYTES={len(packed_bias)}",
             f"STRIPS={strips}",
             f"RELU={int(relu)}",
             f"BFP8_PARTIAL={int(partial == 'bfp8')}",
@@ -169,8 +188,8 @@ extern "C" void block() {
         firmware,
         {
             0x10000: _panels(x),
-            0x20000: pack_stream_filter(weights, columns, 16).tobytes(),
-            0x30000: _pack_rows(bias),
+            0x20000: pack_stream_filter(weights, width, tiles * 16).tobytes(),
+            0x30000: packed_bias,
             0x40000: bytes([0xA5]) * len(expected),
         },
         output_address=0x40000,

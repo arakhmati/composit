@@ -209,8 +209,8 @@ class Emitter {
     const Shape shape(node.shape.begin(), node.shape.end());
 #ifdef SONIC_BFP8_FOLDED
     if (task.local_residual) {
-      code << "ConvStream::residual(io," << a << "," << b << "," << out << "," << Plan.volumes[i] / 128 * tiles_per_pass
-           << ",index," << task.workers << ");\n";
+      code << "work.stream.residual(io," << a << "," << b << "," << out << "," << Plan.volumes[i] / 128 * tiles_per_pass
+           << ",index," << Plan.width(i) << ");\n";
       return;
     }
     if (task.spatial_mean_tile) {
@@ -645,13 +645,23 @@ class Emitter {
 #ifdef SONIC_BFP8_FOLDED
       static constexpr auto filters = folded_filters(Plan);
 #endif
+      auto replica_target = [&](int op) -> std::string {
+#ifdef SONIC_BFP8_FOLDED
+        if (filters.op[op].alternate) return "work.stream.alternate";
+#endif
+        return "state.sram+" + std::to_string((Plan.sram_bytes - actions[op].replica_bytes) / 4);
+      };
       auto replicate = [&](int op, bool async) {
         const auto& a = actions[op];
         const auto bytes = a.replica_bytes;
         code << "io.local_rhs=replicate_filter<"
              << (async ? 1 : StreamLayout::replica_group(a.workers, a.channel_teams, bytes))
              << (async ? ",true" : "") << ">(io,state.grid," << address(a.args[1])
-             << ",state.sram+" << (Plan.sram_bytes - bytes) / 4 << "," << bytes << "," << a.channel_teams << ");\n";
+             << "," << replica_target(op) << "," << bytes << "," << a.channel_teams;
+#ifdef SONIC_BFP8_FOLDED
+        if (async) code << ",index & 1";
+#endif
+        code << ");\n";
       };
       for (int i = 0; i < Plan.size; ++i) {
         if (Plan.skip[i] || actions[i].stage != stage) continue;
@@ -662,7 +672,11 @@ class Emitter {
 #endif
         // BRISC can only push Tensix instructions when the matching
         // TRISC is in reset. Return ownership before the next kernel.
-        if (running && !actions[i].stream) {
+        bool stream = actions[i].stream;
+#ifdef SONIC_BFP8_FOLDED
+        stream |= actions[i].local_residual;
+#endif
+        if (running && !stream) {
           code << "harts::stop();\n";
           running = false;
         }
@@ -692,7 +706,7 @@ class Emitter {
         } else if (actions[i].replica_bytes && i != prefetched) {
           replicate(i, false);
         }
-        if (actions[i].stream && !running) {
+        if (stream && !running) {
           if constexpr (stem_pool) code << "stem_active() = 0;\n";
           code << "bh_split_init();\nwork.stream.launch();\n";
           running = true;
@@ -702,9 +716,8 @@ class Emitter {
           const auto& next = actions[j];
           const auto bytes = next.replica_bytes;
           const auto group = StreamLayout::replica_group(next.workers, next.channel_teams, bytes);
-          code << "work.stream.prefetch<" << group << ">(io,state.grid," << address(next.args[1]) << ","
-               << (filters.op[j].alternate ? "work.stream.alternate"
-                                           : "state.sram+" + std::to_string((Plan.sram_bytes - bytes) / 4))
+          code << "work.stream.prefetch<" << group << ">(state.grid," << address(next.args[1]) << ","
+               << replica_target(j)
                << "," << bytes << "," << next.channel_teams << ");\n";
         }
 #endif
@@ -712,9 +725,11 @@ class Emitter {
         // scheduler's preload and barrier for the consumer.
         if (!i || !RgbStem::pooled(Plan, i - 1)) command(i);
 #ifdef SONIC_BFP8_FOLDED
-        if (filters.op[i].next >= 0) code << "BfpPort::wait(6);\n";
-#endif
+        if (filters.op[i].next >= 0) code << "finish_filter(6);\n";
+        if (actions[i].replica_for >= 0) code << "finish_filter(0, index & 1);\n";
+#else
         if (actions[i].replica_for >= 0) code << "finish_filter();\n";
+#endif
         if (actions[i].replica_bytes) code << "io.local_rhs=nullptr;\n";
         if (subset) code << "}\n";
         if (Plan.workers[stage] > 1 && Plan.barrier_after(i) && !RgbStem::pooled(Plan, i)) {

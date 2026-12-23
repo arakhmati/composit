@@ -51,6 +51,39 @@ consteval bool fold_normalization(Plan& p, Estimate& e, int i, Rates rates) {
   charge_input(p, e, bias, n + round_up_div(n, block) * 16, a.workers, rates);
   return p.fits;
 }
+
+// Allocate whole rounds of worker pages for physical activation shards.
+// Pool and head addressing use the regular linear tensor layout. The
+// packed tensors use 144-byte chunks in eight-chunk stripes per worker.
+template <class Plan>
+consteval void pack_folded_activations(Plan& p) {
+  constexpr auto page = Plan::stripe * Plan::cores;
+  std::array<arena::node, Plan::size> live{};
+  for (int i = 0; i < Plan::size - 1; ++i) {
+    const auto& a = p.actions[i];
+    if (p.skip[i] || p.nodes[i].kind == Op::Input) continue;
+    auto& slot = p.slots[i];
+    if (a.stream || a.local_residual) {
+      const auto stripes = round_up_div(p.volumes[i] * folded_tiles_per_pass(p.batch_tiles), 128 * 8 * p.cores);
+      const ResidualLayout layout(p.volumes[i] * folded_tiles_per_pass(p.batch_tiles) / p.width(i), p.width(i));
+      const auto peak = layout.teams ? layout.owned(0) : stripes * 8;
+      slot.bytes = round_up_div(peak * 144, p.stripe) * page;
+    }
+    live[i] = {round_up_div(slot.bytes, page) * page, slot.last_use, -1};
+    if (!a.local_residual) continue;
+    for (int src : {a.args[0], a.args[1]}) {
+      if (src < 0 || p.slots[src].last_use != std::size_t(i) || p.slots[src].bytes != slot.bytes) continue;
+      const int owner = live[src].reuse_from < 0 ? src : live[src].reuse_from;
+      live[i].reuse_from = owner;
+      live[owner].last_use = std::max(live[owner].last_use, slot.last_use);
+      break;
+    }
+  }
+  const auto layout = arena::plan<~0uz>(live, 0);
+  p.sram_bytes = layout.required_bytes / p.cores;
+  for (int i = 0; i < Plan::size; ++i)
+    if (live[i].bytes) p.actions[i].address = p.local + layout.offsets[i];
+}
 #endif
 
 // Apply the physical upload layout only after the block search has selected
@@ -110,7 +143,8 @@ consteval unsigned compact_filters(Plan& plan, Estimate* costs, Rates rates) {
       // replica budget. A wider team shares its gathered halo across
       // the two halves of Dst. Retain smaller cuts when already local.
       const unsigned k = plan.width(a.args[0]) * op.kh * op.kw;
-      constexpr unsigned budget = folded_alternate_bytes;
+      const bool wide = Plan::reuse_storage && op.kh == 3 && plan.width(a.args[0]) == 512 && plan.batch_tiles == 2;
+      const unsigned budget = (wide ? 2 : 1) * folded_alternate_bytes;
       while (a.channel_teams > 1) {
         unsigned nc = plan.width(i) / (a.channel_teams / 2);
         if (nc > 128 || k * nc / 16 * 17 > budget) break;
@@ -205,6 +239,9 @@ consteval unsigned compact_filters(Plan& plan, Estimate* costs, Rates rates) {
 #endif
   }
 #ifdef SONIC_BFP8_FOLDED
+  if constexpr (Plan::reuse_storage) {
+    if (plan.batch_tiles == 2) pack_folded_activations(plan);
+  }
   // The 7x7 average uses one LoFi product per pair of columns for
   // each eight-image group. FC and the convolutions remain HiFi2.
   constexpr int last = Plan::size - 1;

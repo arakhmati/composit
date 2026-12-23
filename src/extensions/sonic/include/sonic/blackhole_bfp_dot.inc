@@ -127,6 +127,31 @@ bh_bfp_dot_unpack:
     sw t3, 8(t2)
     sw t3, 24(t2)
     bh_dot_schedule a4, t5, 4
+    li t3, 16
+    bne a3, t3, .Ldot_common
+    # A 256-column block has one K slice and four groups. Advance
+    # across consecutive weight groups and reuse the whole LHS slice.
+    sw a0, 16(t1)
+    sw zero, 20(t1)
+    sw a1, 8(t1)
+    li t3, 68
+    mul t3, a6, t3
+    sw t3, 12(t1)
+    bh_run_mop
+    bh_reset_unpack_y
+    li a7, 3
+.Ldot_extra:
+    .ttinsn 0x58000144      # GPR0 = GPR4 + GPR5
+    .ttinsn 0x580020c2      # GPR2 += GPR3
+    .ttinsn 0xa2400001
+    .ttinsn 0xb002004c      # WRCFG GPR2 -> SrcA base
+    .ttinsn 0x02000000
+    bh_run_mop
+    bh_reset_unpack_y
+    addi a7, a7, -1
+    bnez a7, .Ldot_extra
+    j .Ldot_drain
+.Ldot_common:
     # For uniform RHS groups the MOP and unpack descriptors are
     # invariant. Advance both bases in the Tensix stream so later
     # slices can be queued before the previous reads finish.
@@ -312,8 +337,8 @@ bh_bf16_spatial_unpack:
 .Lbf16_groups:
     li t6, 4
     bleu a3, t6, 1f
-    li t3, 8
-    bne a3, t3, .Lbf16_partial
+    andi t3, a3, 3
+    bnez t3, .Lbf16_partial
     j 2f
 1:  mv t6, a3
 2:  andi t4, a7, 1
@@ -503,11 +528,152 @@ bh_bf16_window_unpack:
     bh_cfg 64, 0x00100016
     bh_cfg 72, 6
     bh_cfg 120, 5
+    srli t5, a6, 16
+    andi a6, a6, 255
+    li t3, 1
+    bne t5, t3, .Lwin_regular
+    li t3, 7
+    bne a4, t3, .Lwin_regular
+    # Seven strips can cover complete rows at strides of one. Check
+    # the starting column and image seam before taking the short path.
+    li t3, 7
+    beq a6, t3, 1f
+    li t3, 56
+    beq a6, t3, 1f
+    li t4, 14
+    beq a6, t4, 1f
+    li t4, 28
+    bne a6, t4, .Lwin_regular
+1:  remu t4, a7, t3
+    bnez t4, .Lwin_regular
+    # Command slots not used by the aligned rows keep their NOPs.
+    # The final UNPACR in the common K loop publishes SrcB.
+    li s2, 0x02000000
+    mv s3, s2
+    mv s4, s2
+    mv s5, s2
+    mv s8, s2
+    mv s9, s2
+    mv s10, s2
+    mv s6, s2
+    mv s7, s2
+    divu t3, a7, a6
+    sub t6, a6, t3
+    li t3, 7
+    beq a6, t3, .Lwin7
+    li t3, 14
+    beq a6, t3, .Lwin14
+    # One row at width 56 or two at width 28.
+    li t3, 0x5e3ffc00
+    slli t4, a6, 14
+    add t3, t3, t4
+    sw t3, 0(s0)
+    slli t3, a6, 5
+    sw t3, 236(t0)          # SrcB Z stride, one row
+    addi t3, a6, 1
+    slli t3, t3, 20
+    ori t3, t3, 0x15
+    sw t3, 448(t0)          # L1 Y stride includes the pad pixel
+    li t3, 28
+    bne a6, t3, .Lwin_config
+    li s2, 0x428a0081
+    j .Lwin_config
+.Lwin14:
+    # Blackhole's four-row BF16 bursts must start at aligned SrcB
+    # rows. For each pair, load 14 pixels, two singles and another
+    # 12 pixels. Y counts one input pixel and Z counts five.
+    bh_cfg 112, 0x00100015
+    bh_cfg 113, 5
+    bh_cfg 59, 32
+    bh_record_begin
+    .ttinsn 0x04000101      # Record both 14-pixel pairs
+    .ttinsn 0x5e437c00      # SETADCXX 14 pixels
+    .ttinsn 0x42818081
+    .ttinsn 0x5058000e      # SETADC SrcB row 14
+    .ttinsn 0x5e403c00      # SETADCXX one pixel
+    .ttinsn 0x428a0081
+    .ttinsn 0x428a0081
+    .ttinsn 0x5e42fc00      # SETADCXX 12 pixels
+    .ttinsn 0x42870081
+    .ttinsn 0x5058001c      # SETADC SrcB row 28
+    .ttinsn 0x5e437c00      # SETADCXX 14 pixels
+    .ttinsn 0x42818081
+    .ttinsn 0x5058002a      # SETADC SrcB row 42
+    .ttinsn 0x5e403c00      # SETADCXX one pixel
+    .ttinsn 0x428a0081
+    .ttinsn 0x428a0081
+    .ttinsn 0x5e42fc00      # SETADCXX 12 pixels
+    bh_record_end
+    li s2, 0x04000090      # First two rows
+    li s4, 0x04024070      # Last two rows without publish
+    li t3, 2
+    bne t6, t3, .Lwin_config
+    li s3, 0x554000c0      # Skip 15 pixels between images
+    j .Lwin_config
+.Lwin7:
+    # Four rows fill 28 pixels. Each row unpacks zero to three
+    # singles until the SrcB position is a multiple of four, then
+    # issues a single burst for the remainder. Both Z steps of two
+    # in L1 and Y steps of one can span the row and its pad.
+    bh_cfg 112, 0x00100015
+    bh_cfg 113, 4
+    bh_cfg 59, 32
+    bh_record_begin
+    .ttinsn 0x04000151      # Record four 7-pixel rows
+    .ttinsn 0x5e41bc00      # SETADCXX seven pixels
+    .ttinsn 0x42990081
+    .ttinsn 0x55404000      # Step SrcB Z by four
+    .ttinsn 0x5e403c00      # SETADCXX one pixel
+    .ttinsn 0x428a0081
+    .ttinsn 0x5e417c00      # SETADCXX six pixels
+    .ttinsn 0x42968081
+    .ttinsn 0x55404000      # Step SrcB Z by four
+    .ttinsn 0x5e403c00      # SETADCXX one pixel
+    .ttinsn 0x428a0081
+    .ttinsn 0x428a0081
+    .ttinsn 0x5e413c00      # SETADCXX five pixels
+    .ttinsn 0x428c8081
+    .ttinsn 0x55404000      # Step SrcB Z by four
+    .ttinsn 0x5e403c00      # SETADCXX one pixel
+    .ttinsn 0x428a0081
+    .ttinsn 0x428a0081
+    .ttinsn 0x428a0081
+    .ttinsn 0x5e40fc00      # SETADCXX four pixels
+    .ttinsn 0x42828081
+    .ttinsn 0x55404000      # Step SrcB Z by four
+    bh_record_end
+    # Reuse the 21-word sequence twice. Omit the last UNPACR
+    # and INCADCZW in the second half so the common publish reads
+    # the final four pixels. Split the appropriate REPLAY at the
+    # image seam to skip eight more input pixels.
+    li s2, 0x04000150
+    li s5, 0x04000130
+    addi t3, t6, -1
+    andi t3, t3, 3
+    slli t3, t3, 3
+    li t4, 0x150e0803       # Prefix lengths after rows 1..4
+    srl t3, t4, t3
+    andi t3, t3, 255
+    slli t4, t3, 4
+    li t5, 0x04000000
+    add t5, t5, t4
+    slli t3, t3, 14
+    sub t3, t3, t4
+    li t4, 4
+    bgtu t6, t4, 1f
+    beq t6, t4, 2f
+    add s4, s2, t3
+    mv s2, t5
+2:  li s3, 0x55400080
+    j .Lwin_config
+1:  add s9, s5, t3
+    mv s5, t5
+    li s8, 0x55400080
+    j .Lwin_config
+.Lwin_regular:
     bh_lhs1
     bh_cfg 59, 32
     bh_cfg 112, 0x00100015
-    srli t5, a6, 16
-    andi a6, a6, 255
     add t3, a6, t5
     sw t3, 452(t0)          # LHS Z stride = width + step (in pixels)
     addi t5, t5, -1

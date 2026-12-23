@@ -8,7 +8,11 @@ from extensions.sonic import INCLUDE_DIR
 
 def test_folded_cost():
     source = """
+#define SONIC_BF16_INPUT 1
+#define SONIC_BFP8_WEIGHTS 1
+#define SONIC_BFP8_FOLDED 1
 #include <sonic/blackhole_folded_cost.hpp>
+#include <sonic/blackhole_folded_noc.hpp>
 using namespace sonic::blackhole;
 using namespace sonic::blackhole::folded_cost;
 
@@ -36,10 +40,23 @@ constexpr auto filters = [] consteval {
 static_assert(filters.op[0].next == 2 && filters.op[2].alternate);
 static_assert(filters.op[2].next == 3 && !filters.op[3].alternate);
 static_assert(filters.op[3].next == -1); // large filter cannot fit in the spare bank
-static_assert(filters.op[5].next == -1); // the residual already has a prefetch
+static_assert(filters.op[5].next == -1 && filters.op[6].direct); // the residual already has a prefetch
 static_assert(filters.op[6].next == -1); // peer reads need a producer barrier
 
 constexpr Rates hifi2{8, 1, 48, 32, 20, 32, 128, 100, 2};
+static_assert([] consteval {
+    folded_noc::Traffic<1> traffic{};
+    folded_noc::Bytes bytes{};
+    bytes.replica(3840);
+    bytes.replica(7680, 3840);
+    bytes.outputs = 100;
+    traffic.warm.add(bytes, 2);
+    if (traffic.warm.total() != 23240 || traffic.warm.noc1 != 15360) return false;
+    IssueRoofline r{};
+    r.cores = 120;
+    traffic.issue(r, traffic.warm.total() + 3840, hifi2);
+    return r.noc_cycles == 8 && r.noc0_cycles == 4 && r.noc1_cycles == 4;
+}());
 static_assert(calibrated(hifi2, 2, 120));
 static_assert(!calibrated(hifi2, 3, 120));
 static_assert(!calibrated(hifi2, 2, 130));
@@ -74,9 +91,67 @@ static_assert(spatial.cycles() < 42000);
 static_assert(spatial.cycles(Profile::pipeline) >= 2 * spatial.peak_mma);
 static_assert(spatial.cycles(Profile::pipeline) < spatial.cycles());
 static_assert(wide.cycles(Profile::pipeline) < narrow.cycles(Profile::pipeline));
-static_assert(residual(112, 139264, 8, Profile::pipeline) == 4740);
+static_assert(residual(112, 139264, 8, Profile::pipeline) == 4240);
 static_assert(seed_cycles(69632, 10, Profile::pipeline) == 2206);
-static_assert(classifier(256, 2048, 1000, 2, Profile::pipeline) == 14391);
+static_assert(classifier(256, 2048, 1000, 2, Profile::pipeline) == 10807);
+
+// The packed stream shares one 8x16 input between two column blocks.
+// Sampling a shortcut reads the original packed rows before compaction.
+using folded_noc::Stream;
+constexpr auto row = Stream{16,56,56,64,56,1,1,256,128,1,false}.traffic();
+constexpr auto sample = Stream{16,56,56,256,28,1,2,128,128,4,false}.traffic();
+static_assert(row.activations == 16 * 56 * 56 * 64 / 128 * 144);
+static_assert(row.outputs == 0 && row.biases == 120 * 2 * 144);
+static_assert(!sample.outputs);
+constexpr auto local = Stream{16,56,56,256,56,1,1,64,64,1,false}.traffic();
+static_assert(!local.activations && local.outputs == row.activations);
+constexpr auto tiny = Stream{8,56,56,256,56,1,1,64,64,1,false}.traffic();
+static_assert(tiny.activations == 2 * row.activations && tiny.outputs == row.activations / 2);
+static_assert(sample.assembly == 16 * 56 * 28 * 256 / 128 * 144 && sample.sync == 2 * folded_noc::barrier);
+
+// A direct block must be readable at the same offset that the
+// producer packed. Check every owner and each uneven team boundary.
+static_assert([] consteval {
+    for (const auto layout : {ResidualLayout(16 * 56 * 56, 256), ResidualLayout(16 * 28 * 28, 512)}) {
+        for (unsigned team = 0; team < layout.teams; ++team) {
+            unsigned block = 0;
+            for (unsigned rank = 0; rank < layout.members; ++rank) {
+                const auto owner = team * layout.members + rank;
+                const auto count = layout.owned(owner);
+                for (unsigned at = 0; at < count; at += 8 * layout.panels, ++block) {
+                    const auto first = layout.locate(block, team * layout.panels);
+                    const auto last = layout.locate(block, (team + 1) * layout.panels - 1);
+                    if (first.owner != owner || last.owner != owner || first.chunk != at ||
+                        last.chunk + 8 != at + layout.panels * 8) return false;
+                }
+            }
+            if (block != layout.blocks) return false;
+        }
+    }
+    return true;
+}());
+
+// BF16 spatial windows include padded edge rows. The paired stem reads
+// each input once, then exchanges RGB halos and max-pooling halos.
+constexpr auto down = Stream{16,56,56,128,28,3,2,128,128,1,false}.traffic();
+static_assert(down.assembly == 13082176 && down.gathers == 19721216);
+static_assert(down.sync == 2 * folded_noc::barrier);
+static_assert([] consteval {
+    for (unsigned count : {0u, 1u, 8u, 17u, 216u, 422u}) {
+        for (unsigned index : {0u, 1u}) {
+            const auto a = BfpHalo::half(count, index, index);
+            const auto b = BfpHalo::half(count, index, 1 - index);
+            if (a.first || a.last % 8 || a.last != b.first || b.last != count || b.first > count) return false;
+        }
+    }
+    return true;
+}());
+static_assert([] consteval {
+    folded_noc::Bytes stem, pool;
+    folded_noc::stem(stem, pool, 16);
+    return stem.total() == 7868912 && pool.total() == 8130232;
+}());
+
 """
     subprocess.run(
         [os.environ.get("CXX", "g++"), "-std=c++26", "-I", INCLUDE_DIR, "-x", "c++", "-fsyntax-only", "-"],

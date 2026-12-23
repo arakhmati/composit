@@ -8,8 +8,8 @@ BF16 output write. It excludes host work and the one-time weight upload.
 The [C++ estimator](../../src/extensions/sonic/include/sonic/blackhole_folded_cost.hpp)
 runs at compile time on the chosen schedule. It needs no simulator, trace or
 Python model at inference. The existing `estimated_cycles` field describes a
-full launch including initialization and remains the search score. Roofline
-bounds and traffic counters keep their original meanings.
+full launch including initialization and remains the search score. The
+selected schedule has a separate accounting of NoC deliveries below.
 
 ## Reading a plan
 
@@ -21,19 +21,109 @@ If the fields are absent, no warm prediction is available.
 ```python
 p = run.plan["performance"]
 assert p["warm_calibration"] == "folded_b16_sim_v4"
-cycles = p["warm_estimated_cycles"]
+cycles = p["warm_pipeline_estimated_cycles"]
 ops = p["operations"]
-assert sum(op["warm_estimated_cycles"] for op in ops) == cycles
+assert sum(op["warm_pipeline_estimated_cycles"] for op in ops) == cycles
 print("ms at 1 GHz", cycles / 1e6)
 print("images/s at 1 GHz", 16e9 / cycles)
-for op in sorted(ops, key=lambda op: -op["warm_estimated_cycles"])[:5]:
-    print(op["index"], op["warm_estimated_cycles"])
+for op in sorted(ops, key=lambda op: -op["warm_pipeline_estimated_cycles"])[:5]:
+    print(op["index"], op["warm_pipeline_estimated_cycles"])
 ```
 
 These are estimates against a private cycle-approximate simulator, version 4.
 A 1 GHz conversion is illustrative. Neither the calibration nor a stock TTSim
 run establishes throughput on a physical Blackhole. See the
 [hardware cross-checks](validation.md) for assumptions that affect timing.
+
+## Counting NoC deliveries
+
+For the selected folded schedule, a NoC byte is one byte of payload
+delivered to one destination. This includes local endpoint copies, DRAM
+traffic, barrier messages and each recipient of a multicast. Headers,
+acknowledgments and route hops are excluded. Payload volume alone does
+not establish the busiest physical link or its utilization.
+
+The compiler counts the transfers after selecting the worker teams and
+activation layout. A packed 8×16 chunk occupies 144 bytes. A 3×3 reader
+expands it locally to BF16, assembles the padded rows and fetches the
+actual window spans. An ordinary 1×1 projection reads the packed chunk
+once per team, even when two output blocks share it. A local residual
+add has no operand traffic. It can still fetch the next filter and send
+barrier messages.
+
+| Field | Interval |
+| --- | --- |
+| `prepare_noc_bytes` | One persistent input upload and its grid barrier |
+| `warm_noc_bytes` | One forward with the persistent inputs in SRAM |
+| `warm_noc0_bytes`, `warm_noc1_bytes` | Warm payload by NoC, including local endpoint reads |
+| `noc_bytes` | One cold launch, including both intervals |
+| `forward_noc_bytes` | Warm for a resident session, cold for a standalone launch |
+
+Each field is available on the graph and each operation. Preload bytes
+are assigned to each tensor's consumer, with the initial barrier assigned
+to the stem. A prefetch counts against the operation issuing it.
+A grouped filter splits the seed and peer reads across the producer and
+consumer. The fused classifier row includes the final bias and logits.
+The `warm_noc` breakdown separates DRAM, filter and bias reads, activation
+reads, halo assembly and sampling, spatial gathers, SRAM output writes
+and grid synchronization. Sample a complete barrier, including its
+release multicast, when comparing a trace to these values.
+
+```python
+p = run.plan["performance"]
+ops = p["operations"]
+assert p["noc_bytes"] == p["prepare_noc_bytes"] + p["warm_noc_bytes"]
+assert p["warm_noc_bytes"] == sum(op["warm_noc_bytes"] for op in ops)
+assert p["warm_noc_bytes"] == sum(p["warm_noc"].values())
+peak = p["forward_issue_roofline"]
+rate = peak["cores"] * p["rates"]["noc_bytes_per_cycle"]
+assert peak["noc_cycles"] == (p["forward_noc_bytes"] + rate - 1) // rate
+assert p["warm_noc_bytes"] == p["warm_noc0_bytes"] + p["warm_noc1_bytes"]
+assert peak["independent_noc_cycles"] == max(peak["noc0_cycles"], peak["noc1_cycles"])
+```
+
+The original `search_noc_bytes`, `busiest_noc_bytes` and top-level
+`noc_cycles` belong to the generic score used before the final folded
+schedule is known. The `issue_roofline` and `forward_issue_roofline`
+use the final deliveries. Both are optimistic bounds at the configured
+endpoint bandwidth. The shared bound `noc_cycles` budgets 32 bytes per
+worker per cycle by default across both networks. The independent bound
+gives each NoC its own endpoint budget and takes the slower one. All
+preparation bytes use NoC0. Both bounds ignore individual route
+congestion and synchronization.
+
+### Reproducing the reconciliation
+
+At `16044f6`, the generic search counted 3,952,417,820 bytes for a
+cold launch. Subtracting the 29,089,856 persistent input bytes left
+3,923,327,964 bytes. That quantity priced the generic work before folded
+packing, private replicas, halo reuse and local residuals. The emitted
+program actually delivered 1,445,302,184 warm bytes. Applying the new
+transfer accounting to that same schedule yielded exactly the latter
+number. At 32 bytes per cycle on each of 120 workers, the corresponding
+endpoint floor falls from 1,021.7 to 376.4 µs at 1 GHz. Changing the
+accounting saves no execution time.
+
+For the paired schedule with direct residual storage, validation sampled
+the simulator's per-worker counters at every grid release. A snapshot
+taken before the root's four-byte multicast excludes 476 bytes. Include
+that final release once at the interval boundary. The following byte
+counts matched on every one of 72 timed operation intervals. The
+controller exit has no further transfers.
+
+| Phase | NoC0 | NoC1 | Total payload |
+| --- | ---: | ---: | ---: |
+| Prepare | 29,090,424 | 0 | 29,090,424 |
+| Warm forward | 726,080,856 | 538,951,680 | 1,265,032,536 |
+| Cold launch | 755,171,280 | 538,951,680 | 1,294,122,960 |
+
+The shared and independent warm NoC floors are 329.436 and 189.084 µs.
+The matrix issue floor is 543.896 µs from 65,267,456 MVMUL instructions
+across 120 workers. Summing the busiest worker's matrix instructions in
+each operation raises the lower bound to 597.067 µs. A throughput of
+20,000 images/s would require 800 µs per batch of 16, leaving only
+202.933 µs beyond that bound for all other exposed work. Traffic
+concentrated on a particular route can still delay a kernel.
 
 ## Held-out schedule
 
@@ -149,8 +239,8 @@ assert sum(op["warm_pipeline_estimated_cycles"] for op in p["operations"]) == cy
 print("ms at 1 GHz", cycles / 1e6)
 ```
 
-We reran the two training binaries and the current binary with the new
-observer. We verified the same logits, instruction counts and byte totals.
+For the original pipeline fit we reran two training binaries and a
+third schedule with the same observer. We verified the same logits, instruction counts and byte totals.
 We matched operations by execution order and shape, since equivalent builds
 can assign different graph indices. Each forward covers 16 images, with
 the weights already resident on one Blackhole. The last column excludes
@@ -162,7 +252,7 @@ the final 395 cycles after the classifier, as in the original model.
 | Training, `1d74a4e` | 2,004,308 | 2,010,304 | +0.30% | 3.48% |
 | Check, `ebc731b` | 1,859,096 | 1,856,157 | −0.16% | 4.94% |
 
-The convolution fit uses the same 104 training samples and nonnegative
+The original pipeline convolution fit used the same 104 training samples and nonnegative
 least squares as above. The HiFi2 floor and the single-face reduction
 adjustment stay fixed. The following rounded terms replace the original
 terms. The fitted panel coefficient was zero.
@@ -186,8 +276,51 @@ the concurrent transfer time, estimated at 3,000 plus bytes divided by
 48 for up to four teams or 80 for more. These are effective rates that
 include overlap. The spatial mean costs 68 cycles per peak tile MMA.
 The old classifier cost 79 per peak tile MMA in the training traces.
-For the current shared classifier, the model keeps the local work and
+For that shared classifier, the model keeps the local work and
 completion terms above and rounds the network rate to 61 bytes per cycle.
 
 The small forward error includes cancellation across layers. The model
 does not establish accuracy for other batch sizes, models, grids or clocks.
+
+
+### Refit for the paired schedule
+
+The original fit overestimated the updated firmware by 16.75%. In
+particular it charged for 3×3 gathers and residual packing that now
+overlap. We refit only the pipeline estimate. This changes the reported
+prediction without changing the scheduler, observer, clock or firmware.
+
+Training used 52 convolution intervals from a warm batch of 16 with
+paired output blocks, four shortcut readers and both NoCs. We fixed
+the coefficient of the busiest worker's HiFi2 tile products at two
+cycles per product, then fit the remaining terms with nonnegative least
+squares. The implementation rounds the rates. With the notation from the
+earlier calibration, the new terms above the issue cost are as follows.
+
+| Work | Additional cycles |
+| --- | ---: |
+| Launch and output | 3,700 per wave plus (11 + 5 U) O |
+| Planar BF16 input | 3 O |
+| Grouped replica | 4,000 plus 68 per 4 KiB seed stripe |
+| Prefetched grouped seed | Subtract 2,070 plus 68 per seed stripe |
+| Shared 1×1 input | 8 I |
+| Stride-two 1×1 | 24 A |
+| Spatial expansion and gather | 16 A + (19 + 15 s²) I |
+| Two-face 3×3 dispatch | 0.4 per peak tile product |
+
+Residuals use the physical peak chunk count, including the uneven
+six- and seven-block partitions. The estimate takes the larger of
+1,000 plus seven cycles per chunk and the next replica's 2,500 cycles
+plus one cycle per 80 bytes when a direct prefetch is present. The stem
+charges 10,500 setup cycles, five per peak tile product and the same
+image read as before. Pooling charges 2,500 plus 2,800 per row pair.
+The classifier charges 33 cycles per peak tile product with the same
+transfer and completion terms as before.
+
+The resulting estimate is 1,529,345 cycles. The calibration run took
+1,525,939 cycles. The signed total error was +0.22% and operation WAPE
+was 5.78%. These are in-sample errors on a single model and grid.
+The final firmware also adds a Blackhole scalar-to-configuration wait
+in the residual loop. Validate any subsequent instruction changes with
+a fresh run. The estimator cannot distinguish instruction sequences
+with identical schedule features.

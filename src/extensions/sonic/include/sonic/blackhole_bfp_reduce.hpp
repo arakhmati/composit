@@ -12,6 +12,8 @@ namespace sonic::blackhole {
 // The folded K=32 path pairs consecutive faces. Both K counts must be even.
 extern "C" void bh_bfp_reduce_math(unsigned tiles, unsigned columns, unsigned strips, unsigned slice_tiles);
 // Complete both HiFi2 phases on each 16-channel face before advancing K.
+// The 256-column single-slice schedule retains two adjacent 64-column
+// groups in each Dst half. Only bh_staged_bias consumes that layout.
 extern "C" void bh_bfp_reduce_math_k16(unsigned tiles, unsigned columns, unsigned strips, unsigned slice_tiles);
 
 extern "C" void bh_bfp_reduce_pack(float* out, unsigned columns, unsigned strips);

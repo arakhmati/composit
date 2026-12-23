@@ -16,13 +16,20 @@
 asm(".equ SONIC_SPLIT, 1");
 asm(".equ SONIC_STEM_POOL, 1");
 #ifdef SONIC_BFP8_FOLDED
-// Four pixels of 64 channels occupy sixteen consecutive Dst rows.
+// Seven pixels of 64 channels occupy 28 consecutive Dst rows.
 // Advance one pixel in Z after every fourth row. BF16 to BF16
 // packs have no conversion tail, so each panel is exactly 56 pixels.
 asm(R"(
 .equ SONIC_STEM_FOLDED, 1
+# WRCFG selects the next row base. SETADC Y separates it from
+# UNPACR and places that row at the current Dst half's row 0, 60 or 120.
+.macro bh_stem_pool_load id
+    .ttinsn (0xb000004c | (\id << 16))
+    .ttinsn (0x50340000 | \id)
+    bh_vector_unpack
+.endm
 .macro bh_stem_pool_pack
-    .rept 3
+    .rept 6
         .rept 3
             .ttinsn 0x41000101
         .endr
@@ -45,43 +52,59 @@ asm(R"(
 // Reduce that column into LRegs 4/5 and save the pair before SFPSWAP
 // replaces it with the smaller values. LRegs 0/1 carry the left column.
 asm(R"(
-.macro bh_pool_bfp8_strip format
+.macro bh_pool_bfp8_strip format, outputs=4
+    .set row_pitch, (2 * \outputs + 1) * 4
+    # Interleave the upper, center and lower reads of the next
+    # strip with the current SFPU work. Skip all three on the last.
+    .if \format == 2
+        li t3, 1
+        beq a4, t3, 3f
+        bh_stem_pool_load 0
+3:
+    .endif
     .ttinsn 0x8a00300a
     .ttinsn ((\format << 16) | 0x70000000)
     .ttinsn ((\format << 16) | 0x70100002)
-    .irp delta, 36, 72
+    .irp delta, row_pitch, (2*row_pitch)
         .ttinsn ((\format << 16) | 0x70200000 | \delta)
         .ttinsn ((\format << 16) | 0x70300002 | \delta)
         .ttinsn 0x92000209
         .ttinsn 0x92000319
     .endr
-    .irp px, 0, 8, 16, 24
-        .irp delta, 4, 40, 76
-            .ttinsn ((\format << 16) | 0x70200000 | (\px + \delta))
-            .ttinsn ((\format << 16) | 0x70300002 | (\px + \delta))
+    .set x_offset, 0
+    .rept \outputs
+        .if (\format == 2) && ((x_offset == 16) || (x_offset == 32))
+            beq a4, t3, 3f
+            bh_stem_pool_load (x_offset/16)
+3:
+        .endif
+        .irp delta, 4, (row_pitch+4), (2*row_pitch+4)
+            .ttinsn ((\format << 16) | 0x70200000 | (x_offset + \delta))
+            .ttinsn ((\format << 16) | 0x70300002 | (x_offset + \delta))
             .ttinsn 0x92000209
             .ttinsn 0x92000319
         .endr
-        .ttinsn ((\format << 16) | 0x70400000 | (\px + 8))
-        .ttinsn ((\format << 16) | 0x70500002 | (\px + 8))
-        .irp delta, 44, 80
-            .ttinsn ((\format << 16) | 0x70200000 | (\px + \delta))
-            .ttinsn ((\format << 16) | 0x70300002 | (\px + \delta))
+        .ttinsn ((\format << 16) | 0x70400000 | (x_offset + 8))
+        .ttinsn ((\format << 16) | 0x70500002 | (x_offset + 8))
+        .irp delta, (row_pitch+8), (2*row_pitch+8)
+            .ttinsn ((\format << 16) | 0x70200000 | (x_offset + \delta))
+            .ttinsn ((\format << 16) | 0x70300002 | (x_offset + \delta))
             .ttinsn 0x92000249
             .ttinsn 0x92000359
         .endr
-        .if \px < 24
+        .if x_offset + 8 < \outputs * 8
             .ttinsn 0x7c000420
             .ttinsn 0x7c000530
         .endif
         .ttinsn 0x92000409
         .ttinsn 0x92000519
-        .ttinsn ((\format << 16) | 0x72000000 | (\px / 2))
-        .ttinsn ((\format << 16) | 0x72100002 | (\px / 2))
-        .if \px < 24
+        .ttinsn ((\format << 16) | 0x72000000 | (x_offset / 2))
+        .ttinsn ((\format << 16) | 0x72100002 | (x_offset / 2))
+        .if x_offset + 8 < \outputs * 8
             .ttinsn 0x7c000200
             .ttinsn 0x7c000310
         .endif
+        .set x_offset, x_offset + 8
     .endr
 .endm
 )");
@@ -93,6 +116,7 @@ extern "C" void bh_pool_rows(const float* upper, const float* center, const floa
 #ifdef SONIC_BFP8_FOLDED
 extern "C" void bh_stem_quantize(const float* input, float* output, unsigned rows);
 extern "C" void bh_stem_unpack(const void* patch, const float* filter);
+extern "C" void bh_stem_bias(float* panels, const float* bias, float* partial);
 extern "C" void bh_stem_expand(const float* panels, float* pixels);
 #endif
 
@@ -154,12 +178,16 @@ struct alignas(64) StemPool {
   static_assert(image_words >= 2 * stride);
   alignas(64) float image[image_words];
   // Broadcast the contiguous filter and normalization or folded bias.
-  // Reserve separate 8x16 chunks for signed and biased results.
+  // Reserve separate banks for signed and biased results.
   // After their last use this allocation holds two pool output rows.
   static constexpr unsigned operand_words = RgbStem::multicast_bytes / sizeof(float);
 #ifdef SONIC_BFP8_FOLDED
-  static constexpr unsigned packed_bytes = (channels / 16) * strips * 144;
+  static constexpr unsigned pool_outputs = 7;
+  // One padded exponent header and 56 mantissa rows per panel.
+  static constexpr unsigned packed_bytes = (channels / 16) * (((pixels + 15) & ~15u) + pixels * 16);
+  static_assert(packed_bytes == 4 * 960 && pixels % pool_outputs == 0);
 #else
+  static constexpr unsigned pool_outputs = 4;
   static constexpr unsigned packed_bytes = 0;
 #endif
   static constexpr unsigned conv_words = operand_words + 2 * packed_bytes / sizeof(float);
@@ -335,8 +363,8 @@ struct alignas(64) StemPool {
           pixel(x, 1, x * 2 - 2);
         }
       }
+      ready[lane].publish(i + 1);
     }
-    ready[lane].publish(1);
   }
 #endif
 
@@ -345,31 +373,32 @@ struct alignas(64) StemPool {
   // It later packs signed sums before adding the bias and ReLU.
   template <unsigned Role>
   void compute() {
-    // All five harts own disjoint columns. TRISC0 waits for the
-    // entire row set, then signals TRISC1 after the final PACR.
+    // BRISC, NCRISC and TRISC2 fold disjoint columns concurrently
+    // with TRISC0 and TRISC1 processing the first ready windows.
     if constexpr (Role == 2) return fold_input(2);
-    fold_input(3 + Role);
-    if constexpr (Role == 0) {
-      for (auto& signal : ready) signal.wait(1);
-      bh_stem_quantize(image + fold_offset, image + quantized_offset, fold_rows());
-      packed.publish(1);
-    } else {
-      packed.wait(1);
-    }
+    unsigned quantized = 0;
     for (unsigned panel = 0; panel < 2 * count; ++panel) {
       const auto seq = panel + 1;
       if constexpr (Role == 0) {
         const unsigned row = panel / 2 + (start % width + panel / 2 >= width ? 3 : 0);
+        if (row + 4 > quantized) {
+          // Quantize four rows initially, then up to three at a
+          // time. A new image needs a fresh four-row window.
+          const unsigned next = quantized + 3;
+          const unsigned through = row + 4 > next ? row + 4 : next < fold_rows() ? next : fold_rows();
+          for (const auto& signal : ready) signal.wait(through);
+          bh_stem_quantize(image + fold_offset + quantized * fold_words,
+                           image + quantized_offset + quantized * 2 * panel_words, through - quantized);
+          quantized = through;
+        }
+        packed.publish(seq);
         bh_stem_unpack(image + quantized_offset + (2 * row + (panel & 1)) * panel_words, filter);
-        math.wait(seq);
         auto* packed_panel = filter + operand_words;
-        bh_staged_bias(packed_panel, params(), channels, true, strips, packed_panel + packed_bytes / sizeof(float));
+        bh_stem_bias(packed_panel, params(), packed_panel + packed_bytes / sizeof(float));
         bh_stem_expand(packed_panel, sums[panel / 2] + (1 + (panel & 1) * pixels) * pixel_words);
-        norm.publish(seq);
       } else {
+        packed.wait(seq);
         bh_bfp_reduce_math(pitch / 16, channels, strips, pitch / 16);
-        math.publish(seq);
-        norm.wait(seq);
       }
     }
   }
@@ -626,7 +655,7 @@ struct alignas(64) StemPool {
       const unsigned slot = written++ & 1;
       if (written > 2) port.wait(store_id(slot));
       auto* results = filter + slot * pixels * pixel_words;
-      bh_pool_rows(row % width ? upper : center, center, lower, results, width / 8);
+      bh_pool_rows(row % width ? upper : center, center, lower, results, pixels / pool_outputs);
       harts::fence();
       port.select(store_id(slot));
 #ifdef SONIC_BFP8_FOLDED

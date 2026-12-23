@@ -31,27 +31,33 @@ struct Convolution {
     const Count strips = output / (width / 16);
     const Count input = strips * (channels / 16);
     const Count partials = partial_tiles ? round_up_div(depth, partial_tiles) : 0;
-    const bool pipeline = profile == Profile::pipeline;
     Count cost = 2 * peak_mma;
-    // In the pipeline fit a wave contributes a fixed launch cost. Most
-    // BF16 partial traffic overlaps the reduction (0.075 cycle per chunk).
-    cost += pipeline ? 1825 * waves + (540 + 3 * partials) * output / 40
-                     : (37 + 7 * partials) * output / 2;
-    if (planar) cost += (pipeline ? 11 : 19) * output;
-    if (multicast) cost += pipeline ? 8700 + replica_bytes / 32 : 14200 + 3 * replica_bytes / 64;
+    if (profile == Profile::pipeline) {
+      // Fit the dispatch and pack work left exposed by the paired
+      // epilogue. Charge the grouped seed here. The scheduler removes
+      // that term when its producer overlaps the seed transfer.
+      cost += 3700 * waves + (11 + 5 * partials + (planar ? 3 : 0)) * output;
+      if (multicast) cost += 4000 + 68 * round_up_div(replica_bytes, 4096 * 10);
+      if (taps == 9) {
+        cost += 16 * source_chunks + (19 + 15 * stride * stride) * input;
+        if (bfp_reduction_step(3, channels, partial_tiles) == 32) cost += 2 * peak_mma / 5;
+      } else {
+        if (shared_input) cost += 8 * input;
+        if (stride == 2) cost += 24 * source_chunks;
+      }
+      return cost;
+    }
+    cost += (37 + 7 * partials) * output / 2;
+    if (planar) cost += 19 * output;
+    if (multicast) cost += 14200 + 3 * replica_bytes / 64;
     if (taps == 9) {
-      // Expand each unique input once. Each 64-pixel panel then
-      // gathers a window whose area grows with the squared stride.
       const Count panels = waves * round_up_div(strips / waves, 8) * (width / columns);
-      cost += pipeline ? 22 * source_chunks + (83 + 12 * stride * stride) * input
-                       : 31 * source_chunks + (89 + 21 * stride * stride) * input + 512 * panels;
-      // The paired training kernels used a 32-channel reduction. A
-      // one-face MOP shortens the dispatch gaps at the same issue floor.
+      cost += 31 * source_chunks + (89 + 21 * stride * stride) * input + 512 * panels;
       if (bfp_reduction_step(3, channels, partial_tiles) == 16)
         cost -= std::min(cost - 2 * peak_mma, 4 * peak_mma / 5);
     } else {
-      if (shared_input) cost += (pipeline ? 14 : 26) * input;
-      if (stride == 2) cost += pipeline ? 7050 + 14 * source_chunks : 9900 + 10 * source_chunks;
+      if (shared_input) cost += 26 * input;
+      if (stride == 2) cost += 9900 + 10 * source_chunks;
     }
     return cost;
   }
@@ -60,8 +66,8 @@ struct Convolution {
 constexpr Count residual(Count chunks, Count filter_bytes, unsigned teams, Profile profile = Profile::original) {
   // The next projection's filter arrives concurrently with the add.
   if (profile == Profile::pipeline) {
-    const Count transfer = filter_bytes ? 3000 + filter_bytes / (teams <= 4 ? 48 : 80) : 0;
-    return std::max(1000 + 11 * chunks, transfer);
+    const Count transfer = filter_bytes ? 2500 + filter_bytes / 80 : 0;
+    return std::max(1000 + 7 * chunks, transfer);
   }
   const Count transfer = filter_bytes ? 500 + filter_bytes / (teams <= 4 ? 17 : 22) : 0;
   return std::max(680 + 13 * chunks, transfer);
@@ -81,7 +87,7 @@ constexpr Count classifier(Count peak_mma, Count channels, Count classes, Count 
                            Profile profile = Profile::original) {
   const Count local = 16 * channels * 2 + 32 + peak_mma * 144;
   const Count owner = round_up_div(classes, 16) * folded_mean_stripe * 144;
-  return 47 * peak_mma + std::max(local, owner) / (profile == Profile::pipeline ? 61 : 32) + 340 * groups;
+  return (profile == Profile::pipeline ? 33 : 47) * peak_mma + std::max(local, owner) / (profile == Profile::pipeline ? 61 : 32) + 340 * groups;
 }
 
 template <int Size>
@@ -115,17 +121,18 @@ consteval auto predict(const Plan& p, const Estimate* ops) {
                            group > 1, a.channel_teams > 1, p.nodes[src].kind == Op::pool}.cycles(profile);
       if (filters.op[i].prefetched && group > 1) cycles -= seed_cycles(a.replica_bytes, group, profile);
     } else if (a.local_residual) {
-      const Count chunks = 8 * round_up_div(2 * p.volumes[i], 8 * 128 * workers);
+      const ResidualLayout layout(2 * p.volumes[i] / p.width(i), p.width(i));
+      const Count chunks = layout.teams ? layout.owned(0) : 8 * round_up_div(2 * p.volumes[i], 8 * 128 * workers);
       const auto& next = a.replica_for < 0 ? a : p.actions[a.replica_for];
       cycles = residual(chunks, next.replica_bytes, next.channel_teams, profile);
     } else if (RgbStem::selected(p, i)) {
       // Charge the mutable BF16 image read and one setup per stem wave.
       const Count read = images * 3 * 224 * 224 * 2 / (8 * (pipeline ? 40 : 48));
       const Count work = peak_rows * (RgbStem::stem_width / 8) * RgbStem::pooled_mma;
-      cycles = read + passes * (pipeline ? 11700 + 6 * work : 10240 + 8 * work);
+      cycles = read + passes * (pipeline ? 10500 + 5 * work : 10240 + 8 * work);
     } else if (p.nodes[i].kind == Op::pool) {
       constexpr Count pairs = round_up_div(peak_rows, 2);
-      cycles = passes * (pipeline ? 2700 + 4300 * pairs : 1000 + 4800 * pairs);
+      cycles = passes * (pipeline ? 2500 + 2800 * pairs : 1000 + 4800 * pairs);
     } else if (a.spatial_mean_tile) {
       cycles = (pipeline ? 68 : 44) * op.max_mma_per_core;
     } else if (op.mma) {

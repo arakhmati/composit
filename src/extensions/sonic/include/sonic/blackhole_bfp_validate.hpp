@@ -16,9 +16,10 @@ constexpr bool shard_fits(const auto& p, int i) {
   if (base < p.local || p.volumes[i] % 128) return false;
   const auto first = (std::size_t(base - p.local) + p.stripe - 1) / p.stripe;
   const auto chunks = p.volumes[i] / 128 * folded_tiles_per_pass(p.batch_tiles);
+  const ResidualLayout layout(chunks * 128 / p.width(i), p.width(i));
   const auto full = chunks / (8 * p.cores), rest = chunks % (8 * p.cores);
   for (unsigned r = 0; r < p.cores; ++r) {
-    const auto n = full * 8 + std::clamp<int>(int(rest) - int(8 * r), 0, 8);
+    const auto n = layout.teams ? layout.owned(r) : full * 8 + std::clamp<int>(int(rest) - int(8 * r), 0, 8);
     if (!n) break;
     const auto last = n * bytes - 1;
     const auto page = first + r + last / p.stripe * p.cores;
@@ -54,8 +55,14 @@ constexpr bool storage(const Plan& p) {
     const auto tiles = folded_tiles_per_pass(p.batch_tiles);
     if (p.nodes[i].kind == Op::pool && p.volumes[i] * tiles * 2 > slot.bytes) return false;
     if (a.spatial_mean_tile && p.volumes[i] / 128 * tiles * 144 > slot.bytes) return false;
-    if (!a.pinned && (slot.bytes != p.volumes[i] * sizeof(float) || slot.last_use <= std::size_t(i) ||
-                      slot.last_use >= std::size_t(p.size))) return false;
+    if (!a.pinned) {
+      if (!slot.bytes || slot.last_use <= std::size_t(i) || slot.last_use >= std::size_t(p.size)) return false;
+      // Validate packed ranges by the final byte on every physical
+      // owner, independently of the allocator's rounded reservation.
+      if (a.stream || a.local_residual) {
+        if (!shard_fits(p, i)) return false;
+      } else if (slot.bytes != p.volumes[i] * sizeof(float)) return false;
+    }
     tail = std::max(tail, a.replica_bytes);
     const std::size_t start = a.address - p.local;
     const auto end = start + (a.pinned ? a.storage_bytes : slot.bytes);
@@ -158,13 +165,14 @@ consteval bool valid_folded_plan(const Plan& p) {
     if (!operand(w, i, bytes, true) || filter.bfp_group_tiles || filter.bfp_depth != bfp_slice_depth(k, c) ||
         !a.channel_teams || a.channel_teams > p.cores || channels % a.channel_teams ||
         a.replica_bytes != bytes / a.channel_teams) return false;
+    const ResidualLayout layout(side * side * 8 * folded_tiles_per_pass(p.batch_tiles), channels);
+    if (layout.teams && a.channel_teams != layout.teams) return false;
     const auto width = channels / a.channel_teams;
     if (width % block || width / block * (block + 16) > 320) return false;
     // Spatial expansion and shortcut sampling borrow an input bank.
     // Their source shards retain the packed BFP8_B layout.
     if (k == 3 && p.slots[src].last_use != std::size_t(i)) return false;
-    if ((k == 3 || stride == 2) && !folded::shard_fits(p, src)) return false;
-    return folded::shard_fits(p, i);
+    return true;
   };
 
   const int stem = ops[0], pool = ops[1], t = p.actions[stem].args[0];
@@ -184,8 +192,15 @@ consteval bool valid_folded_plan(const Plan& p) {
           !conv(expand, spatial, side / stride, 4 * c, 1, 1, false)) return false;
       side /= stride;
       const auto& a = p.actions[sum];
+      // Each complete local stripe advances pack L1 Z by eight chunks.
+      // Blackhole has an 18-bit byte offset from the packer base.
+      const auto chunks = p.volumes[sum] / 128 * folded_tiles_per_pass(p.batch_tiles);
+      const auto stripes = (chunks + 8 * p.cores - 1) / (8 * p.cores);
+      const ResidualLayout layout(chunks * 128 / (4 * c), 4 * c);
+      const auto peak = layout.teams ? layout.owned(0) : stripes * 8;
+      if (peak * 144 > (1u << 18)) return false;
       if (!a.local_residual || p.nodes[sum].kind != Op::relu || !shape(sum, {8, side, side, 4 * c}) ||
-          a.args[0] != shortcut || a.args[1] != expand || !folded::shard_fits(p, sum)) return false;
+          a.args[0] != shortcut || a.args[1] != expand) return false;
       for (int id : {shortcut, expand, sum})
         if ((p.actions[id].address - p.local) % (p.stripe * p.cores)) return false;
       if (a.replica_for >= 0 && (a.replica_for != ops[pos] || !p.actions[ops[pos]].stream)) return false;

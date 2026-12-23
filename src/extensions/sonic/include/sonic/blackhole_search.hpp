@@ -9,6 +9,7 @@
 #ifdef SONIC_BFP8_FOLDED
 #include "blackhole_bfp_validate.hpp"
 #include "blackhole_folded_cost.hpp"
+#include "blackhole_folded_noc.hpp"
 #endif
 
 namespace sonic::blackhole {
@@ -415,16 +416,26 @@ struct Search {
   }();
   static constexpr Count pinned = Resident ? shared_inputs : 0;
   static_assert(shared_inputs <= best.total.dram_read_bytes && shared_inputs <= best.total.noc_bytes);
-  static constexpr auto forward_issue = [] consteval {
-    auto result = best.roofline.issue;
-    result.aggregate(best.total, scheduled.stages, Plan::cores, rates, pinned);
-    return result;
-  }();
-
 #ifdef SONIC_BFP8_FOLDED
+  // Charge the exact transfers only after placement. The generic search
+  // score still ranks the full set of candidates before the folded layout
+  // has been validated. No counting code is emitted on device.
+  static constexpr bool valid = valid_folded_plan(scheduled);
+  static constexpr auto traffic = [] consteval {
+    if constexpr (valid) return folded_noc::count(scheduled, best.operations);
+    else return folded_noc::Traffic<Plan::size>{};
+  }();
+  static constexpr Count prepare_noc = shared_inputs + folded_noc::barrier;
+  static constexpr Count cold_noc = traffic.warm.total() + prepare_noc;
+  static constexpr Count forward_noc = Resident ? traffic.warm.total() : cold_noc;
+  static_assert(!valid || traffic.warm.dram + shared_inputs == best.total.dram_read_bytes + best.total.dram_write_bytes);
+  static_assert([] consteval {
+    Count total = 0;
+    for (const auto bytes : traffic.prepare) total += bytes;
+    return !valid || total == prepare_noc;
+  }());
   static constexpr auto filters = folded_filters(scheduled);
-  static constexpr bool calibrated = folded_cost::calibrated(rates, scheduled.batch_tiles, Plan::cores) &&
-                                     valid_folded_plan(scheduled);
+  static constexpr bool calibrated = valid && folded_cost::calibrated(rates, scheduled.batch_tiles, Plan::cores);
   static constexpr auto warm = [] consteval {
     if constexpr (calibrated) return folded_cost::predict(scheduled, best.operations);
     else return folded_cost::Prediction<Plan::size>{};
@@ -435,6 +446,38 @@ struct Search {
   }();
 #endif
 
+  static constexpr auto launch_roofline = [] consteval {
+    auto result = best.roofline;
+#ifdef SONIC_BFP8_FOLDED
+    traffic.issue(result.issue, cold_noc, rates);
+#endif
+    return result;
+  }();
+  static constexpr auto forward_issue = [] consteval {
+    auto result = launch_roofline.issue;
+    result.aggregate(best.total, scheduled.stages, Plan::cores, rates, pinned);
+#ifdef SONIC_BFP8_FOLDED
+    traffic.issue(result, forward_noc, rates);
+#endif
+    return result;
+  }();
+
+  static void write_selected_cost(std::ostringstream& out, Cost cost, int i = -1) {
+#ifdef SONIC_BFP8_FOLDED
+    const auto& bytes = i < 0 ? traffic.warm : traffic.operations[i];
+    const auto init = i < 0 ? prepare_noc : traffic.prepare[i];
+    out << "\"search_noc_bytes\":" << cost.noc_bytes;
+    if (i >= 0) out << ",\"max_mvmul_per_core\":" << traffic.max_mvmul[i];
+    bytes.report(out);
+    cost.noc_bytes = bytes.total() + init;
+    out << ",\"prepare_noc_bytes\":" << init
+        << ",\"forward_noc_bytes\":" << (Resident ? bytes.total() : cost.noc_bytes) << ",";
+#else
+    (void)i;
+#endif
+    write_cost(out, cost);
+  }
+
   static consteval unsigned next_search() {
     for (const auto* c : options)
       if (c && c != &best && feasible(*c)) return Rejected | bit(best);
@@ -444,15 +487,15 @@ struct Search {
   static std::string report() {
     std::ostringstream out;
     out << "{";
-    write_cost(out, best.total);
+    write_selected_cost(out, best.total);
 #ifdef SONIC_BFP8_FOLDED
     if constexpr (calibrated)
       out << ",\"warm_calibration\":\"folded_b16_sim_v4\",\"warm_estimated_cycles\":" << warm.total
           << ",\"warm_pipeline_estimated_cycles\":" << pipeline.total;
     out << ",\"batch_tiles_per_pass\":" << folded_tiles_per_pass(scheduled.batch_tiles)
-        << ",\"mvmul\":" << 2 * best.total.mma - best.operations[Plan::size - 3].mma;
+        << ",\"mvmul\":" << traffic.mvmul;
 #endif
-    write_roofline(out, best.roofline);
+    write_roofline(out, launch_roofline);
     if constexpr (scheduled.batch_tiles > 1)
       out << ",\"batch_tiles\":" << scheduled.batch_tiles << ",\"batch_tile_size\":" << Plan::Batch::layout.width
           << ",\"batch_shared_input_bytes\":" << shared_inputs;
@@ -479,8 +522,13 @@ struct Search {
         out << "\"batch_tiles\":" << c->plan.batch_tiles << ",\"batch_tile_size\":" << Plan::Batch::layout.width << ",";
       if (Rejected & bit(*c)) out << "\"rejected\":\"l1_bytes\",";
       if (c->plan.fits) {
-        write_cost(out, c->total);
-        write_roofline(out, c->roofline);
+        if (c == &best) {
+          write_selected_cost(out, c->total);
+          write_roofline(out, launch_roofline);
+        } else {
+          write_cost(out, c->total);
+          write_roofline(out, c->roofline);
+        }
       } else out << "\"estimated_cycles\":null";
       out << "}";
     }
@@ -565,18 +613,20 @@ struct Search {
         const auto partial = bfp_partial_tiles(plan, i);
         const auto group = StreamLayout::replica_group(a.workers, a.channel_teams, a.replica_bytes);
         const auto tags = !filters.op[i].prefetched ? "[]" : group > 1 ? "[6,12]" : "[6]";
-        const auto readers = bfp_readers(image.kh, plan.width(a.args[0]));
+        const auto& deliveries = traffic.operations[i];
+        const auto readers = image.kh == 1 && !deliveries.activations ? 0 : bfp_readers(image.kh, plan.width(a.args[0]));
         const unsigned width = plan.width(i) / a.channel_teams;
         const unsigned columns = plan.actions[a.args[1]].bfp_columns;
         out << ",\"riscv_cores_per_worker\":5,\"buffer_slots\":2"
             << ",\"spatial_waves\":" << folded_waves(image.dim(0) * folded_tiles_per_pass(plan.batch_tiles),
                    image.kh, image.sh, plan.width(a.args[0]), width, a.channel_teams)
+            << ",\"filter_nocs\":" << (filters.op[i].direct ? "[0,1]" : "[1]")
             << ",\"activation_readers\":" << readers
             << ",\"reduction_step\":" << bfp_reduction_step(image.kh, plan.width(a.args[0]), partial)
-            << ",\"noc_transaction_ids\":{\"activation\":" << (readers == 2 ? "[1,3,7,9]" : "[1,3]")
+            << ",\"noc_transaction_ids\":{\"activation\":" << (readers == 2 ? "[1,3,7,9]" : readers ? "[1,3]" : "[]")
             << ",\"filter\":" << tags
-            << ",\"bias\":[10],\"output\":[4,5]"
-            << (image.kh == 3 ? ",\"halo\":[11]}" : "}")
+            << ",\"bias\":[10],\"output\":" << (deliveries.outputs ? "[4,5]" : "[]")
+            << (image.kh == 3 ? ",\"halo\":[11,13,14]}" : image.sh == 2 ? ",\"halo\":[11,12,13,14]}" : "}")
             << ",\"partial_format\":\"" << (partial ? "bf16" : "bfp8_b") << "\""
             << ",\"partial_channels\":" << (partial ? partial * 16 : plan.width(a.args[0]) * image.kh * image.kw)
             << ",\"resident_norm_bytes\":" << width + width / columns * 16
@@ -697,7 +747,7 @@ struct Search {
 #endif
       }
       out << ",";
-      write_cost(out, op);
+      write_selected_cost(out, op, i);
       out << "}";
     }
     out << "]}";

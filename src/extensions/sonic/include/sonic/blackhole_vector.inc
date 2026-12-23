@@ -558,10 +558,18 @@ bh_conv_epilogue:
         bh_cfg 73, 0x13
     .endif
     bh_vector_setup
-    .ttinsn (0x5e200000 | ((576 - 1) << 10))  # Nine 64-channel pixels
+    .set pool_wait, 8       # Drain the packer
+    .set pool_pitch, 36     # Nine 64-channel pixels in Dst
+    .if \stem
+    .ifdef SONIC_STEM_FOLDED
+        .set pool_wait, 10  # Also drain the prefetched strip
+        .set pool_pitch, 60 # Fifteen BF16 pixels produce seven outputs
+    .endif
+    .endif
+    .ttinsn (0x5e200000 | ((pool_pitch * 16 - 1) << 10))
     .if \stem
         # Address units are 16 bytes. Keep unpack, SFPU and pack
-        # configured across all four-pixel strips in this output row.
+        # configured across all strips in this output row.
         .irp ptr, a0, a1, a2, a3
             srli \ptr, \ptr, 4
             addi \ptr, \ptr, -1
@@ -577,9 +585,39 @@ bh_conv_epilogue:
         bh_cfg 14, (1792 << 16)   # 56 pixels of 16 BF16 channels
         bh_cfg 15, 32
         bh_pack_setup
-    .endif
+        # Use opposite halves of BF16 Dst for the current seven
+        # outputs and the three 15-pixel rows of the next window.
+        bh_cfg 56, ((pool_pitch * 32) << 16)
+        bh_cfg 57, 16384        # Unpack Dst Z selects the 512-row half
+        bh_cfg 13, 16384        # Pack Dst Z selects the other half
+        sw a0, 0(t1)
+        sw a1, 4(t1)
+        sw a2, 8(t1)
+        bh_stem_pool_load 0
+        bh_stem_pool_load 1
+        bh_stem_pool_load 2
+        bh_wait 2
+        li a5, 0
 .Lpool_row:
-        bh_cfg 84, 0x02800040  # Dst rows 0 and 36
+        .irp ptr, a0, a1, a2
+            addi \ptr, \ptr, 112
+        .endr
+        sw a0, 0(t1)
+        sw a1, 4(t1)
+        sw a2, 8(t1)
+        sw a3, 276(t0)
+        beqz a5, 1f
+        .ttinsn 0xb2010200      # SFPU and pack consume the upper half
+        .ttinsn 0x54800041
+        .ttinsn 0x54200004      # Unpack into the lower half
+        j 2f
+1:      .ttinsn 0xb2010000      # SFPU and pack consume the lower half
+        .ttinsn 0x54800001
+        .ttinsn 0x54201004      # Unpack into the upper half
+2:      xori a5, a5, 1
+    .else
+.Lpool_row:
+        bh_cfg 84, (0x00400040 + (pool_pitch << 20))
         sw a0, 304(t0)
         sw a1, 308(t0)
         sw a3, 276(t0)
@@ -588,9 +626,10 @@ bh_conv_epilogue:
         bh_vector_unpack
         .ttinsn 0xb2290000     # Return to context 0 for the lower row
         bh_wait 2
-        bh_cfg 84, ((72 + 4) * 16)
+        bh_cfg 84, ((2 * pool_pitch + 4) * 16)
         sw a2, 304(t0)
         bh_vector_unpack
+    .endif
     .else
         srli t4, a0, 4
         addi t4, t4, -1
@@ -609,7 +648,7 @@ bh_conv_epilogue:
     .if \stem
     .ifdef SONIC_BFP8_ACTIVATIONS
         .ifdef SONIC_STEM_FOLDED
-        bh_pool_bfp8_strip 2    # BF16 Dst
+        bh_pool_bfp8_strip 2, 7 # BF16 Dst
         .else
         bh_pool_bfp8_strip 4    # FP32 Dst
         .endif
@@ -630,14 +669,11 @@ bh_conv_epilogue:
 .else
     bh_pool_pack
 .endif
-    bh_wait 8
+    bh_wait pool_wait
     .if \stem
     .ifdef SONIC_STEM_FOLDED
-        .irp ptr, a0, a1, a2
-            addi \ptr, \ptr, 64  # Eight BF16 pixels
-        .endr
         .ttinsn 0x50980000   # Reset pack L1 Z
-        addi a3, a3, 8       # Four pixels in the first BF16 panel
+        addi a3, a3, 14      # Seven pixels in the first BF16 panel
     .else
         .irp ptr, a0, a1, a2
             addi \ptr, \ptr, 128 # Eight FP32 pixels
@@ -647,6 +683,13 @@ bh_conv_epilogue:
         addi a4, a4, -1
         bnez a4, .Lpool_row
     .ifdef SONIC_STEM_FOLDED
+        .ttinsn 0xb2010000
+        .ttinsn 0x54800001
+        .ttinsn 0x54200004
+        .ttinsn 0x50340000      # Reset unpack Dst Y
+        bh_cfg 56, 0x00100000
+        sw zero, 228(t0)
+        sw zero, 52(t0)
         bh_cfg 1, 0x20880000
         bh_cfg 12, 0x00400000
         bh_cfg 18, 1

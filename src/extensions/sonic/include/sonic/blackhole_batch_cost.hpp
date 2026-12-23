@@ -73,7 +73,7 @@ consteval void batch_cost(Plan& plan, Estimate* operations, Rates rates) {
     const unsigned rows = plan.volumes[i] / plan.width(i) * group / waves;
     const unsigned workers = a.workers / a.channel_teams;
     const unsigned channels = plan.width(a.args[0]);
-    const auto step = folded_strip_step(rows, kernel.kh, kernel.sh, channels, workers);
+    const auto step = folded_strip_step(rows, kernel.kh, kernel.sh, channels, workers, plan.width(i));
     const auto strips = round_up_div(rows / (8 * step), workers) * step;
     auto& op = operations[i];
     const Count saved = Count(tiles - passes) * a.replica_bytes * a.workers;

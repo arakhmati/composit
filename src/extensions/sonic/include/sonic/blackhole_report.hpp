@@ -36,8 +36,11 @@ inline void write_issue_roofline(std::ostringstream& out, const IssueRoofline& p
       << ",\"placed_matrix_cycles\":" << peak.placed_matrix_cycles
       << ",\"busiest_matrix_cycles\":" << peak.busiest_matrix_cycles
       << ",\"dram_cycles\":" << peak.dram_cycles
-      << ",\"noc_cycles\":" << peak.noc_cycles
-      << ",\"cycles\":" << peak.cycles()
+      << ",\"noc_cycles\":" << peak.noc_cycles;
+  if (peak.noc0_cycles || peak.noc1_cycles)
+    out << ",\"noc0_cycles\":" << peak.noc0_cycles << ",\"noc1_cycles\":" << peak.noc1_cycles
+        << ",\"independent_noc_cycles\":" << std::max(peak.noc0_cycles, peak.noc1_cycles);
+  out << ",\"cycles\":" << peak.cycles()
       << ",\"with_noc_cycles\":" << peak.with_noc() << "}";
 }
 
