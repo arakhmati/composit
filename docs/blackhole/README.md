@@ -440,6 +440,30 @@ normalized images. The earlier paired reduction at `ee3b6c3` reproduced
 all 32,000 TTNN logits bit for bit on this x86 host. The current schedule
 changes BF16 rounding order and reproduced 12,310 exactly.
 
+The pipeline profile uses the same one-chip, 120-worker configuration
+at an illustrative 1 GHz. These are simulated warm forwards. TTNN keeps
+the input and output in SRAM and loads its weights. Sonic keeps the
+weights in SRAM and transfers the input and output through DRAM.
+
+| Pipeline profile, 16 images | Cycles | Images/s | Delivered NoC bytes |
+| --- | ---: | ---: | ---: |
+| TTNN v0.84.0, HiFi2 | 2,035,383 | 7,861 | 2,103,156,664 |
+| Sonic at `16044f6` | 1,859,096 | 8,606 | 1,445,302,184 |
+| Sonic with direct residual storage | 1,529,024 | 10,464 | 1,265,032,536 |
+
+The warm batch took 1,529.024 µs at the assumed 1 GHz. At this
+clock 20,000 images/s requires 800 µs, leaving a gap of 729.024 µs.
+The 36 pointwise convolutions took 758.542 µs and the 16 spatial
+convolutions took 556.938 µs. Both batches reproduced the previous
+Sonic logits byte for byte. The compiler reserved 1,525,952 bytes per
+worker, leaving 46,912 bytes. Preparation loaded
+29,089,472 persistent bytes before timing. The warm forward
+read 4,816,896 bytes from DRAM and wrote 32,000 bytes.
+The [NoC reconciliation](calibration.md#reproducing-the-reconciliation)
+explains the difference between the search estimate and the actual
+delivered payload. The transfer and instruction counts matched on all
+72 timed operation intervals.
+
 The following historical warm forward counts used the original timing profile
 for one simulated Blackhole with 120 workers. Throughput assumes 1 GHz.
 

@@ -320,7 +320,9 @@ transfer and completion terms as before.
 The resulting estimate is 1,529,345 cycles. The calibration run took
 1,525,939 cycles. The signed total error was +0.22% and operation WAPE
 was 5.78%. These are in-sample errors on a single model and grid.
-The final firmware also adds a Blackhole scalar-to-configuration wait
-in the residual loop. Validate any subsequent instruction changes with
-a fresh run. The estimator cannot distinguish instruction sequences
-with identical schedule features.
+Adding the [Blackhole scalar-to-configuration wait](https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/TensixCoprocessor/ScalarUnit.md)
+to the residual loop left the compiler estimate unchanged. Both batches
+of the revised firmware took 1,529,024 cycles. Total error was +0.02%
+and operation WAPE was 5.92%. This checks a small instruction change
+on the same graph. A different model, grid or clock needs separate
+validation.
