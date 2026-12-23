@@ -361,6 +361,11 @@ their existing schedules.
   compiler checks that live inputs, both scratch slots and the halo are
   disjoint. The producer barrier covers the halo and its padding, saving
   one packed exchange and one grid barrier per block.
+  At 56×56 and 28×28, each stride-one spatial convolution uses a
+  single channel team. The producer writes the rows directly into
+  the consumer's first SRAM bank. Only the rows shared with the next
+  stripe need a second copy. The consumer issues no activation reads
+  over the network. The plan marks these kernels with `direct_rows`.
 * For single eight-image tiles the 3×3 kernels use REPLAY to expand
   one half of a BF16 input bank at a time. Neighboring workers start at
   opposite ends. Each pair of chunks shares a pack barrier. The loop
@@ -372,8 +377,9 @@ their existing schedules.
 * Stride-one kernels take seven 8-pixel strips at a time. The resulting
   56 pixels span complete rows at all four resolutions. The unpacker
   uses single-pixel reads until a four-row SrcB burst is aligned, then
-  reads the rest of that row in one instruction. At 56×56 each worker
-  keeps overlapping rows and appends only the new part of each window.
+  reads the rest of that row in one instruction. In an eight-image
+  pass at 56×56 each worker keeps overlapping rows and appends only
+  the new part of each window.
   One replay per tap supplies all four channel panels. At 14×14 the
   row burst also handles blocks starting 28 pixels into the image.
   The largest halo borrows 24 KiB from each 144 KiB input bank.
@@ -387,11 +393,14 @@ their existing schedules.
   the NoC. All readers wait for the grid barrier before reprogramming
   those ports. The other layouts gather the source first and then use
   five harts for compaction. Both paths leave the main branch intact.
-* Filter prefetches use a second
-  bank with a separate completion counter. For grouped reads, each
-  worker fetches a disjoint piece of the next filter, waits on ID 6,
-  then joins the producer barrier. Workers read their peers’ pieces
-  on ID 12 and wait before unpack. The compiled plan records the
+* Filter prefetches use a second bank with a separate completion
+  counter. For grouped reads, each worker fetches a disjoint piece of
+  the next filter and waits on ID 6. For the 3×3×128×128 filters the
+  producer has enough work left to overlap peer writes. Each worker
+  sends its piece to nine peers over NoC1 and drains ID 6 before the
+  grid barrier. The plan marks those four consumers with `filter_push`.
+  For short residuals the workers read their peers’ pieces on ID 12
+  after the barrier and wait before unpack. The plan records the
   consumer in `prefetch_filter_for`. Streamed convolutions read filters
   over NoC1 while activation reads and output writes use NoC0. During
   a local residual, direct filter reads use both NoCs, alternating by
@@ -494,13 +503,14 @@ weights in SRAM and transfers the input and output through DRAM.
 | Sonic with inlined block dispatch | 1,455,443 | 10,993 | 1,265,032,536 |
 | Sonic with column multicast | 1,437,865 | 11,128 | 1,265,032,536 |
 | Sonic with direct halo writes, local sampling and split bias | 1,365,437 | 11,718 | 1,224,754,648 |
+| Sonic with direct rows and earlier filter transfers | 1,354,698 | 11,811 | 1,189,351,768 |
 
-The warm batch took 1,365.437 µs at the assumed 1 GHz. At this
-clock 20,000 images/s requires 800 µs, leaving a gap of 565.437 µs.
-The 36 pointwise convolutions took 718.764 µs including writing the
+The warm batch took 1,354.698 µs at the assumed 1 GHz. At this
+clock 20,000 images/s requires 800 µs, leaving a gap of 554.698 µs.
+The 36 pointwise convolutions took 723.016 µs including writing the
 padded input of the next spatial convolution where applicable. The 16
-spatial convolutions took 433.336 µs. Both batches took the same time.
-The compiler reserved 1,553,408 bytes per worker, leaving 19,456 bytes.
+spatial convolutions took 418.344 µs. Both batches took the same time.
+The compiler reserved 1,560,832 bytes per worker, leaving 12,032 bytes.
 Preparation loaded 29,089,472 bytes of weights before timing. The warm forward
 read 4,816,896 bytes from DRAM and wrote 32,000 bytes.
 The [NoC reconciliation](calibration.md#reproducing-the-reconciliation)

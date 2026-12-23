@@ -35,6 +35,13 @@ struct FilterColumns {
     }
   }
 
+  // The 3x3x128 filter has a pointwise producer long enough to
+  // overlap both the distributed seed read and all nine peer writes.
+  // A short residual only hides the first read of its 1x1x512 filter.
+  static constexpr bool push(unsigned teams, unsigned bytes) {
+    return teams == 1 && bytes == 9 * 128 * 128 / 16 * 17;
+  }
+
   // A single wide filter concentrates all column senders on the same
   // SRAM owners. Keep independent, disjoint seeds on that schedule.
   static constexpr bool selected(unsigned teams, unsigned bytes) {

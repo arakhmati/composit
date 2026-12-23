@@ -36,6 +36,9 @@ static_assert([] consteval {
 static_assert(folded_peer_blocks(8, 8 * 28 * 28, 3, 1, 128, 128) == 112);
 static_assert(folded_peer_blocks(16, 16 * 28 * 28, 3, 1, 128, 128) == 224);
 static_assert(!FilterColumns<120>::selected(1, 69632));
+static_assert(!FilterColumns<120>::push(1, 69632));
+static_assert(FilterColumns<120>::push(1, 156672));
+static_assert(!FilterColumns<120>::push(4, 156672));
 static_assert(FilterColumns<120>::selected(4, 69632));
 static_assert([] consteval {
     folded_noc::Bytes bytes;
@@ -176,6 +179,12 @@ static_assert([] consteval {
 constexpr auto down = Stream{16,56,56,128,28,3,2,128,128,1,false}.traffic();
 static_assert(down.assembly == 13082176 && down.gathers == 19721216);
 static_assert(down.sync == 2 * folded_noc::barrier);
+// The two single-team windows split at complete output rows.
+static_assert(BfpHalo::Stripe<56>::aligned() && BfpHalo::Stripe<28>::aligned());
+static_assert(BfpHalo::Stripe<56>::payload() == 8146944);
+static_assert(BfpHalo::Stripe<28>::payload() == 4939776);
+static_assert(BfpHalo::Stripe<28>::owner(415) == 103 && BfpHalo::Stripe<28>::owner(416) == 104);
+static_assert(BfpHalo::Stripe<56>::owner(447) == 55 && BfpHalo::Stripe<56>::owner(448) == 56);
 static_assert(folded_handoff(16, 1, 1, true) && folded_prepared(16, 3));
 static_assert(!folded_handoff(8, 1, 1, true) && !folded_prepared(8, 3));
 static_assert(!folded_handoff(16, 1, 2, false) && !folded_handoff(16, 1, 1, false));

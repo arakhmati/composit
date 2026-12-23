@@ -120,8 +120,8 @@ controller exit has no further transfers.
 | Phase | NoC0 | NoC1 | Total payload |
 | --- | ---: | ---: | ---: |
 | Prepare | 29,090,424 | 0 | 29,090,424 |
-| Warm forward | 685,802,968 | 538,951,680 | 1,224,754,648 |
-| Cold launch | 714,893,392 | 538,951,680 | 1,253,845,072 |
+| Warm forward | 650,400,088 | 538,951,680 | 1,189,351,768 |
+| Cold launch | 679,490,512 | 538,951,680 | 1,218,442,192 |
 
 Column multicast changed where filter copies are made. NoC1 injected
 260,702,208 bytes instead of 538,951,680. Of the new total, 42,614,784
@@ -134,7 +134,11 @@ Local shortcut sampling saved another 5,942,272 bytes. The two local
 stages send 3,608,576 and 1,803,264 bytes. Complete chunks occupy 144
 bytes. Fragments send 17 bytes per pixel per 16-channel panel. The
 compiler charges the halo bytes to the producing 1×1 convolution.
-The shared and independent warm NoC floors are 318.947 and 178.595 µs.
+Direct row placement saves another 35,402,880 bytes by removing
+six spatial gathers and duplicating the shared rows at their owners.
+Each of four 156,672-byte filters moves 16,920,576 NoC1 bytes from
+the consumer to the producer interval. Its delivery total is unchanged.
+The shared and independent warm NoC floors are 309.728 and 169.376 µs.
 The matrix issue floor is 543.896 µs from 65,267,456 MVMUL instructions
 across 120 workers. Summing the busiest worker's matrix instructions in
 each operation raises the lower bound to 597.067 µs. A throughput of
@@ -401,23 +405,33 @@ versus 1,365,437 in both simulated batches, a signed error of
 matched all 80 snapshots on all 120 workers. The 79 barrier intervals
 cover 72 operations. The final snapshot covers the controller exit.
 
+### Direct rows and earlier filter transfers
+
+The compiler retained the previous timing coefficients. It still
+charges for gathering stripes locally and does not predict the extra
+overlap from sending the filter slices early. Delivery counts use the
+actual schedule. The compiler estimated 1,410,659 cycles. Both simulated
+batches took 1,354,698 cycles, a signed prediction error of +4.13% with
+operation WAPE of 8.58%. The separate NoC replay again agreed on all
+80 snapshots.
+
 | Intervals with no MVMUL | Time at 1 GHz (µs) |
 | --- | ---: |
-| Stem setup | 17.915 |
+| Stem setup | 17.916 |
 | Max pooling | 24.927 |
 | Initial replica | 2.126 |
-| Sampling shortcut inputs | 22.199 |
+| Sampling shortcut inputs | 22.212 |
 | Residual additions and prefetch | 77.489 |
 | Controller exit | 0.393 |
-| Total | 145.049 |
+| Total | 145.063 |
 
 The old schedule exposed 78.240 µs in separate window preparation
 intervals. Some of this work now overlaps the producer. The remainder
 falls inside its matrix interval. Holding the intervals without MVMUL
 fixed, the sum of their time and the busiest workers’ matrix floors is
-597.067 + 145.049 = 742.116 µs. This leaves 57.884 µs of
+597.067 + 145.063 = 742.130 µs. This leaves 57.870 µs of
 the 800 µs budget for the remaining work in matrix intervals.
-That work currently takes 623.321 µs. The calculation assumes
+That work currently takes 612.568 µs. The calculation assumes
 the same partition and barriers. It does not show that the issue
 floor is attainable.
 

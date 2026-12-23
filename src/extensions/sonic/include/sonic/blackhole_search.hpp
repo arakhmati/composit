@@ -614,7 +614,9 @@ struct Search {
         const auto group = StreamLayout::replica_group(a.workers, a.channel_teams, a.replica_bytes);
         const bool multicast = filters.op[i].prefetched &&
             FilterColumns<folded_workers>::selected(a.channel_teams, a.replica_bytes);
-        const auto tags = !filters.op[i].prefetched ? "[]" : !multicast && group > 1 ? "[6,12]" : "[6]";
+        const bool push = filters.op[i].prefetched && FilterColumns<folded_workers>::push(a.channel_teams, a.replica_bytes);
+        const auto tags = !filters.op[i].prefetched ? "[]" : !multicast && !push && group > 1 ? "[6,12]" : "[6]";
+        if (push) out << ",\"filter_push\":true";
         if (multicast) {
           const FilterColumns<folded_workers> columns(a.channel_teams);
           out << ",\"filter_multicast_senders\":" << columns.broadcasts << ",\"filter_multicast_tag\":15";
@@ -624,7 +626,8 @@ struct Search {
         const bool prepared = image.kh == 3 && !deliveries.assembly;
         if (handoff) out << ",\"halo_handoff\":true";
         if (prepared) out << ",\"halo_prepared\":true";
-        const auto readers = image.kh == 1 && !deliveries.activations ? 0 : bfp_readers(image.kh, plan.width(a.args[0]));
+        if (prepared && !deliveries.gathers) out << ",\"direct_rows\":true";
+        const auto readers = !deliveries.activations && !deliveries.gathers ? 0 : bfp_readers(image.kh, plan.width(a.args[0]));
         const unsigned width = plan.width(i) / a.channel_teams;
         const unsigned columns = plan.actions[a.args[1]].bfp_columns;
         out << ",\"riscv_cores_per_worker\":5,\"buffer_slots\":2"

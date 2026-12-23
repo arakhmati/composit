@@ -212,7 +212,13 @@ consteval auto count(const Plan& p, const Estimate* ops) {
       b = Stream{images, unsigned(src.dim(1)), unsigned(src.dim(2)), unsigned(p.width(a.args[0])),
                  unsigned(k.dim(1)), unsigned(k.kh), unsigned(k.sh), unsigned(p.width(i) / a.channel_teams),
                  p.actions[a.args[1]].bfp_columns, a.channel_teams, src.kind == Op::pool}.traffic();
-      if (folded_prepared(images, k.kh)) handoff(pass[a.args[0]], b);
+      if (folded_prepared(images, k.kh)) {
+        if (BfpHalo::direct(src.dim(2), p.width(a.args[0])) && k.sh == 1) {
+          b.assembly = src.dim(2) == 56 ? BfpHalo::Stripe<56>::payload() : BfpHalo::Stripe<28>::payload();
+          b.gathers = 0;
+        }
+        handoff(pass[a.args[0]], b);
+      }
       // A grouped producer fetches one seed per group. The consumer
       // reads the other members' stripes after the producer barrier.
       const Count replicas = Count(a.workers) * a.replica_bytes;
@@ -222,6 +228,9 @@ consteval auto count(const Plan& p, const Estimate* ops) {
       } else if (filters.op[i].prefetched &&
                  FilterColumns<folded_workers>::selected(a.channel_teams, a.replica_bytes)) {
         pass[previous].broadcast_filter(a.channel_teams, a.replica_bytes);
+      } else if (filters.op[i].prefetched &&
+                 FilterColumns<folded_workers>::push(a.channel_teams, a.replica_bytes)) {
+        pass[previous].replica(replicas);
       } else if (filters.op[i].prefetched) {
         pass[previous].replica(replicas / group);
         b.replica(replicas - replicas / group);

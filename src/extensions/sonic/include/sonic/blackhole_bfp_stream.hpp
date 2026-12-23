@@ -29,6 +29,10 @@ struct alignas(64) ConvStream {
   static constexpr unsigned spatial_bank(const BfpHalo& halo) {
     return halo.shard * 32 > BfpHalo::capacity ? 30 * 1024 : bank_words;
   }
+  using Stripe56 = BfpHalo::Stripe<56>;
+  using Stripe28 = BfpHalo::Stripe<28>;
+  static_assert(Stripe56::aligned() && Stripe28::aligned() && Stripe56::words >= Stripe28::words);
+  static constexpr unsigned stripe_start = bank_words - Stripe56::words;
   struct Geometry {
     unsigned bias, relu, input, output, batch, h, w, channels, oh, ow, oc, kh, sh;
     unsigned block_columns, channel_teams, bfp_depth, planar;
@@ -49,6 +53,8 @@ struct alignas(64) ConvStream {
     }
     constexpr bool handoff() const { return folded_handoff(batch, kh, sh, relu); }
     BfpHalo send{BfpHalo::Destination{oh, ow, batch, oc}, folded_workers};
+    bool direct_out{handoff() && BfpHalo::direct(ow, oc)};
+    bool direct_in{folded_prepared(batch, kh) && sh == 1 && BfpHalo::direct(w, channels)};
     constexpr unsigned boundary() const { return 2 * spatial_bank(send); }
 
     // Borrow the top of the second input bank for two BF16 transfer
@@ -59,6 +65,8 @@ struct alignas(64) ConvStream {
           oc % 16 || block_columns % 16 || target.teams || waves != 1 || oh != ow ||
           !send.reciprocal_fits() || static_cast<unsigned long long>(rows()) * ow > (1ull << 32) ||
           send.shard * 32 + boundary() * 4 > 8 * bank_words + BfpHalo::capacity) return false;
+      if (direct_out && (channel_teams != 1 ||
+          (!local_read() && channels / 16 * 8 * (planar ? 64 : 36) > stripe_start))) return false;
       const unsigned members = folded_workers / channel_teams;
       const unsigned step = folded_strip_step(rows(), kh, sh, channels, members, oc);
       const unsigned blocks = rows() / (8 * step);
@@ -89,6 +97,8 @@ struct alignas(64) ConvStream {
       if (sample() && source.teams && (!direct_samples() || !window.scatter_fits(source, bank_words))) return false;
       if (target.teams && (target.teams != channel_teams || waves != 1 || partial_tiles)) return false;
       if (local_read() && (channel_teams != 1 || waves != 1)) return false;
+      if (direct_in && (channel_teams != 1 || waves != 1 ||
+          folded_strip_step(rows(), kh, sh, channels, folded_workers, oc) != 7)) return false;
       if (handoff() && !handoff_fits()) return false;
       if (!spatial()) {
         // Two stripe fragments per panel fit the 8-bit NoC counter.
@@ -199,6 +209,10 @@ struct alignas(64) ConvStream {
     const auto& halo = shape->send;
     port.cmd[2] = port.tile;
     port.cmd[7] = 0x12;
+    if (shape->direct_out) {
+      const auto write = shape->w == 56 ? Stripe56::scatter : Stripe28::scatter;
+      return write(port, inputs + stripe_start, widened(b), start, strips, lane, lanes);
+    }
     const auto position = halo.locate(start * 8);
     auto* src = widened(b);
     auto* dst = inputs + shape->boundary();
@@ -242,7 +256,7 @@ struct alignas(64) ConvStream {
   void gather(unsigned lane) {
     const auto& s = *shape;
     SramSpace space(*device);
-    if (s.local_read()) return;
+    if (s.local_read() || s.direct_in) return;
     const unsigned readers = s.readers();
     if (lane >= readers && !s.spatial()) return;
     // The four sample senders own all command buffers until the
@@ -334,7 +348,7 @@ struct alignas(64) ConvStream {
     }
     blocks([&](unsigned b, unsigned start, unsigned strips, unsigned col, unsigned nc, unsigned pitch) __attribute__((always_inline)) {
       if constexpr (Math) {
-        if (!b && !s.local_read()) fetched[0].wait(1);
+        if (!b && !s.local_read() && !s.direct_in) fetched[0].wait(1);
         const bool single = bfp_reduction_step(s.kh, s.sh, s.channels, s.partial_tiles) == 16;
         if (single && s.partial_tiles) bh_partial_stream_k16(tiles * taps, nc, strips, slice, s.partial_tiles, partial, b);
         else if (single) bh_bfp_reduce_stream(tiles * taps, nc, strips, slice, b);
@@ -362,7 +376,7 @@ struct alignas(64) ConvStream {
         const auto* rhs = filter + (col * tiles * taps / 4) * 17;
         if (local_source) {
           lhs = local_source + (start - first) * tiles * 36;
-        } else if (!col) {
+        } else if (!col && !s.direct_in) {
           for (unsigned lane = 0; lane < s.readers(); ++lane) {
             fetched[lane].wait(slot + 1);
             BfpPort::wait(read_id(slot, lane));
@@ -370,7 +384,10 @@ struct alignas(64) ConvStream {
         }
         if (!b && s.channel_teams == 1) finish_filter(12);
         if (taps == 9) {
-          if (s.window.reuse_rows()) {
+          if (s.direct_in) {
+            lhs = inputs + stripe_start + (start - first) / 7 * (s.w == 56 ? 57 : 58) * 8;
+            pitch = s.w == 56 ? Stripe56::panel : Stripe28::panel;
+          } else if (s.window.reuse_rows()) {
             lhs = inputs + (s.window.offset(start * 8) - s.window.offset(first * 8)) * 8;
             pitch = s.window.length(first * 8, (last - first) * 8);
           }
@@ -440,6 +457,31 @@ struct alignas(64) ConvStream {
     regs[6] = 6u << 10;
     if (p.group == 1) replicate_filter<1, true>(io, *p.grid, p.source, arriving, bytes, p.teams);
     else replicate_filter<10, true>(io, *p.grid, p.source, arriving, bytes, p.teams);
+    if (FilterColumns<folded_workers>::push(p.teams, bytes)) {
+      finish_filter(6);
+      // These ten seeds have disjoint addresses on every worker.
+      // The owner can push its slice as soon as its own read completes.
+      const unsigned rank = p.grid->index % 10;
+      constexpr unsigned page = DeviceIO::sram_stripe;
+      const unsigned inside = (p.source - DeviceIO::sram_base) % page;
+      const unsigned pages = (inside + bytes + page - 1) / page;
+      const unsigned first = rank * pages / 10, last = (rank + 1) * pages / 10;
+      const unsigned lo = first ? first * page - inside : 0;
+      const unsigned hi = last == pages ? bytes : last * page - inside;
+      regs[2] = regs[0x148 / 4] & 0xfff;
+      regs[7] = 0x12;
+      for (unsigned pos = lo; pos < hi; pos += noc::max_transfer) {
+        const auto target = reinterpret_cast<__UINTPTR_TYPE__>(arriving) + pos;
+        regs[0] = target;
+        regs[3] = target;
+        regs[8] = hi - pos < noc::max_transfer ? hi - pos : noc::max_transfer;
+        for (unsigned step = 1; step < 10; ++step) {
+          regs[5] = grid::tile(p.grid->index - rank + (rank + 10 - step) % 10);
+          regs[16] = 1;
+          while (regs[16]) {}
+        }
+      }
+    }
     regs[6] = 0;
     if (p.copies == 1) return;
     finish_filter(6);
@@ -450,8 +492,8 @@ struct alignas(64) ConvStream {
                                                reinterpret_cast<__UINTPTR_TYPE__>(arriving), bytes);
   }
 
-  // Only these broadcasts write over NoC1. Wait for one ACK per peer
-  // per packet before the grid barrier, never the multicast tag itself.
+  // Distributed slices use ordinary writes and drain tag 6. For
+  // multicast, wait for one ACK per peer and packet before the barrier.
   void finish_prefetch() const {
     if (pending_filter.copies > 1) {
       while (filter_port()[0x204 / 4] != pending_filter.expected) {}
@@ -588,7 +630,10 @@ struct alignas(64) ConvStream {
       ready.publish(2);
     }
     issue_prefetch(io);
-    if (job.handoff()) job.send.pad(port, inputs + job.boundary(), worker);
+    if (job.direct_out) {
+      if (job.w == 56) Stripe56::pad(port, inputs + stripe_start, worker);
+      else Stripe28::pad(port, inputs + stripe_start, worker);
+    } else if (job.handoff()) job.send.pad(port, inputs + job.boundary(), worker);
     BfpShard output(space, job.output);
     if (!job.target.teams) blocks([&](unsigned b, unsigned start, unsigned strips, unsigned col, unsigned nc, unsigned) {
       const bool tail = job.handoff() && start + strips == last;

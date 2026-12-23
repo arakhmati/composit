@@ -696,7 +696,8 @@ class Emitter {
 #ifdef SONIC_BFP8_FOLDED
         if (filters.op[i].prefetched) {
           const auto& action = actions[i];
-          if (!FilterColumns<folded_workers>::selected(action.channel_teams, action.replica_bytes) &&
+          if (!FilterColumns<folded_workers>::push(action.channel_teams, action.replica_bytes) &&
+              !FilterColumns<folded_workers>::selected(action.channel_teams, action.replica_bytes) &&
               StreamLayout::replica_group(action.workers, action.channel_teams, action.replica_bytes) > 1) {
             code << "work.stream.share_filter(io,state.grid," << address(actions[i].args[1]) << ","
                  << actions[i].replica_bytes << ");\n";

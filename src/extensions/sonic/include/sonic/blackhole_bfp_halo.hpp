@@ -255,6 +255,91 @@ struct BfpHalo {
     port.drain();
   }
 
+  // Two single-team passes have image-aligned partitions of entire
+  // output rows. A 56-pixel block covers one or two rows. The first
+  // (16 * side / rows_per_block) % 120 workers have one extra block.
+  // Each worker owns its stripe plus two overlapping input rows and
+  // one final zero pixel per panel. No stripe crosses an image seam.
+  template <unsigned Side>
+  struct Stripe {
+    static_assert(Side == 56 || Side == 28);
+    static constexpr unsigned pitch = Side + 1, cols = Side == 56 ? 4 : 8;
+    static constexpr unsigned lines = 56 / Side, blocks = 16 * Side / lines;
+    static constexpr unsigned small = (blocks / folded_workers) * lines, large = small + lines;
+    static constexpr unsigned extra = blocks % folded_workers, cut = extra * large;
+    static constexpr unsigned panel = (large + 2) * pitch + 1;
+    static constexpr unsigned words = panel * cols * 8;
+
+    static constexpr unsigned payload() {
+      // Left pads and the final sentinel use local stores. Every row
+      // with real pixels is written once per destination. Only image
+      // edges need a complete zero row over the local NoC endpoint.
+      return ((16 * Side + 2 * folded_workers) * Side + 2 * 16) * cols * 32;
+    }
+    static constexpr unsigned count(unsigned worker) { return worker < extra ? large : small; }
+    static constexpr unsigned first(unsigned worker) {
+      return worker < extra ? worker * large : cut + (worker - extra) * small;
+    }
+    static constexpr unsigned owner(unsigned row) {
+      return row < cut ? row / large : extra + (row - cut) / small;
+    }
+    static consteval bool aligned() {
+      for (unsigned i = 0; i < folded_workers; ++i) {
+        if (first(i) % Side + count(i) > Side || count(i) < 2) return false;
+        if (owner(first(i)) != i || owner(first(i) + count(i) - 1) != i) return false;
+      }
+      return true;
+    }
+    static void pad(BfpPort& port, float* local, unsigned worker) {
+      alignas(64) static constexpr float zero[8 * pitch]{};
+      const unsigned rows = count(worker), start = first(worker);
+      for (unsigned p = 0; p < cols; ++p) {
+        auto* dst = local + p * panel * 8;
+        for (unsigned y = 0; y <= rows + 2; ++y) {
+#pragma GCC unroll 8
+          for (unsigned c = 0; c < 8; ++c) dst[y * pitch * 8 + c] = 0;
+        }
+        if (start % Side == 0) port.read_local(zero, dst, pitch * 32);
+        if ((start + rows) % Side == 0) port.read_local(zero, dst + (rows + 1) * pitch * 8, pitch * 32);
+      }
+      port.drain();
+    }
+
+    // A source row belongs to one output stripe plus the top or
+    // bottom overlap of at most one neighboring worker. Each panel
+    // has a uniform pitch even where the stripe length changes.
+    static void scatter(BfpPort& port, float* local, const float* src, unsigned start, unsigned strips,
+                        unsigned lane, unsigned lanes) {
+      auto* const cmd = port.cmd;
+      unsigned pixel = start * 8, left = strips * 8;
+      while (left) {
+        const unsigned row = pixel / Side, x = pixel % Side;
+        const unsigned n = left < Side - x ? left : Side - x;
+        const unsigned index = owner(row), y = row - first(index);
+        auto send = [&](unsigned worker, unsigned pos) {
+          cmd[5] = grid::tile(worker);
+          cmd[8] = n * 32;
+          for (unsigned p = lane; p < cols; p += lanes) {
+            cmd[0] = reinterpret_cast<__UINTPTR_TYPE__>(src + p * strips * 64);
+            cmd[3] = reinterpret_cast<__UINTPTR_TYPE__>(local + (p * panel + pos * pitch + x + 1) * 8);
+            cmd[16] = 1;
+            while (cmd[16]) {}
+            port.issue();
+          }
+        };
+        send(index, y + 1);
+        if (!y && row % Side) send(index - 1, count(index - 1) + 1);
+        if (y + 1 == count(index) && (row + 1) % Side) send(index + 1, 0);
+        src += n * 8;
+        pixel += n;
+        left -= n;
+      }
+    }
+  };
+  static constexpr bool direct(unsigned side, unsigned channels) {
+    return (side == 56 && channels == 64) || (side == 28 && channels == 128);
+  }
+
   // The padded destination depends on input dimensions only. Both
   // spatial strides use the same layout and the same bank boundary.
   struct Destination {

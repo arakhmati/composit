@@ -140,7 +140,7 @@ def test_folded_resnet50(tmp_path):
     assert all(o["warm_noc_bytes"] == sum(o["warm_noc"].values()) for o in ops)
     # Independent counts from the two NoC fabrics on this schedule.
     # These include the final release to the other 119 workers.
-    assert (perf["warm_noc0_bytes"], perf["warm_noc1_bytes"]) == (685_802_968, 538_951_680)
+    assert (perf["warm_noc0_bytes"], perf["warm_noc1_bytes"]) == (650_400_088, 538_951_680)
     assert perf["warm_noc1_injected_bytes"] == 260_702_208
     assert perf["warm_noc1_multicast_bytes"] == 320_864_256
     assert perf["warm_noc"]["sync"] == 79 * 2 * 119 * 4
@@ -181,9 +181,16 @@ def test_folded_resnet50(tmp_path):
             assert producer["warm_noc1_bytes"] * divisor == producer["warm_noc"]["filters"]
     assert Counter(tuple(op["noc_transaction_ids"]["filter"]) for op in convs[1:]) == {
         (): 11,
-        (6,): 34,
-        (6, 12): 7,
+        (6,): 38,
+        (6, 12): 3,
     }
+    pushes = [(a, b) for a, b in zip(ops, ops[1:]) if b.get("filter_push")]
+    assert len(pushes) == 4
+    for producer, consumer in pushes:
+        assert consumer["noc_transaction_ids"]["filter"] == [6]
+        assert consumer["filter_replica_group"] == 10 and consumer["filter_replica_bytes"] == 156_672
+        peer_reads = 108 * 69_632 if 12 in producer["noc_transaction_ids"]["filter"] else 0
+        assert producer["warm_noc"]["filters"] == peer_reads + 120 * 156_672
     sends = [op["filter_multicast_senders"] for op in convs[1:] if "filter_multicast_senders" in op]
     assert Counter(sends) == {12: 28, 16: 3, 24: 3}
     for op in convs[1:]:
@@ -200,7 +207,7 @@ def test_folded_resnet50(tmp_path):
         used = [tag for tags in ids.values() for tag in tags]
         assert len(used) == len(set(used))
         assert all(0 < tag < 15 for tag in used)
-    assert sum(not op["activation_readers"] for op in convs[1:]) == 3
+    assert sum(not op["activation_readers"] for op in convs[1:]) == 9
     assert sum(not op["noc_transaction_ids"]["output"] for op in convs[1:]) == 25
     assert sum(bool(op.get("halo_handoff")) for op in convs) == 16
     assert sum(bool(op.get("halo_prepared")) for op in convs) == 16
@@ -210,7 +217,11 @@ def test_folded_resnet50(tmp_path):
         assert producer["noc_transaction_ids"]["halo"] == [4, 5, 11, 13, 14]
         assert producer["warm_noc"]["assembly"] and not producer["warm_noc"]["outputs"]
         assert consumer["halo_prepared"] and "halo" not in consumer["noc_transaction_ids"]
-        assert consumer["warm_noc"]["gathers"] and not consumer["warm_noc"]["assembly"]
+        assert not consumer["warm_noc"]["assembly"]
+        assert bool(consumer["warm_noc"]["gathers"]) != bool(consumer.get("direct_rows"))
+    assert Counter(
+        producer["warm_noc"]["assembly"] for producer, consumer in zip(convs, convs[1:]) if consumer.get("direct_rows")
+    ) == {8_146_944: 3, 4_939_776: 3}
     assert sum(op["noc_transaction_ids"].get("halo") == [11, 12, 13, 14] for op in convs[1:]) == 3
     assert convs[0]["block"] == [8, 64, 256]
     assert convs[0]["pool_halo_bytes"] == 14464
