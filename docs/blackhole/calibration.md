@@ -56,6 +56,8 @@ barrier messages.
 | `prepare_noc_bytes` | One persistent input upload and its grid barrier |
 | `warm_noc_bytes` | One forward with the persistent inputs in SRAM |
 | `warm_noc0_bytes`, `warm_noc1_bytes` | Warm payload by NoC, including local endpoint reads |
+| `warm_noc1_injected_bytes` | NoC1 payload before multicast fanout |
+| `warm_noc1_multicast_bytes` | NoC1 payload delivered to multicast receivers |
 | `noc_bytes` | One cold launch, including both intervals |
 | `forward_noc_bytes` | Warm for a resident session, cold for a standalone launch |
 
@@ -63,7 +65,11 @@ Each field is available on the graph and each operation. Preload bytes
 are assigned to each tensor's consumer, with the initial barrier assigned
 to the stem. A prefetch counts against the operation issuing it.
 A grouped filter splits the seed and peer reads across the producer and
-consumer. The fused classifier row includes the final bias and logits.
+consumer. For a column multicast, the producer issues the original
+filter read and all multicast packets. Each sender first reads one copy,
+then injects one copy for all its receiving peers. Only delivered bytes
+contribute to the endpoint bounds. The fused classifier row includes
+the final bias and logits.
 The `warm_noc` breakdown separates DRAM, filter and bias reads, activation
 reads, halo assembly and sampling, spatial gathers, SRAM output writes
 and grid synchronization. Sample a complete barrier, including its
@@ -116,6 +122,12 @@ controller exit has no further transfers.
 | Prepare | 29,090,424 | 0 | 29,090,424 |
 | Warm forward | 726,080,856 | 538,951,680 | 1,265,032,536 |
 | Cold launch | 755,171,280 | 538,951,680 | 1,294,122,960 |
+
+Column multicast changed where filter copies are made. NoC1 injected
+260,702,208 bytes instead of 538,951,680. Of the new total, 42,614,784
+multicast bytes reached 320,864,256 bytes of receiver storage. Including
+the 218,087,424 other bytes, delivery remained 538,951,680 bytes.
+These counters describe payload. They do not measure bytes per hop.
 
 The shared and independent warm NoC floors are 329.436 and 189.084 µs.
 The matrix issue floor is 543.896 µs from 65,267,456 MVMUL instructions
@@ -326,3 +338,66 @@ of the revised firmware took 1,529,024 cycles. Total error was +0.02%
 and operation WAPE was 5.92%. This checks a small instruction change
 on the same graph. A different model, grid or clock needs separate
 validation.
+
+### Follow-up on the paired schedule
+
+The update overlaps signed packing with the second half of the
+reduction, changes the stride-one 512-channel spatial order and
+reduces dispatch during halo preparation and pointwise projections.
+Before changing dispatch or enabling column multicast, we timed this
+intermediate schedule at 1,477,814 cycles. It supplied the 52 stream
+intervals for the updated nonnegative fit. The matrix issue rate,
+classifier, stem, pool and residual terms stayed fixed. The current
+rounded costs replace the corresponding rows of the earlier fit.
+
+| Work | Additional cycles |
+| --- | ---: |
+| Launch and output | 4,500 per wave plus (8 + 13 U / 3) O |
+| Grouped replica | 2,070 + 68 per seed stripe + 920 + replica bytes / 64 |
+| Stride-two 1×1 | 19 A |
+| Spatial expansion and gather | 10 A + (3 + 18 s²) I |
+| Two-face 3×3 dispatch | 0.56 per peak tile product |
+
+The fit retains the grouped-replica term as a proxy for the exposed
+peer cost. It cannot predict how much column multicast saves. The
+compiler reports multicast injection and delivery independently.
+For the subsequent schedule with inlined block dispatch and column
+multicast, the compiler estimated 1,473,389 cycles. Both batches took
+1,437,865 cycles. The signed error was
++2.47% and the operation WAPE was 6.70%. Replaying the same binary
+with a second pair of NoC counters matched the original run across
+all 96 snapshots, including every worker's timing counters.
+
+The last schedule change, enabling column multicast on selected
+filters, saved 17.578 µs over the same dispatch loop with individual
+and grouped reads. Source injection fell by 51.6% on NoC1. The
+throughput gain was only 1.2%, since many reads already overlapped
+with computation.
+
+The following breakdown uses intervals between grid releases. The
+first starts at launch and the final interval ends at controller exit.
+
+| Intervals with no MVMUL | Time at 1 GHz (µs) |
+| --- | ---: |
+| Stem setup | 17.915 |
+| Max pooling | 24.929 |
+| Initial replica | 2.126 |
+| Preparing 3×3 windows | 78.240 |
+| Sampling shortcut inputs | 38.559 |
+| Residual additions and prefetch | 77.534 |
+| Controller exit | 0.393 |
+| Total | 239.696 |
+
+Even if every interval containing MVMUL took only its busiest worker's
+matrix issue time, holding the other intervals unchanged would give
+597.067 + 239.696 = 836.763 µs, or 19,121 images/s.
+That leaves 36.763 µs to overlap or remove in those other intervals
+even under perfect execution of the matrix intervals. Changing the
+sharding, instruction count or placement of barriers changes this bound.
+
+The timing profile may undercount some waits. It checks both operand
+ready times on MVMUL, while [ELWADD](https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/TensixCoprocessor/ELWADD.md)
+also needs both source banks. It also approximates some
+[scalar unit](https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/TensixCoprocessor/ScalarUnit.md)
+latencies as a single cycle. Neither limitation was adjusted for
+these comparisons. The result is a simulation at the assumed clock.

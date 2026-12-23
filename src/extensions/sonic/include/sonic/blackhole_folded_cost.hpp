@@ -36,14 +36,15 @@ struct Convolution {
       // Fit the dispatch and pack work left exposed by the paired
       // epilogue. Charge the grouped seed here. The scheduler removes
       // that term when its producer overlaps the seed transfer.
-      cost += 3700 * waves + (11 + 5 * partials + (planar ? 3 : 0)) * output;
-      if (multicast) cost += 4000 + 68 * round_up_div(replica_bytes, 4096 * 10);
+      cost += 4500 * waves + (8 + (planar ? 3 : 0)) * output + 13 * partials * output / 3;
+      if (multicast)
+        cost += 2070 + 68 * round_up_div(replica_bytes, 4096 * 10) + 920 + replica_bytes / 64;
       if (taps == 9) {
-        cost += 16 * source_chunks + (19 + 15 * stride * stride) * input;
-        if (bfp_reduction_step(3, channels, partial_tiles) == 32) cost += 2 * peak_mma / 5;
+        cost += 10 * source_chunks + (3 + 18 * stride * stride) * input;
+        if (bfp_reduction_step(3, stride, channels, partial_tiles) == 32) cost += 14 * peak_mma / 25;
       } else {
         if (shared_input) cost += 8 * input;
-        if (stride == 2) cost += 24 * source_chunks;
+        if (stride == 2) cost += 19 * source_chunks;
       }
       return cost;
     }
@@ -53,7 +54,7 @@ struct Convolution {
     if (taps == 9) {
       const Count panels = waves * round_up_div(strips / waves, 8) * (width / columns);
       cost += 31 * source_chunks + (89 + 21 * stride * stride) * input + 512 * panels;
-      if (bfp_reduction_step(3, channels, partial_tiles) == 16)
+      if (bfp_reduction_step(3, stride, channels, partial_tiles) == 16)
         cost -= std::min(cost - 2 * peak_mma, 4 * peak_mma / 5);
     } else {
       if (shared_input) cost += 26 * input;

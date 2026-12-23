@@ -25,36 +25,47 @@ inline void transfer(unsigned target, unsigned local, unsigned remote, unsigned 
 // Blackhole can hang on overlapping path reservations. Use
 // distinct static broadcast VCs (class 10, buddy bit 13). The grid has
 // one sender. Column senders have disjoint routes. Each sender drains
-// its packet before reusing the VC, so no link/VC has competing trees.
+// its transaction before reusing the VC, so no link/VC has competing trees.
 enum class Broadcast : unsigned { grid = 0, column = 1 };
 
-// Nonposted NoC0 multicast to a common L1 offset. There is one request
-// but one response per peer, so use the write-ack counter rather than
-// waiting for the transaction counter to return to zero. The ACK counter
-// spans all four initiators. BRISC is the sole writer and drains unicast
-// IDs 0 (DeviceIO/grid), 4/5 (stream), 6/7 (stem) before either call site.
-// Only prefetch reads (IDs 8..14) may overlap. ID 15 is multicast-only
-// since its outstanding counter wraps below zero after multiple ACKs.
-inline void broadcast(Broadcast vc, unsigned tile, unsigned targets, unsigned peers, unsigned base, unsigned bytes) {
-  auto* const noc = reinterpret_cast<volatile unsigned*>(0xffb20000);
+// Nonposted multicast to a common L1 offset. ID 15 is reserved for
+// multicast. Use WR_ACK_RECEIVED because each request can generate
+// several acknowledgments. The caller owns all writers on this NoC.
+template <bool Linked>
+inline unsigned broadcast_packets(volatile unsigned* noc, Broadcast vc, unsigned tile, unsigned targets,
+                                  unsigned peers, unsigned base, unsigned bytes) {
   asm volatile("fence iorw, iorw" ::: "memory");
   noc[2] = tile;
   noc[5] = targets;
   noc[6] = 15 << 10;
-  noc[7] = 0x80b2 | (static_cast<unsigned>(vc) << 13);
+  const unsigned command = 0x80b2 | (static_cast<unsigned>(vc) << 13);
+  if constexpr (!Linked) noc[7] = command;
   noc[11] = 0;  // No per-request exclusions beyond the firmware's router masks.
   unsigned expected = noc[0x204 / 4];
   for (unsigned offset = 0; offset < bytes; offset += max_transfer) {
     const auto left = bytes - offset;
+    // One linked transaction uses one static VC and an invariant
+    // rectangle. Issue the unlinked tail before doing anything else.
+    if constexpr (Linked) noc[7] = command | (left > max_transfer ? 1u << 6 : 0);
     noc[0] = base + offset;
     noc[3] = base + offset;
     noc[8] = left < max_transfer ? left : max_transfer;
     noc[16] = 1;
     while (noc[16]) {}
     expected += peers;
-    while (noc[0x204 / 4] != expected) {}
+    if constexpr (!Linked) {
+      while (noc[0x204 / 4] != expected) {}
+    }
   }
   noc[6] = 0;
+  return expected;
+}
+
+// NoC0 broadcast shares its ACK counter with all other NoC0 writes.
+// BRISC drains unicast before entry and waits here for each packet.
+inline void broadcast(Broadcast vc, unsigned tile, unsigned targets, unsigned peers, unsigned base, unsigned bytes) {
+  auto* const noc = reinterpret_cast<volatile unsigned*>(0xffb20000);
+  broadcast_packets<false>(noc, vc, tile, targets, peers, base, bytes);
 }
 
 }  // namespace sonic::blackhole::noc

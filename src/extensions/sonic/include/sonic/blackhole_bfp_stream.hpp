@@ -91,7 +91,7 @@ struct alignas(64) ConvStream {
     }
   };
   Signal issued, finished[4], expanded, ready, fetched[2], consumed, computed, packed, stored;
-  Signal sampled[4];
+  Signal sampled[4], captured;
   bool reuse_halo;
   struct {
     const float* lhs;
@@ -108,7 +108,7 @@ struct alignas(64) ConvStream {
   unsigned first, last, first_col, width;
   struct {
     grid::Grid* grid;
-    unsigned source, bytes, teams, group;
+    unsigned source, bytes, teams, group, copies, expected;
   } pending_filter;
   // Place the halo after the active pair of input banks. The spatial
   // expansion borrows bank zero until all three senders have drained.
@@ -127,7 +127,7 @@ struct alignas(64) ConvStream {
   }
 
   template <class Visit>
-  void blocks(const Visit& visit) {
+  [[gnu::always_inline]] void blocks(const Visit& visit) {
     unsigned block = 0;
     const auto& h = shape->window;
     unsigned columns = shape->block_columns;
@@ -229,6 +229,24 @@ struct alignas(64) ConvStream {
     });
   }
 
+  // An idle second reader can pack the low Dst half while the high
+  // half is being computed. With at most eight strips, even a two-reader
+  // projection finishes all of its input reads in the first bank.
+  bool split_bias() const {
+    return shape->kh == 1 && !shape->partial_tiles &&
+           (shape->readers() == 1 || shape->local_read() || last - first <= 8);
+  }
+  float* signed_buffer(unsigned nc) {
+    return nc == 256 ? inputs + bank_words - 2 * wide_words : partial;
+  }
+  void capture() {
+    blocks([&](unsigned b, unsigned, unsigned strips, unsigned, unsigned nc, unsigned) {
+      if (b) packed.wait(b);
+      bh_staged_capture(signed_buffer(nc), nc, strips);
+      captured.publish(b + 1);
+    });
+  }
+
   template <bool Math>
   void compute() {
     const auto& s = *shape;
@@ -236,10 +254,19 @@ struct alignas(64) ConvStream {
     if constexpr (!Math)
       if (s.spatial() && !reuse_halo) expand();
     unsigned slot = 0;
-    blocks([&](unsigned b, unsigned start, unsigned strips, unsigned col, unsigned nc, unsigned pitch) {
+    float* local_source = nullptr;
+    float* local_target = nullptr;
+    if constexpr (!Math) {
+      if (s.local_read() || s.target.teams) {
+        SramSpace space(*device);
+        if (s.local_read()) local_source = BfpShard(space, s.input).local(space, device->core_index);
+        if (s.target.teams) local_target = BfpShard(space, s.output).local(space, device->core_index);
+      }
+    }
+    blocks([&](unsigned b, unsigned start, unsigned strips, unsigned col, unsigned nc, unsigned pitch) __attribute__((always_inline)) {
       if constexpr (Math) {
         if (!b && !s.local_read()) fetched[0].wait(1);
-        const bool single = bfp_reduction_step(s.kh, s.channels, s.partial_tiles) == 16;
+        const bool single = bfp_reduction_step(s.kh, s.sh, s.channels, s.partial_tiles) == 16;
         if (single && s.partial_tiles) bh_partial_math_k16(tiles * taps, nc, strips, slice, s.partial_tiles, partial);
         else if (single) bh_bfp_reduce_math_k16(tiles * taps, nc, strips, slice);
         else if (s.partial_tiles) bh_partial_math(tiles * taps, nc, strips, slice, s.partial_tiles, partial);
@@ -250,9 +277,8 @@ struct alignas(64) ConvStream {
       } else {
         auto* lhs = inputs + (slot % 2) * s.bank();
         const auto* rhs = filter + (col * tiles * taps / 4) * 17;
-        if (s.local_read()) {
-          SramSpace space(*device);
-          lhs = BfpShard(space, s.input).local(space, device->core_index) + (start - first) * tiles * 36;
+        if (local_source) {
+          lhs = local_source + (start - first) * tiles * 36;
         } else if (!col) {
           for (unsigned lane = 0; lane < s.readers(); ++lane) {
             fetched[lane].wait(slot + 1);
@@ -265,58 +291,87 @@ struct alignas(64) ConvStream {
             lhs = inputs + (s.window.offset(start * 8) - s.window.offset(first * 8)) * 8;
             pitch = s.window.length(first * 8, (last - first) * 8);
           }
-          // The deepest 3x3 filter groups all nine taps for each
-          // 64-channel slice. No im2col copy or extra NoC pass.
-          const unsigned position = start * 8 % (s.ow * s.oh);
-          const void* bases[9];
-          for (unsigned i = 0; i < taps; ++i)
-            bases[i] = lhs + ((i / 3) * (s.w + 1) + i % 3) * 8;
-          if (slice < tiles)
-            bh_bf16_grouped_unpack(bases, rhs, tiles, nc, strips, pitch, s.w | (s.sh << 16), position);
-          else
-            bh_bf16_window_unpack(bases, rhs, tiles, nc, strips, pitch, s.w | (s.sh << 16), position);
+          if (s.window.reuse_rows() && strips == 7 && nc == 64) {
+            bh_bf16_row56_unpack(lhs, rhs, pitch);
+          } else {
+            // The deepest 3x3 filter groups all nine taps for each
+            // 64-channel slice. No im2col copy or extra NoC pass.
+            const unsigned position = start * 8 % (s.ow * s.oh);
+            const void* bases[9];
+            for (unsigned i = 0; i < taps; ++i)
+              bases[i] = lhs + ((i / 3) * (s.w + 1) + i % 3) * 8;
+            if (slice < tiles)
+              bh_bf16_grouped_unpack(bases, rhs, tiles, nc, strips, pitch, s.w | (s.sh << 16), position);
+            else
+              bh_bf16_window_unpack(bases, rhs, tiles, nc, strips, pitch, s.w | (s.sh << 16), position);
+          }
         } else if (s.planar) bh_bf16_dot_unpack(lhs, rhs, tiles, nc, strips, slice);
         else bh_bfp_dot_unpack(lhs, rhs, tiles, nc, strips, slice);
         if (col + nc == width) consumed.publish(++slot);
         computed.wait(b + 1);
         if (b >= 2 && !s.target.teams) stored.wait(b - 1);
         if (!b) BfpPort::wait(bias_id);
-        const float* bias = offsets + (col / nc) * ((nc + 16) / 4);
+        const float* bias = offsets;
+        if (col) bias += (col / nc) * ((nc + 16) / 4);
         if (s.partial_tiles) bh_partial_bias(sums[b % 2], bias, nc, s.relu, strips, partial);
         else {
           auto* dst = result(b, nc);
-          if (s.target.teams) {
-            SramSpace space(*device);
-            dst = BfpShard(space, s.output).local(space, device->core_index) +
-                  ((start - first) * s.target.panels + col / 16 * strips) * 36;
+          if (local_target) {
+            dst = local_target + ((start - first) * s.target.panels + col / 16 * strips) * 36;
           }
-          auto* tmp = nc == 256 ? inputs + bank_words - 2 * wide_words : partial;
-          bh_staged_bias(dst, bias, nc, s.relu, strips, tmp);
+          auto* tmp = signed_buffer(nc);
+          if (split_bias()) {
+            captured.wait(b + 1);
+            bh_staged_finish(dst, bias, nc, s.relu, strips, tmp);
+          } else bh_staged_bias(dst, bias, nc, s.relu, strips, tmp);
         }
         packed.publish(b + 1);
       }
     });
   }
 
-  // The current kernel never reads the next slot. BRISC starts the
-  // reads after releasing TRISC and NCRISC, then waits on tag 6 before
-  // the producer barrier. A group only fetches its disjoint seeds.
-  template <unsigned Group>
-  void prefetch(grid::Grid& grid, unsigned source, float* dst, unsigned bytes, unsigned teams) {
-    static_assert(Group == 1 || Group == 10);
+  // The spare filter slot remains disjoint from the running kernel.
+  // Compile every sender and receiver interval into a worker lookup.
+  template <unsigned Teams, unsigned Bytes>
+  void prefetch(grid::Grid& grid, unsigned source, float* dst) {
+    using Columns = FilterColumns<folded_workers>;
+    constexpr bool multicast = Columns::selected(Teams, Bytes);
+    constexpr unsigned group = multicast ? 1 : StreamLayout::replica_group(folded_workers, Teams, Bytes);
+    static_assert(group == 1 || group == 10);
+    static constexpr Columns columns(Teams);
     arriving = dst;
-    pending_filter = {&grid, source, bytes, teams, Group};
+    pending_filter = {&grid, source, Bytes, Teams, group, multicast ? unsigned(columns.copies[grid.index]) : 1u, 0};
   }
 
+  // BRISC starts the next read after releasing TRISC and NCRISC. Each
+  // sender owns its NoC1 command buffer until the linked packet tail.
   [[gnu::noinline]] void issue_prefetch(DeviceIO& io) {
     auto& p = pending_filter;
     if (!p.bytes) return;
-    auto* noc = filter_port();
-    noc[6] = 6u << 10;
-    if (p.group == 1) replicate_filter<1, true>(io, *p.grid, p.source, arriving, p.bytes, p.teams);
-    else replicate_filter<10, true>(io, *p.grid, p.source, arriving, p.bytes, p.teams);
-    noc[6] = 0;
+    const unsigned bytes = p.bytes;
     p.bytes = 0;
+    if (!p.copies) return;
+    auto* regs = filter_port();
+    regs[6] = 6u << 10;
+    if (p.group == 1) replicate_filter<1, true>(io, *p.grid, p.source, arriving, bytes, p.teams);
+    else replicate_filter<10, true>(io, *p.grid, p.source, arriving, bytes, p.teams);
+    regs[6] = 0;
+    if (p.copies == 1) return;
+    finish_filter(6);
+    const unsigned index = p.grid->index;
+    const unsigned local = grid::tile(index);
+    const unsigned targets = (local << 12) | grid::tile(index + 1 - p.copies);
+    p.expected = noc::broadcast_packets<true>(regs, noc::Broadcast::column, local, targets, p.copies - 1,
+                                               reinterpret_cast<__UINTPTR_TYPE__>(arriving), bytes);
+  }
+
+  // Only these broadcasts write over NoC1. Wait for one ACK per peer
+  // per packet before the grid barrier, never the multicast tag itself.
+  void finish_prefetch() const {
+    if (pending_filter.copies > 1) {
+      while (filter_port()[0x204 / 4] != pending_filter.expected) {}
+      asm volatile("" ::: "memory");
+    } else if (pending_filter.copies) finish_filter(6);
   }
 
   // Collect the pieces of a single-team filter from the other nine
@@ -364,6 +419,7 @@ struct alignas(64) ConvStream {
       if (role == 1 && shape->spatial() && !reuse_halo) gather(2);
       if (role == 1) compute<true>();
       if (role >= 2) gather(3 - role);
+      if (role == 2 && split_bias()) capture();
       finished[role].publish(epoch);
     }
   }
@@ -405,6 +461,7 @@ struct alignas(64) ConvStream {
     consumed.value = 0;
     computed.value = 0;
     packed.value = 0;
+    captured.value = 0;
     stored.value = 0;
     unsigned stride = job.block_columns + 16;
     SramSpace space(io);

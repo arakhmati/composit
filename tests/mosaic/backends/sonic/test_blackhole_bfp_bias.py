@@ -37,7 +37,8 @@ def _panels(x):
         for columns, strips, relu in [(48, 3, False), (64, 1, True), (80, 5, True), (128, 8, True)]
         for partial in ("dst", "bfp8", "bf16")
     ]
-    + [(256, 5, True, "bfp8"), (256, 8, False, "bfp8")],
+    + [(256, 5, True, "bfp8"), (256, 8, False, "bfp8")]
+    + [(64, 1, True, "split"), (128, 7, False, "split"), (256, 8, True, "split")],
 )
 def test_bfp_bias_and_pack(tmp_path, columns, strips, relu, partial):
     from mosaic.backends.sonic import blackhole_compiler, ttsim
@@ -77,7 +78,7 @@ def test_bfp_bias_and_pack(tmp_path, columns, strips, relu, partial):
         bias[0] = 32
     sums = x @ weights[:, 0, 0].T
     y = sums + bias
-    if partial == "bfp8":
+    if partial in ("bfp8", "split"):
         y[:, 1:16] = 1.5
     y[:, 33:48] = 132 / 128
     y[:, 16:32] = 1 + 1 / 128
@@ -85,7 +86,7 @@ def test_bfp_bias_and_pack(tmp_path, columns, strips, relu, partial):
         y = np.maximum(y, 0)
     guard = bytes([0xA5]) * 64
     expected = guard + _panels(y) + guard
-    if partial == "bfp8":
+    if partial in ("bfp8", "split"):
         # A single exponent prefix spans both halves of Dst. The signed
         # temporary ends on a 16-byte boundary even for odd chunk counts.
         panels = sums.reshape(len(sums), -1, 16).transpose(1, 0, 2)
@@ -124,13 +125,19 @@ extern "C" [[noreturn]] void bh_worker(unsigned role) {
     bh_bfp_dot_unpack(lhs, rhs, 2, COLUMNS, STRIPS, TILES);
     while (!finished[1]) harts::pause();
     harts::fence();
-    if constexpr (BFP8_PARTIAL) bh_staged_bias(output, bias, COLUMNS, RELU, STRIPS, partial);
+    if constexpr (SPLIT_BIAS) {
+      while (!finished[2]) harts::pause();
+      harts::fence();
+      bh_staged_finish(output, bias, COLUMNS, RELU, STRIPS, partial);
+    } else if constexpr (BFP8_PARTIAL) bh_staged_bias(output, bias, COLUMNS, RELU, STRIPS, partial);
     else if constexpr (BF16_PARTIAL) bh_partial_bias(output, bias, COLUMNS, RELU, STRIPS, partial);
     else bh_bias_bfp8(output, bias, COLUMNS, RELU, STRIPS);
   } else if (role == 1) {
     if constexpr (BF16_PARTIAL) bh_partial_math(2, COLUMNS, STRIPS, 1, 1, partial);
     else if constexpr (COLUMNS == 256) bh_bfp_reduce_math_k16(2, COLUMNS, STRIPS, TILES);
     else bh_bfp_reduce_math(2, COLUMNS, STRIPS, TILES);
+  } else if (role == 2 && SPLIT_BIAS) {
+    bh_staged_capture(partial, COLUMNS, STRIPS);
   }
   harts::fence();
   finished[role] = 1;
@@ -178,6 +185,7 @@ extern "C" void block() {
             f"BIAS_BYTES={len(packed_bias)}",
             f"STRIPS={strips}",
             f"RELU={int(relu)}",
+            f"SPLIT_BIAS={int(partial == 'split')}",
             f"BFP8_PARTIAL={int(partial == 'bfp8')}",
             f"BF16_PARTIAL={int(partial == 'bf16')}",
             f"RESULT_BYTES={len(expected)}",

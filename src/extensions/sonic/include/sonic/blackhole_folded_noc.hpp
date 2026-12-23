@@ -17,13 +17,23 @@ inline constexpr unsigned chunk = 144;  // 8x16 BFP8_B, with exponent prefix.
 struct Bytes {
   Count dram{}, filters{}, biases{}, activations{}, assembly{}, gathers{}, outputs{}, sync{};
 
-  Count noc1{};
+  Count noc1{}, multicast{}, copies_saved{};
 
   // All stream replicas use NoC1 except a direct residual prefetch.
   // Even-numbered workers use NoC0 for those independent reads.
   constexpr void replica(Count bytes, Count on_noc0 = 0) {
     filters += bytes;
     noc1 += bytes - on_noc0;
+  }
+
+  // Count one leading SRAM read and one injected multicast per
+  // non-singleton interval, and one delivered copy per worker.
+  constexpr void broadcast_filter(unsigned teams, Count bytes) {
+    const FilterColumns<folded_workers> columns(teams);
+    replica(folded_workers * bytes);
+    const auto peers = folded_workers - columns.senders;
+    multicast += peers * bytes;
+    copies_saved += (peers - columns.broadcasts) * bytes;
   }
 
   constexpr Count total() const {
@@ -40,11 +50,15 @@ struct Bytes {
     outputs += copies * b.outputs;
     sync += copies * b.sync;
     noc1 += copies * b.noc1;
+    multicast += copies * b.multicast;
+    copies_saved += copies * b.copies_saved;
   }
 
   void report(std::ostream& out) const {
     out << ",\"warm_noc_bytes\":" << total()
         << ",\"warm_noc0_bytes\":" << total() - noc1 << ",\"warm_noc1_bytes\":" << noc1
+        << ",\"warm_noc1_injected_bytes\":" << noc1 - copies_saved
+        << ",\"warm_noc1_multicast_bytes\":" << multicast
         << ",\"warm_noc\":{\"dram\":" << dram << ",\"filters\":" << filters
         << ",\"biases\":" << biases << ",\"activations\":" << activations
         << ",\"assembly\":" << assembly << ",\"gathers\":" << gathers
@@ -196,6 +210,9 @@ consteval auto count(const Plan& p, const Estimate* ops) {
       const auto group = StreamLayout::replica_group(a.workers, a.channel_teams, a.replica_bytes);
       if (filters.op[i].direct) {
         pass[previous].replica(replicas, Count((a.workers + 1) / 2) * a.replica_bytes);
+      } else if (filters.op[i].prefetched &&
+                 FilterColumns<folded_workers>::selected(a.channel_teams, a.replica_bytes)) {
+        pass[previous].broadcast_filter(a.channel_teams, a.replica_bytes);
       } else if (filters.op[i].prefetched) {
         pass[previous].replica(replicas / group);
         b.replica(replicas - replicas / group);

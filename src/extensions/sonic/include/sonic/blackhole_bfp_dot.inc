@@ -495,6 +495,61 @@ bh_bf16_spatial_unpack:
 2:
 .endm
 
+# One contiguous 56-pixel row per 16-channel face. The four
+# faces of each tap use the same strides and form one REPLAY.
+.global bh_bf16_row56_unpack
+.type bh_bf16_row56_unpack, @function
+bh_bf16_row56_unpack:
+    li t0, 0xffef0000
+    li t1, 0xffe00000
+    bh_cfg 57, 256
+    bh_cfg 86, 0x01000100
+    bh_cfg 64, 0x00100016
+    bh_cfg 65, 0x00040004
+    bh_cfg 72, 6
+    slli a2, a2, 20         # L1 Y advances one full panel
+    ori a2, a2, 0x15
+    sw a2, 448(t0)
+    bh_cfg 120, 5
+    .ttinsn (0x5e400000 | (895 << 10))
+    srli a0, a0, 4
+    srli a1, a1, 4
+    addi a0, a0, -1
+    addi a1, a1, -1
+    sw a0, 0(t1)
+    sw a1, 8(t1)
+    li t3, 2                # One 16-channel BF16 pixel
+    sw t3, 4(t1)
+    li t3, 272              # 16 BFP8_B weight tiles per tap
+    sw t3, 12(t1)
+    li t3, 110              # Next row, two pixels back
+    sw t3, 16(t1)
+    bh_record_begin
+    .ttinsn 0x04000191      # Four 6-word faces and a Y reset
+    .rept 4
+        .ttinsn 0x428200c1
+        .rept 3
+            .ttinsn 0x42088081
+        .endr
+        .ttinsn 0x420200c1
+        .ttinsn 0x54600005
+    .endr
+    bh_reset_unpack_y
+    bh_record_end
+    .rept 3
+        .irp step, 1, 1, 4
+            .ttinsn 0xa2400001
+            .ttinsn 0xb000007c
+            .ttinsn 0xb002004c
+            .ttinsn (0x58000000 | (\step << 6))
+            .ttinsn 0x580020c2
+            .ttinsn 0x04000190
+        .endr
+    .endr
+    bh_wait 6, 1
+    j .Lbf16_end
+.size bh_bf16_row56_unpack, .-bh_bf16_row56_unpack
+
 # Negative tile count selects groups of four K tiles. Each group spans
 # all nine taps. Both entry points use the same window and MOP schedules.
 .global bh_bf16_grouped_unpack
@@ -540,10 +595,13 @@ bh_bf16_window_unpack:
     beq a6, t3, 1f
     li t3, 56
     beq a6, t3, 1f
-    li t4, 14
-    beq a6, t4, 1f
     li t4, 28
+    beq a6, t4, 1f
+    li t4, 14
     bne a6, t4, .Lwin_regular
+    # A 14x14 image lasts 3.5 blocks. In every second image
+    # the first full block begins two rows in, at pixel 28.
+    li t3, 28
 1:  remu t4, a7, t3
     bnez t4, .Lwin_regular
     # Command slots not used by the aligned rows keep their NOPs.

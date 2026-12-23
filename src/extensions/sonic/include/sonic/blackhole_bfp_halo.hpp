@@ -97,29 +97,43 @@ struct BfpHalo {
     port.drain();
   }
 
-  // Each hart copies disjoint 8x16 chunks. Each selected pixel keeps
-  // its exponent and 16 mantissas unchanged, including across row seams.
-  void compact(const float* bank, float* local, unsigned index, unsigned lane) const {
+  // Each hart copies disjoint 8x16 chunks. A group of N selected
+  // pixels lies in the same input chunk because 2*N divides both
+  // the input width and the eight-pixel chunk. Step over skipped
+  // rows between groups, keeping each exponent with its mantissas.
+  template <unsigned N>
+  void compact_groups(const float* bank, float* local, unsigned index, unsigned lane) const {
     const unsigned first = index * shard, last = end(index), base = source_begin(index) * 8;
     for (unsigned i = first + lane; i < last; i += 5) {
       const unsigned row = i * 8 / height;
       unsigned x = i * 8 - row * height;
       unsigned pixel = i * 16 + row * w - base;
       auto* dst = local + (i - first) * chunk_words;
-      for (unsigned j = 0; j < 8; ++j) {
+      for (unsigned start = 0; start < 8; start += N) {
         const auto* src = bank + pixel / 8 * chunk_words;
         const unsigned pos = pixel % 8;
-        reinterpret_cast<unsigned char*>(dst)[j] = reinterpret_cast<const unsigned char*>(src)[pos];
 #pragma GCC unroll 4
-        for (unsigned c = 0; c < 4; ++c)
-          dst[4 + j * 4 + c] = src[4 + pos * 4 + c];
-        pixel += 2;
-        if (++x == height) {
+        for (unsigned j = 0; j < N; ++j) {
+          const unsigned at = pos + 2 * j;
+          reinterpret_cast<unsigned char*>(dst)[start + j] = reinterpret_cast<const unsigned char*>(src)[at];
+#pragma GCC unroll 4
+          for (unsigned c = 0; c < 4; ++c)
+            dst[4 + (start + j) * 4 + c] = src[4 + at * 4 + c];
+        }
+        pixel += 2 * N;
+        x += N;
+        if (x == height) {
           x = 0;
           pixel += w;
         }
       }
     }
+  }
+
+  void compact(const float* bank, float* local, unsigned index, unsigned lane) const {
+    if (w % 8 == 0) compact_groups<4>(bank, local, index, lane);
+    else if (w % 4 == 0) compact_groups<2>(bank, local, index, lane);
+    else compact_groups<1>(bank, local, index, lane);
   }
 
   // Expand and scatter complementary halves of the source in parallel.

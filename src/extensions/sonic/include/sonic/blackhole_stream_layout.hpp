@@ -15,6 +15,33 @@ struct ChannelTeam {
         end(boundary(id + 1, workers, teams)) {}
 };
 
+// A single translated column contains ten consecutive workers. Split
+// it at channel-team boundaries so no filter crosses into another team.
+// NoC1 moves toward decreasing logical Y. Only the last (highest Y)
+// worker in each interval reads the original filter and broadcasts.
+template <unsigned Workers>
+struct FilterColumns {
+  unsigned char copies[Workers]{};
+  unsigned senders{}, broadcasts{};
+  constexpr explicit FilterColumns(unsigned teams) {
+    for (unsigned i = 0; i < Workers;) {
+      const ChannelTeam team(i, Workers, teams);
+      const unsigned stop = i / 10 * 10 + 10;
+      const unsigned end = team.end < stop ? team.end : stop;
+      copies[end - 1] = end - i;
+      ++senders;
+      broadcasts += end > i + 1;
+      i = end;
+    }
+  }
+
+  // A single wide filter concentrates all column senders on the same
+  // SRAM owners. Keep independent, disjoint seeds on that schedule.
+  static constexpr bool selected(unsigned teams, unsigned bytes) {
+    return teams > 1 || bytes < 64 * 1024;
+  }
+};
+
 // Host and device share the bank geometry. A read may cross one 4 KiB
 // page per segment. Never wrap an eight-bit outstanding request count.
 struct StreamLayout {

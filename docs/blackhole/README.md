@@ -315,10 +315,10 @@ their existing schedules.
   15 pixels per input row and emits seven BF16 pixels per strip.
 * The matrix unit accumulates into BF16 Dst. The 1×1 kernels run both
   HiFi2 phases on each 16-channel face before advancing. The 3×3 kernels at
-  128 and 256 input channels use the same order. The narrowest and
-  deepest 3×3 kernels visit two faces per phase. Of the 53 convolutions,
-  30 pack the signed result as BFP8_B before bias and 23 accumulate
-  BF16 partials in L1.
+  128 and 256 input channels and the stride-one 512-channel filters
+  use the same order. Other 3×3 kernels visit two faces per phase.
+  Of the 53 convolutions, 30 pack the signed result as BFP8_B before bias
+  and 23 accumulate BF16 partials in L1.
   The first 56×56 spatial convolution and the later ones at that same
   resolution differ here. The deepest spatial filters consume all nine
   taps for each 64-channel group.
@@ -343,9 +343,17 @@ their existing schedules.
   least one and doing so preserves the peak load. In the 28×28 projection
   from 512 to 256 channels, half stripes reduce the busiest worker's
   share from 32 to 28 eight-pixel strips.
+* For 1×1 projections that round the signed sum before bias, an idle
+  TRISC2 can capture each half of Dst as soon as TRISC1 publishes it.
+  This also works when the second reader can submit the entire input
+  in one bank. TRISC0 waits for both math and capture, sets its own
+  pack address modes and adds bias. It releases the signed buffer after
+  the final pack. Other projections keep the original serial epilogue.
 * Residuals use local BFP8_B shards. The 3×3 kernels use REPLAY to expand
   one half of a BF16 input bank at a time. Neighboring workers start at
-  opposite ends. As soon as TRISC0 finishes expanding a half, NCRISC,
+  opposite ends. Each pair of chunks shares a pack barrier. The loop
+  reuses Dst rows after at most 32 chunks, with a separate first chunk
+  for an odd count. As soon as TRISC0 finishes expanding a half, NCRISC,
   TRISC2 and TRISC1 send disjoint stripes to their padded row owners.
   BRISC fills the padding while these writes are in flight. A single
   grid barrier protects both the halo reads and input-bank reuse.
@@ -354,11 +362,14 @@ their existing schedules.
   uses single-pixel reads until a four-row SrcB burst is aligned, then
   reads the rest of that row in one instruction. At 56×56 each worker
   keeps overlapping rows and appends only the new part of each window.
+  One replay per tap supplies all four channel panels. At 14×14 the
+  row burst also handles blocks starting 28 pixels into the image.
   The largest halo borrows 24 KiB from each 144 KiB input bank.
 * Four readers gather the stride-two shortcut input using NoC0 IDs
   11–14. ID 15 stays reserved for grid multicast. At 56×56 and 28×28
   they skip packed chunks entirely inside a discarded row. All five
-  RISC-V cores then compact disjoint chunks. This preserves each
+  RISC-V cores then compact disjoint chunks. They select four, two or
+  one pixel at a time for widths 56, 28 and 14. This preserves each
   selected pixel’s exponent and mantissas and leaves the main branch
   input intact.
 * Filter prefetches use a second
@@ -371,6 +382,17 @@ their existing schedules.
   a local residual, direct filter reads use both NoCs, alternating by
   worker index. Both use translated worker coordinates as described in
   the [Blackhole ISA](https://github.com/tenstorrent/tt-isa-documentation/blob/main/BlackholeA0/NoC/Coordinates.md#coordinate-translation).
+* Most filter prefetches use a NoC1 multicast for each intersection of
+  a column and a channel team. The compiler selects the sender at the
+  highest logical Y. It waits for the filter read to finish, then
+  sends one linked transaction over a fixed rectangle. Each sender
+  waits for the nonposted write acknowledgments before the producer
+  barrier. NoC1 ID 15 is reserved for those multicasts. Single-team
+  filters of at least 64 KiB keep the distributed seed reads. In an
+  eight-image pass of a larger batch, some workers may have no first
+  unpack. Those workers drain peer reads explicitly before the barrier.
+  The single-chip runtime assumes a quiescent NoC with reset command
+  tags, translated coordinates and the default disabled request FIFOs.
 * The 7×7 average uses LoFi with BF16 coefficients. The classifier uses
   HiFi2 with BF16 weights, bias and partials. The mean tiles occupy
   stripes in the workers’ existing transfer buffers. Each of 63 workers
@@ -433,12 +455,14 @@ check. Use the full ImageNet validation split for an accuracy claim.
 
 On all 32 TTNN demo validation images (IDs 40000–40031, in ascending
 order), Sonic and TTNN v0.84.0 both got the same 27 top-1 and 32 top-5
-labels right. Mean per-image correlation with FP32 was 0.993735 for
+labels right. Mean per-image correlation with FP32 was 0.993734 for
 Sonic and 0.993692 for TTNN. This used the torchvision ImageNet-1K V1
 checkpoint `resnet50-0676ba61.pth`, two batches of 16 and the same
 normalized images. The earlier paired reduction at `ee3b6c3` reproduced
 all 32,000 TTNN logits bit for bit on this x86 host. The current schedule
-changes BF16 rounding order and reproduced 12,310 exactly.
+changes BF16 rounding order and reproduced 12,292 exactly. The same
+32 images informed the choice of reduction order. These results are
+a regression check. Accuracy on a held-out dataset remains unverified.
 
 The pipeline profile uses the same one-chip, 120-worker configuration
 at an illustrative 1 GHz. These are simulated warm forwards. TTNN keeps
@@ -450,13 +474,17 @@ weights in SRAM and transfers the input and output through DRAM.
 | TTNN v0.84.0, HiFi2 | 2,035,383 | 7,861 | 2,103,156,664 |
 | Sonic at `16044f6` | 1,859,096 | 8,606 | 1,445,302,184 |
 | Sonic with direct residual storage | 1,529,024 | 10,464 | 1,265,032,536 |
+| Sonic with shorter row replays | 1,508,651 | 10,606 | 1,265,032,536 |
+| Sonic with overlapped packing and new spatial order | 1,477,814 | 10,827 | 1,265,032,536 |
+| Sonic with inlined block dispatch | 1,455,443 | 10,993 | 1,265,032,536 |
+| Sonic with column multicast | 1,437,865 | 11,128 | 1,265,032,536 |
 
-The warm batch took 1,529.024 µs at the assumed 1 GHz. At this
-clock 20,000 images/s requires 800 µs, leaving a gap of 729.024 µs.
-The 36 pointwise convolutions took 758.542 µs and the 16 spatial
-convolutions took 556.938 µs. Both batches reproduced the previous
-Sonic logits byte for byte. The compiler reserved 1,525,952 bytes per
-worker, leaving 46,912 bytes. Preparation loaded
+The warm batch took 1,437.865 µs at the assumed 1 GHz. At this
+clock 20,000 images/s requires 800 µs, leaving a gap of 637.865 µs.
+The 36 pointwise convolutions took 713.435 µs and the 16 spatial
+convolutions took 511.374 µs. Both batches took the same time.
+The compiler reserved 1,533,568 bytes per worker, leaving 39,296 bytes.
+Preparation loaded
 29,089,472 persistent bytes before timing. The warm forward
 read 4,816,896 bytes from DRAM and wrote 32,000 bytes.
 The [NoC reconciliation](calibration.md#reproducing-the-reconciliation)

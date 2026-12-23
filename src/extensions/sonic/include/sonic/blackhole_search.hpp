@@ -612,7 +612,13 @@ struct Search {
         const auto& image = plan.kernel(i);
         const auto partial = bfp_partial_tiles(plan, i);
         const auto group = StreamLayout::replica_group(a.workers, a.channel_teams, a.replica_bytes);
-        const auto tags = !filters.op[i].prefetched ? "[]" : group > 1 ? "[6,12]" : "[6]";
+        const bool multicast = filters.op[i].prefetched &&
+            FilterColumns<folded_workers>::selected(a.channel_teams, a.replica_bytes);
+        const auto tags = !filters.op[i].prefetched ? "[]" : !multicast && group > 1 ? "[6,12]" : "[6]";
+        if (multicast) {
+          const FilterColumns<folded_workers> columns(a.channel_teams);
+          out << ",\"filter_multicast_senders\":" << columns.broadcasts << ",\"filter_multicast_tag\":15";
+        }
         const auto& deliveries = traffic.operations[i];
         const auto readers = image.kh == 1 && !deliveries.activations ? 0 : bfp_readers(image.kh, plan.width(a.args[0]));
         const unsigned width = plan.width(i) / a.channel_teams;
@@ -622,7 +628,7 @@ struct Search {
                    image.kh, image.sh, plan.width(a.args[0]), width, a.channel_teams)
             << ",\"filter_nocs\":" << (filters.op[i].direct ? "[0,1]" : "[1]")
             << ",\"activation_readers\":" << readers
-            << ",\"reduction_step\":" << bfp_reduction_step(image.kh, plan.width(a.args[0]), partial)
+            << ",\"reduction_step\":" << bfp_reduction_step(image.kh, image.sh, plan.width(a.args[0]), partial)
             << ",\"noc_transaction_ids\":{\"activation\":" << (readers == 2 ? "[1,3,7,9]" : readers ? "[1,3]" : "[]")
             << ",\"filter\":" << tags
             << ",\"bias\":[10],\"output\":" << (deliveries.outputs ? "[4,5]" : "[]")
@@ -672,7 +678,12 @@ struct Search {
       }
       if (a.replica_bytes) {
         out << ",\"filter_replica_bytes\":" << a.replica_bytes;
-        out << ",\"filter_replica_group\":" << StreamLayout::replica_group(a.workers, a.channel_teams, a.replica_bytes);
+        auto group = StreamLayout::replica_group(a.workers, a.channel_teams, a.replica_bytes);
+#ifdef SONIC_BFP8_FOLDED
+        if (filters.op[i].prefetched && FilterColumns<folded_workers>::selected(a.channel_teams, a.replica_bytes))
+          group = 1;
+#endif
+        out << ",\"filter_replica_group\":" << group;
       }
       if (a.sfpu) out << ",\"sfpu\":true";
       if (a.local_residual) {

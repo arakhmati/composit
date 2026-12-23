@@ -131,6 +131,8 @@ def test_folded_resnet50(tmp_path):
         "forward_noc_bytes",
         "warm_noc0_bytes",
         "warm_noc1_bytes",
+        "warm_noc1_injected_bytes",
+        "warm_noc1_multicast_bytes",
     ):
         assert perf[key] == sum(o[key] for o in ops)
     for key, count in perf["warm_noc"].items():
@@ -139,6 +141,8 @@ def test_folded_resnet50(tmp_path):
     # Independent counts from the two NoC fabrics on this schedule.
     # These include the final release to the other 119 workers.
     assert (perf["warm_noc0_bytes"], perf["warm_noc1_bytes"]) == (726_080_856, 538_951_680)
+    assert perf["warm_noc1_injected_bytes"] == 260_702_208
+    assert perf["warm_noc1_multicast_bytes"] == 320_864_256
     assert perf["warm_noc"]["sync"] == 95 * 2 * 119 * 4
     assert perf["warm_noc"]["dram"] == 16 * (3 * 224 * 224 + 1000) * 2
     assert ops[-3]["warm_noc_bytes"] == (49 + 1) * 256 * 144 + 952
@@ -149,7 +153,9 @@ def test_folded_resnet50(tmp_path):
     assert all(o["accumulator_format"] == "bf16" and o["fidelity_phases"] == 2 for o in convs)
     assert Counter(o["partial_format"] for o in convs) == {"bf16": 23, "bfp8_b": 30}
     assert Counter(o["input_format"] for o in convs) == {"bf16": 3, "bfp8_b": 50}
-    assert Counter(o["reduction_step"] for o in convs[1:]) == {16: 46, 32: 6}
+    assert Counter(o["reduction_step"] for o in convs[1:]) == {16: 48, 32: 4}
+    deep = [o for o in convs[1:] if o["filter_replica_bytes"] == 9 * 512 * 64 // 16 * 17]
+    assert [o["reduction_step"] for o in deep] == [32, 16, 16]
     assert Counter(o["spatial_waves"] for o in convs[1:]) == {1: 50, 2: 2}
     # In the 14x14 stage each contraction reads one 128-column filter
     # per team. Each expansion shares inputs between two such blocks.
@@ -175,11 +181,15 @@ def test_folded_resnet50(tmp_path):
             assert producer["warm_noc1_bytes"] * divisor == producer["warm_noc"]["filters"]
     assert Counter(tuple(op["noc_transaction_ids"]["filter"]) for op in convs[1:]) == {
         (): 11,
-        (6,): 25,
-        (6, 12): 16,
+        (6,): 34,
+        (6, 12): 7,
     }
+    sends = [op["filter_multicast_senders"] for op in convs[1:] if "filter_multicast_senders" in op]
+    assert Counter(sends) == {12: 28, 16: 3, 24: 3}
     for op in convs[1:]:
         ids = op["noc_transaction_ids"]
+        if "filter_multicast_senders" in op:
+            assert op["filter_multicast_tag"] == 15 and ids["filter"] == [6]
         if 12 in ids["filter"]:
             assert op["filter_replica_group"] == 10 and op["index"] in prefetches
         if op["reduction_step"] == 32:

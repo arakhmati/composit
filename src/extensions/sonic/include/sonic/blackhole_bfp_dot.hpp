@@ -35,6 +35,11 @@ extern "C" void bh_bf16_spatial_unpack(const void* const* lhs, const void* rhs, 
                                        unsigned columns, unsigned strips, unsigned slice_tiles,
                                        unsigned panel_pixels, unsigned step);
 
+// At width 56 one complete row fits into SrcB. Both operands
+// have 64 channels. Consecutive pixel starts are 16 BF16 values
+// apart in each of four channel panels, padded to a pitch of 57.
+extern "C" void bh_bf16_row56_unpack(const void* lhs, const void* rhs, unsigned panel_pixels);
+
 // Nine overlapping taps backed by one BF16 window. Each base points
 // to its first pixel. Consecutive 16-channel panels are panel_pixels
 // vectors apart. Rows have one trailing zero and images are separated

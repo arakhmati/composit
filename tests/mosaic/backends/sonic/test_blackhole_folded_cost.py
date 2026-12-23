@@ -16,6 +16,34 @@ def test_folded_cost():
 using namespace sonic::blackhole;
 using namespace sonic::blackhole::folded_cost;
 
+// All NoC1 column broadcasts run from the highest logical Y down to
+// the first worker in the same team, with no overlapping intervals.
+static_assert([] consteval {
+    for (const unsigned teams : {1u, 2u, 4u, 8u, 16u}) {
+        const FilterColumns<120> layout(teams);
+        unsigned first = 0;
+        for (unsigned worker = 0; worker < 120; ++worker) {
+            if (!layout.copies[worker]) continue;
+            if (worker + 1 - first != layout.copies[worker]) return false;
+            if (worker / 10 != first / 10 || worker * teams / 120 != first * teams / 120) return false;
+            first = worker + 1;
+        }
+        if (first != 120) return false;
+    }
+    return true;
+}());
+// The final eight workers of an eight-image 28x28 pass are idle.
+static_assert(folded_peer_blocks(8, 8 * 28 * 28, 3, 1, 128, 128) == 112);
+static_assert(folded_peer_blocks(16, 16 * 28 * 28, 3, 1, 128, 128) == 224);
+static_assert(!FilterColumns<120>::selected(1, 69632));
+static_assert(FilterColumns<120>::selected(4, 69632));
+static_assert([] consteval {
+    folded_noc::Bytes bytes;
+    bytes.broadcast_filter(8, 313344);
+    return bytes.noc1 == 120 * 313344 && bytes.multicast == 104 * 313344 &&
+           bytes.noc1 - bytes.copies_saved == 32 * 313344;
+}());
+
 // Exercise the producer/consumer handoff independently of a model.
 struct Filters {
     static constexpr int size = 8;

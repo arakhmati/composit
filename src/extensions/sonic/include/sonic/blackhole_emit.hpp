@@ -694,9 +694,18 @@ class Emitter {
         if (subset) code << "if(index<" << actions[i].workers << "){\n";
 #ifdef SONIC_BFP8_FOLDED
         if (filters.op[i].prefetched) {
-          if (StreamLayout::replica_group(actions[i].workers, actions[i].channel_teams, actions[i].replica_bytes) > 1)
+          const auto& action = actions[i];
+          if (!FilterColumns<folded_workers>::selected(action.channel_teams, action.replica_bytes) &&
+              StreamLayout::replica_group(action.workers, action.channel_teams, action.replica_bytes) > 1) {
             code << "work.stream.share_filter(io,state.grid," << address(actions[i].args[1]) << ","
                  << actions[i].replica_bytes << ");\n";
+            const auto& kernel = Plan.kernel(i);
+            const auto blocks = folded_peer_blocks(tiles_per_pass * kernel.dim(0),
+                tiles_per_pass * Plan.volumes[i] / Plan.width(i), kernel.kh, kernel.sh,
+                Plan.width(action.args[0]), Plan.width(i));
+            if (blocks < action.workers)
+              code << "if(index>=" << blocks << ") finish_filter(12);\n";
+          }
           code << "io.local_rhs=work.stream.arriving;\n";
         } else
 #endif
@@ -715,17 +724,15 @@ class Emitter {
         if (const int j = filters.op[i].next; j >= 0) {
           const auto& next = actions[j];
           const auto bytes = next.replica_bytes;
-          const auto group = StreamLayout::replica_group(next.workers, next.channel_teams, bytes);
-          code << "work.stream.prefetch<" << group << ">(state.grid," << address(next.args[1]) << ","
-               << replica_target(j)
-               << "," << bytes << "," << next.channel_teams << ");\n";
+          code << "work.stream.prefetch<" << next.channel_teams << "," << bytes << ">(state.grid,"
+               << address(next.args[1]) << "," << replica_target(j) << ");\n";
         }
 #endif
         // The paired stem already wrote this pool result. Keep the
         // scheduler's preload and barrier for the consumer.
         if (!i || !RgbStem::pooled(Plan, i - 1)) command(i);
 #ifdef SONIC_BFP8_FOLDED
-        if (filters.op[i].next >= 0) code << "finish_filter(6);\n";
+        if (filters.op[i].next >= 0) code << "work.stream.finish_prefetch();\n";
         if (actions[i].replica_for >= 0) code << "finish_filter(0, index & 1);\n";
 #else
         if (actions[i].replica_for >= 0) code << "finish_filter();\n";

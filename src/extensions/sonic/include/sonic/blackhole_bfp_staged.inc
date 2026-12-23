@@ -4,7 +4,27 @@
 .option norvc
 
 # a0 = output, a1 = bias, a2 = channels, a3 = ReLU, a4 = strips,
-# a5 = partial. Only the staged path consumes Dst semaphores.
+# a5 = partial. Only the signed capture consumes Dst semaphores.
+# On projections with a free TRISC2, capture and bias run on different
+# threads. A negative a3 stops after capture. Otherwise a6 selects
+# signed capture plus bias (0), BF16 bias (1), or signed bias (2).
+.global bh_staged_capture
+.type bh_staged_capture, @function
+bh_staged_capture:
+    mv a5, a0
+    mv a4, a2
+    mv a2, a1
+    li a3, -1
+    j bh_staged_bias
+.size bh_staged_capture, .-bh_staged_capture
+
+.global bh_staged_finish
+.type bh_staged_finish, @function
+bh_staged_finish:
+    li a6, 2
+    j .Lstaged_setup
+.size bh_staged_finish, .-bh_staged_finish
+
 .global bh_partial_bias
 .type bh_partial_bias, @function
 bh_partial_bias:
@@ -33,8 +53,12 @@ bh_staged_bias:
     li t0, 0xffef0000
     li t1, 0xffe00000
     li t2, 0xffb80000
+    # During capture, TRISC1 owns the shared math format until
+    # both halves have been published. Pack address modes are local
+    # to each issuing thread, so the second thread sets them again.
+    bltz a3, 1f
     bh_cfg 1, 0x0acc0000
-    bh_cfg 12, 0x00100000
+1:  bh_cfg 12, 0x00100000
     bh_cfg 15, 144
     bh_cfg 18, 0
     bh_cfg 68, 0x10000
@@ -43,6 +67,8 @@ bh_staged_bias:
     .ttinsn 0xb2260004          # First PACR steps Dst by four rows
     .ttinsn 0xb2274004          # Second also advances L1 Z one chunk
     srli a2, a2, 4              # Panels of sixteen channels
+    li t3, 2
+    beq a6, t3, .Lstaged_post
     bnez a6, .Lstaged_bf16
     # One exponent section spans both halves of Dst. Each eight-row
     # strip contributes eight exponents, rounded up to 16 bytes once.
@@ -91,7 +117,10 @@ bh_staged_bias:
     .ttinsn 0x51800002
     .ttinsn 0x54800004
     bh_wait 8, 1
-    bh_cfg 68, 0x10000
+    bgez a3, 1f
+    ret
+1:  bh_cfg 68, 0x10000
+.Lstaged_post:
     bh_cfg 64, 0x00800016       # SrcA from signed BFP8_B
     bh_cfg 72, 6
     j .Lstaged_common

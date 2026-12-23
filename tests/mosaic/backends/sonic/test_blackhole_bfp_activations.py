@@ -38,7 +38,7 @@ def test_bfp8_in_place_expansion_and_bf16_classifier(tmp_path):
     expected = np.concatenate(
         (
             rounded.ravel(),
-            rounded.ravel(),
+            np.tile(rounded.ravel(), 4),
             rounded.ravel(),
             (rounded @ weights).ravel(),
             rounded.ravel()[:128],
@@ -75,19 +75,23 @@ extern "C" void block() {
   io.read(0x9000, io.arena + 0x9000 / 4, 16 * 16 * 4);
   bh_compress_bfp8(x, x, chunks);
   bh_expand_bfp8(x, out, chunks);
+  // Expand a single chunk, then cross two 32-chunk Dst boundaries.
   // REPLAY into the halo scratch must retain the packed source.
-  bh_halo_expand(x, out + words, chunks);
-  bh_expand_bf16(out + words, out + words, chunks);
+  for (unsigned i = 1; i < 4; ++i)
+    DeviceIO::move(x + i * chunks * 36, x, chunks * 144);
+  bh_halo_expand(x, out + words, 1);
+  bh_halo_expand(x + 36, out + words + 64, 4 * chunks - 1);
+  bh_expand_bf16(out + words, out + words, 4 * chunks);
   bh_bfp8_to_bf16(x, x, chunks);
   bh_expand_bf16(x, x, chunks);
-  DeviceIO::move(out + 2 * words, x, words * 4);
-  constexpr unsigned scores = base + 0x10000 + 3 * words * 4;
+  DeviceIO::move(out + 5 * words, x, words * 4);
+  constexpr unsigned scores = base + 0x10000 + 6 * words * 4;
   product.run_bf16(io, base, base + 0x4000, scores, 8, 272, 24);
   // A following FP32 identity product checks restoration of both unpackers.
   product.run(io, base, base + 0x9000, scores + 8 * 24 * 4, 8, 16, 16);
   io.read(0xa000, io.arena + 0xa000 / 4, 2000 * 4);
   io.read(0xc000, io.arena + 0xc000 / 4, 1000 * 2);
-  constexpr unsigned prefix = 3 * words + 8 * (24 + 16);
+  constexpr unsigned prefix = 6 * words + 8 * (24 + 16);
   out[prefix + 2000] = 42;
   for (unsigned i = 0; i < 3; ++i)
     classifier_output(io, product.lhs, base + 0xa000, base + 0xc000, base + 0x10000 + prefix * 4, 2, 1000, i, 3);

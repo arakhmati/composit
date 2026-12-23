@@ -70,7 +70,12 @@ bh_halo_expand:
     li t1, 0xffe00000
     bh_cfg 112, 0x00800016
     bh_cfg 120, 6
-    bh_cfg 70, 0x51
+    # BFP8_B mantissas already fit BF16. The packer can copy
+    # BF16 Dst directly instead of converting a wider accumulator.
+    bh_cfg 1, 0x0acc0000
+    bh_cfg 12, 0x00200000
+    bh_cfg 18, 0
+    bh_cfg 70, 0x551
     bh_cfg 15, 256
     .ttinsn 0xb2260004     # Step Dst Y by four
     .ttinsn 0xb2274004     # Advance L1 Z after second pack
@@ -80,21 +85,49 @@ bh_halo_expand:
     sw a0, 0(t1)
     li t3, 9
     sw t3, 4(t1)
-    .ttinsn 0x040000c3     # Record and execute twelve instructions
-    .ttinsn 0xa2400001
-    .ttinsn 0xb000007c     # GPR0 -> unpacker 1 base
-    .ttinsn 0x58000040     # Step by nine 16-byte units
-    .ttinsn 0x428000c1     # UNPACR publish SrcB
-    .ttinsn 0xa2200008     # Preserve Dst until preceding pack completes
-    .ttinsn 0x13002000
-    .ttinsn 0x13082004
-    .ttinsn 0x36800000     # Release SrcB
+    # Successive chunks occupy disjoint Dst rows. Interlock only
+    # at a batch boundary before reusing the first chunk's rows.
+    .ttinsn 0xb21c0004     # MOVB2D advances Dst by four rows
+    .ttinsn 0x37000004
+    # Two chunks share one pack barrier. An odd leading chunk
+    # runs instructions 7..16, skipping the second pair of PACRs.
+    .ifdef SONIC_SPLIT
+    bh_record_begin
+    .endif
+    .ttinsn 0x04000131
+    .rept 2
+        .ttinsn 0xa2400001
+        .ttinsn 0xb000007c     # GPR0 -> unpacker 1 base
+        .ttinsn 0x58000040     # Step by nine 16-byte units
+        .ttinsn 0x428000c1     # UNPACR publish SrcB
+        .ttinsn 0x13002000
+        .ttinsn 0x13082000
+        .ttinsn 0x36800000
+    .endr
     bh_pack8
-    .ttinsn 0x51800002     # Reset Dst Y
-    j 2f
-1:  .ttinsn 0x040000c0
-2:  addi a2, a2, -1
-    bnez a2, 1b
+    .ttinsn 0x41008000
+    .ttinsn 0x41010001
+    .ifdef SONIC_SPLIT
+    bh_record_end
+    .endif
+    andi a3, a2, 1
+    beqz a3, 1f
+    .ttinsn 0x0401c0a0
+1:  srli a2, a2, 1
+    andi a3, a2, 15
+    srli a2, a2, 4
+    beqz a3, 4f
+    j 3f
+2:  li a3, 16
+    addi a2, a2, -1
+3:  .ttinsn 0x04000130
+    addi a3, a3, -1
+    bnez a3, 3b
+4:  .ttinsn 0x51800002     # Reset pack Dst Y
+    .ttinsn 0xa2200008
+    .ttinsn 0x37000004     # Rewind matrix Dst
+    bnez a2, 2b
+    .ttinsn 0xb21c0000
     .ifdef SONIC_SPLIT
     bh_wait 8, 1
     .else
@@ -104,6 +137,9 @@ bh_halo_expand:
     .ttinsn 0xb2270020
     bh_cfg 112, 0x00800010
     bh_cfg 120, 4
+    bh_cfg 1, 0x20880000
+    bh_cfg 12, 0x00400000
+    bh_cfg 18, 1
     bh_cfg 70, 1
     sw zero, 60(t0)
 .Lhalo_done:

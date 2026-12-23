@@ -63,6 +63,16 @@ constexpr unsigned folded_strip_step(unsigned rows, unsigned kh, unsigned stride
   return channels >= 512 && rows / 64 >= workers && half_stripes % 2 == 0 ? 8 : 4;
 }
 
+// A grouped peer exchange has one channel team. Image::split gives
+// each block to one of the first workers when the grid is underfilled.
+// Later workers still send seeds, but have no first unpack to drain ID 12.
+constexpr unsigned folded_peer_blocks(unsigned batch, unsigned rows, unsigned kh, unsigned stride,
+                                      unsigned channels, unsigned outputs) {
+  const auto waves = folded_waves(batch, kh, stride, channels, outputs, 1);
+  const auto step = folded_strip_step(rows / waves, kh, stride, channels, folded_workers, outputs);
+  return rows / waves / (8 * step);
+}
+
 // Number of 144-byte mean tiles served by one classifier SRAM owner.
 inline constexpr unsigned folded_mean_stripe = 8;
 constexpr unsigned bfp_readers(unsigned kh, unsigned channels) {
@@ -70,9 +80,12 @@ constexpr unsigned bfp_readers(unsigned kh, unsigned channels) {
 }
 
 // A single MOP retires both HiFi2 phases of one 16-channel face.
-// Pair faces at the narrowest width and for the grouped unpack.
-constexpr unsigned bfp_reduction_step(unsigned kh, unsigned channels, unsigned partial_tiles) {
-  return kh == 1 || (partial_tiles && channels >= 128 && channels <= 256) ? 16 : 32;
+// At depth 512 the stride-one windows use this order. The other
+// grouped filters keep pairs of faces to preserve validation accuracy.
+constexpr unsigned bfp_reduction_step(unsigned kh, unsigned stride, unsigned channels, unsigned partial_tiles) {
+  if (kh == 1) return 16;
+  if (!partial_tiles || channels < 128) return 32;
+  return channels <= 256 || (channels == 512 && stride == 1) ? 16 : 32;
 }
 
 // A 32-column 3x3x512 filter fits the alternate slot. The paired

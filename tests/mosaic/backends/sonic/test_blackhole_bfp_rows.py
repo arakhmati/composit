@@ -19,7 +19,7 @@ def test_spatial_strips(tmp_path):
     rng = np.random.default_rng(812)
     # Eight complete output rows at width 7 can cross an image after
     # any of rows 1..7. At width 14 a cut can only follow row 2 or 4.
-    jobs = [(7, 7 * i) for i in range(7)] + [(14, 168), (14, 0), (28, 56), (56, 0)]
+    jobs = [(7, 7 * i) for i in range(7)] + [(14, 28 * i) for i in range(7)] + [(28, 56), (56, 0)]
     window = rng.integers(-1, 2, (4, 192, 16)).astype(np.float32)
     weights = rng.integers(-1, 2, (64, 3, 3, 64)).astype(np.float32)
     expected = []
@@ -51,7 +51,8 @@ extern "C" [[noreturn]] void bh_worker(unsigned role) {
       const auto* window = reinterpret_cast<const unsigned short*>(0x10000);
       const void* taps[9];
       for (unsigned i = 0; i < 9; ++i) taps[i] = window + (i / 3 * (w + 1) + i % 3) * 16;
-      bh_bf16_window_unpack(taps, rhs, 4, 64, 7, 192, w | (1 << 16), jobs[job][1]);
+      if (w == 56) bh_bf16_row56_unpack(window, rhs, 192);
+      else bh_bf16_window_unpack(taps, rhs, 4, 64, 7, 192, w | (1 << 16), jobs[job][1]);
     } else if (role == 1) bh_bfp_reduce_math(36, 64, 7, 4);
     else if (role == 2) bh_bfp_reduce_pack(out + job * 56 * 64, 64, 7);
     harts::fence();
