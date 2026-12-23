@@ -180,6 +180,7 @@ bh_staged_bias:
     .ttinsn 0xb21c0008
     .ttinsn 0xb20d0880          # Rewind SrcA, step to next bias
     .ttinsn 0xb21d0008
+    bltz a6, .Lbmath_replay    # Wait for the sums before resetting matrix counters
     .ttinsn 0x3700000f
     .ttinsn 0xb2010000
     srli t3, a5, 4
@@ -189,6 +190,27 @@ bh_staged_bias:
     # MOP runs panels x strips. Read the 16-column panel once and
     # release SrcA after the last strip. A single STALLWAIT per panel
     # protects the REPLAY of two PACRs per strip into the final layout.
+    # Mode 3 shares one 16-byte-aligned exponent section across
+    # all strips of a panel. Pack the entire panel before setting Last.
+    li t3, 3
+    bne a3, t3, 1f
+    addi t3, a4, 1
+    srli t3, t3, 1
+    slli t4, t3, 16
+    sw t4, 272(t0)
+    slli t4, t3, 4
+    slli t3, a4, 7
+    add t3, t3, t4
+    sw t3, 60(t0)
+    bh_record_begin
+    .ttinsn 0x04000101
+    .rept 15
+        .ttinsn 0x41008000
+    .endr
+    .ttinsn 0x41010001
+    bh_record_end
+    j .Lstaged_replay
+1:
 .ifdef SONIC_STEM_FOLDED
     li t3, 2
     bne a3, t3, .Lstaged_strips
@@ -230,7 +252,12 @@ bh_staged_bias:
     slli t3, a4, 5
     li t4, 0x04000000
     or t3, t3, t4
-    sw t3, 16(t2)
+    li t4, 3
+    bne a3, t4, 1f
+    li a3, 1
+    slli t5, a4, 1
+    bh_mop_suffix 16, t5
+1:  sw t3, 16(t2)
     bh_pack_address a0
     slli a3, a3, 2
     sw a3, 8(t0)                # ReLU only on the final pack
@@ -260,6 +287,7 @@ bh_staged_bias:
     bh_cfg 18, 1
     bh_cfg 68, 0
     bh_cfg 70, 1
+.Lstaged_reset_inputs:
     bh_cfg 59, 256
     bh_cfg 64, 0x00100010
     bh_cfg 65, 0x00010010
@@ -270,5 +298,209 @@ bh_staged_bias:
     bh_cfg 120, 4
     ret
 .size bh_staged_bias, .-bh_staged_bias
+
+# TRISC0 may prepare the new bias while the last MVMULs are still
+# running. Keep the matrix counters and shared format unchanged
+# until the producer has drained every partial or signed pack.
+.global bh_bias_math
+.type bh_bias_math, @function
+bh_bias_math:
+    mv t5, a5                  # Producer signal
+    mv t6, a6                  # Expected value
+    mv a5, a0                  # Sums
+    mv a0, a7                  # Keep unpack descriptors for the next block
+    mv a7, a4
+    mv a4, a3
+    li a6, -1                  # Split the final pack from the bias math
+    li t0, 0xffef0000
+    li t1, 0xffe00000
+    li t2, 0xffb80000
+    srli a2, a2, 4
+    bnez a7, .Lstaged_bf16
+    j .Lstaged_post
+.Lbmath_replay:
+    .ttinsn 0xb2010000
+    srli t3, a5, 4
+    addi t3, t3, -1
+    sw t3, 304(t0)
+
+    bh_mop_config
+    sw a7, 0(t2)
+    sw a4, 4(t2)
+    li t3, 0x420200c1           # UNPACR SrcA, advance Y
+    sw t3, 8(t2)
+    li t3, 0x28100000           # ELWADD, keep both source banks
+    sw t3, 20(t2)
+    li t3, 0x28504000           # Release SrcA, advance bias
+    sw t3, 28(t2)
+    sw t3, 32(t2)
+    lw t3, 0(t5)
+    bgeu t3, t6, 2f
+1:  .word 0x0100000f
+    lw t3, 0(t5)
+    bltu t3, t6, 1b
+2:  fence iorw, iorw
+    bh_cfg 1, 0x0acc0000
+    .ttinsn 0x3700000f
+    bh_run_mop
+    beq a2, a7, .Lbmath_done
+    .ttinsn 0x36800000
+    .ttinsn 0x37000002
+    bh_run_mop
+.Lbmath_done:
+    # One credit covers all populated rows, including both halves
+    # for a full 256-column block. There is no per-panel pack stall.
+    bh_publish_low
+    bh_reset_unpack_y
+    .ttinsn 0x36800000          # Release SrcB only
+    .ttinsn 0x3700000f
+    .ttinsn 0xb20c0000
+    .ttinsn 0xb20d0000
+    .ttinsn 0xb21d2000
+    .ttinsn 0xb21c0000
+    .ttinsn 0x5e23fc00
+    bh_lhs8
+    bh_wait 22, 1
+    beqz a0, .Lstaged_reset_inputs
+    ret
+
+.size bh_bias_math, .-bh_bias_math
+# TRISC1 drains the entire tile in one MOP while TRISC0 starts the
+# next input. Restore the global format only on the last block.
+.global bh_bias_pack
+.type bh_bias_pack, @function
+bh_bias_pack:
+    li t0, 0xffef0000
+    li t1, 0xffe00000
+    li t2, 0xffb80000
+    bh_cfg 12, 0x00100000
+    bh_cfg 15, 144
+    bh_cfg 18, 0
+    bh_cfg 68, 0x10000
+    bh_cfg 70, 0x661
+    .ttinsn 0x5e803c00
+    .ttinsn 0xb2260004
+    .ttinsn 0xb2274004
+    bh_pack_address a0
+    slli a3, a3, 2
+    sw a3, 8(t0)
+    srli a1, a1, 4
+    bh_mop_config
+    sw a1, 0(t2)
+    sw a2, 4(t2)
+    li t3, 0x41008000
+    sw t3, 20(t2)
+    li t3, 0x41010001
+    sw t3, 24(t2)
+    sw t3, 28(t2)
+    sw t3, 32(t2)
+    bh_pack_low
+    bh_run_mop
+    bh_release_low
+    .ttinsn 0xb2270020
+    .ttinsn 0x51800002
+    .ttinsn 0x54800004
+    bh_wait 8, 1
+    bh_cfg 2, 0
+    bnez a4, .Lbpack_keep
+    bh_cfg 1, 0x20880000
+    bh_cfg 12, 0x00400000
+    bh_cfg 15, 0
+    bh_cfg 18, 1
+    bh_cfg 68, 0
+    bh_cfg 70, 1
+.Lbpack_keep:
+    ret
+.size bh_bias_pack, .-bh_bias_pack
+
+
+# One UNPACR expands an entire rounded panel. A nested MOP visits
+# panels x strips. Two MOVB2Ds advance eight rows and the last one
+# rewinds SrcB. Hold Dst until the whole panel can be packed to BF16.
+.global bh_stage_expand
+.type bh_stage_expand, @function
+bh_stage_expand:
+    li t0, 0xffef0000
+    li t1, 0xffe00000
+    li t2, 0xffb80000
+    bh_cfg 1, 0x0acc0000
+    bh_cfg 12, 0x00200000
+    bh_cfg 18, 0
+    bh_cfg 70, 0x551
+    bh_cfg 15, 256
+    bh_cfg 120, 6
+    slli t3, a3, 23             # 128 elements per strip
+    ori t3, t3, 0x16
+    sw t3, 448(t0)
+    slli t3, a3, 17
+    li t4, 0x5e3ffc00
+    add t3, t3, t4
+    li t4, 0xffe40000
+    sw t3, 0(t4)
+    .ttinsn 0xb20c0400          # Advance SrcB and Dst by four
+    .ttinsn 0xb21c0004
+    .ttinsn 0xb20d8000          # Last MOVB2D resets SrcB only
+    .ttinsn 0xb21d0004
+    .ttinsn 0x3700000f
+    .ttinsn 0xb2260004
+    .ttinsn 0xb2274004
+    bh_pack_address a1
+    srli a0, a0, 4
+    addi a0, a0, -1
+    sw a0, 0(t1)
+    addi t3, a3, 1
+    srli t3, t3, 1
+    slli t4, a3, 3
+    add t3, t3, t4
+    sw t3, 4(t1)
+    bh_record_begin
+    .ttinsn 0x04000161
+    .ttinsn 0xa2400001
+    .ttinsn 0xb000007c
+    .ttinsn 0x58000040
+    .ttinsn 0x428000c1
+    .ttinsn 0x36800000
+    .ttinsn 0xa2020010
+    .rept 8
+        .ttinsn 0x41008000
+        .ttinsn 0x41010001
+    .endr
+    bh_record_end
+    sw a2, 0(t2)
+    sw a3, 4(t2)
+    li t3, 0x04000040           # Set panel base, increment it, unpack
+    sw t3, 8(t2)
+    li t3, 0x04010020           # Release SrcB and wait for Dst
+    sw t3, 12(t2)
+    slli t3, a3, 5
+    li t4, 0x04018000           # Two PACRs per strip
+    or t3, t3, t4
+    sw t3, 16(t2)
+    li t3, 0x13002000
+    sw t3, 20(t2)
+    sw t3, 24(t2)
+    li t3, 0x13006000
+    sw t3, 28(t2)
+    sw t3, 32(t2)
+    bh_run_mop
+    .ttinsn 0x51800002
+    .ttinsn 0x54800004
+    .ttinsn 0x3700000f
+    .ttinsn 0xb20c0000
+    .ttinsn 0xb21c0000
+    .ttinsn 0xb20d0000
+    .ttinsn 0xb21d2000
+    .ttinsn 0xb2270020
+    bh_lhs8
+    bh_wait 24, 1
+    bh_cfg 112, 0x00800010
+    bh_cfg 120, 4
+    bh_cfg 1, 0x20880000
+    bh_cfg 12, 0x00400000
+    bh_cfg 18, 1
+    bh_cfg 70, 1
+    sw zero, 60(t0)
+    ret
+.size bh_stage_expand, .-bh_stage_expand
 .endif
 .endif

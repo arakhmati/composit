@@ -75,6 +75,10 @@
 .global bh_bfp_dot_unpack
 .type bh_bfp_dot_unpack, @function
 bh_bfp_dot_unpack:
+    li a6, 0
+.global bh_bfp_dot_stream
+.type bh_bfp_dot_stream, @function
+bh_bfp_dot_stream:
     li t0, 0xffef0000
     li t1, 0xffe00000
     li t2, 0xffb80000
@@ -92,6 +96,7 @@ bh_bfp_dot_unpack:
     bh_cfg 72, 6
     bh_cfg 112, 0x00800016
     bh_cfg 120, 6
+    bnez a6, .Ldot_loaded
     bh_record_begin
     .ttinsn 0x040000f1      # REPLAY [0,15)
     .rept 3
@@ -105,6 +110,7 @@ bh_bfp_dot_unpack:
     .ttinsn 0x420200c1
     bh_dot_strip 1
     bh_record_end
+.Ldot_loaded:
     li t3, 0x54600005       # Reset both operands' Z after each K tile
     sw t3, 12(t2)
     li t3, 0x02000000
@@ -227,6 +233,7 @@ bh_bfp_dot_unpack:
     bh_cfg 112, 0x00800010
     bh_cfg 120, 4
     ret
+.size bh_bfp_dot_stream, .-bh_bfp_dot_stream
 .size bh_bfp_dot_unpack, .-bh_bfp_dot_unpack
 
 # Both BF16 paths use one SrcA REPLAY suffix per K iteration.

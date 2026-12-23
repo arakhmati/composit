@@ -18,4 +18,9 @@ extern "C" void bh_bfp_reduce_math_k16(unsigned tiles, unsigned columns, unsigne
 
 extern "C" void bh_bfp_reduce_pack(float* out, unsigned columns, unsigned strips);
 
+// Same ordering as bh_bfp_reduce_math_k16. Nonzero block reuses
+// TRISC1's recorded panel and matrix address modes from block zero.
+extern "C" void bh_bfp_reduce_stream(unsigned tiles, unsigned columns, unsigned strips,
+                                     unsigned slice_tiles, unsigned block);
+
 }  // namespace sonic::blackhole

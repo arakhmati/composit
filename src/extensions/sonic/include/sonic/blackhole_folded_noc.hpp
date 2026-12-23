@@ -105,10 +105,9 @@ struct Stream {
     } else {
       if (sh == 2) {
         const ResidualLayout source(batch * h * w, channels);
-        for (unsigned i = 0; i * window.shard < window.panels * window.panel; ++i) {
-          const unsigned first = window.source_begin(i), last = window.source_end(i);
-          b.assembly += (source.teams ? window.sample_chunks(last) - window.sample_chunks(first) : last - first) * chunk;
-        }
+        if (source.teams) b.assembly = window.sample_bytes(source);
+        else for (unsigned i = 0; i * window.shard < window.panels * window.panel; ++i)
+          b.assembly += (window.source_end(i) - window.source_begin(i)) * chunk;
         b.sync += barrier;
       }
       // Both readers partition the same input. Multiple output-column
@@ -148,6 +147,15 @@ struct Stream {
     return b;
   }
 };
+
+// The producer pads and scatters its rounded output straight to the
+// consumer's BF16 halo. Its ordinary completion barrier covers both.
+constexpr void handoff(Bytes& producer, Bytes& consumer) {
+  producer.outputs = 0;
+  producer.assembly += consumer.assembly;
+  consumer.assembly = 0;
+  consumer.sync -= barrier;
+}
 
 template <int Size>
 struct Traffic {
@@ -204,6 +212,7 @@ consteval auto count(const Plan& p, const Estimate* ops) {
       b = Stream{images, unsigned(src.dim(1)), unsigned(src.dim(2)), unsigned(p.width(a.args[0])),
                  unsigned(k.dim(1)), unsigned(k.kh), unsigned(k.sh), unsigned(p.width(i) / a.channel_teams),
                  p.actions[a.args[1]].bfp_columns, a.channel_teams, src.kind == Op::pool}.traffic();
+      if (folded_prepared(images, k.kh)) handoff(pass[a.args[0]], b);
       // A grouped producer fetches one seed per group. The consumer
       // reads the other members' stripes after the producer barrier.
       const Count replicas = Count(a.workers) * a.replica_bytes;

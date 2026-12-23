@@ -140,10 +140,10 @@ def test_folded_resnet50(tmp_path):
     assert all(o["warm_noc_bytes"] == sum(o["warm_noc"].values()) for o in ops)
     # Independent counts from the two NoC fabrics on this schedule.
     # These include the final release to the other 119 workers.
-    assert (perf["warm_noc0_bytes"], perf["warm_noc1_bytes"]) == (726_080_856, 538_951_680)
+    assert (perf["warm_noc0_bytes"], perf["warm_noc1_bytes"]) == (685_802_968, 538_951_680)
     assert perf["warm_noc1_injected_bytes"] == 260_702_208
     assert perf["warm_noc1_multicast_bytes"] == 320_864_256
-    assert perf["warm_noc"]["sync"] == 95 * 2 * 119 * 4
+    assert perf["warm_noc"]["sync"] == 79 * 2 * 119 * 4
     assert perf["warm_noc"]["dram"] == 16 * (3 * 224 * 224 + 1000) * 2
     assert ops[-3]["warm_noc_bytes"] == (49 + 1) * 256 * 144 + 952
     assert ops[-2]["warm_noc_bytes"] == 63 * (65536 + 256 * 144) + 2000 + 32000 + 952
@@ -193,7 +193,7 @@ def test_folded_resnet50(tmp_path):
         if 12 in ids["filter"]:
             assert op["filter_replica_group"] == 10 and op["index"] in prefetches
         if op["reduction_step"] == 32:
-            assert ids["halo"] == [11, 13, 14]
+            assert op["halo_prepared"] and "halo" not in ids
         assert bool(ids["output"]) == bool(op["warm_noc"]["outputs"])
         assert bool(ids["activation"]) == bool(op["warm_noc"]["activations"] or op["warm_noc"]["gathers"])
         assert len(ids["activation"]) == 2 * op["activation_readers"]
@@ -201,7 +201,16 @@ def test_folded_resnet50(tmp_path):
         assert len(used) == len(set(used))
         assert all(0 < tag < 15 for tag in used)
     assert sum(not op["activation_readers"] for op in convs[1:]) == 3
-    assert sum(not op["noc_transaction_ids"]["output"] for op in convs[1:]) == 9
+    assert sum(not op["noc_transaction_ids"]["output"] for op in convs[1:]) == 25
+    assert sum(bool(op.get("halo_handoff")) for op in convs) == 16
+    assert sum(bool(op.get("halo_prepared")) for op in convs) == 16
+    for producer, consumer in zip(convs, convs[1:]):
+        if not producer.get("halo_handoff"):
+            continue
+        assert producer["noc_transaction_ids"]["halo"] == [4, 5, 11, 13, 14]
+        assert producer["warm_noc"]["assembly"] and not producer["warm_noc"]["outputs"]
+        assert consumer["halo_prepared"] and "halo" not in consumer["noc_transaction_ids"]
+        assert consumer["warm_noc"]["gathers"] and not consumer["warm_noc"]["assembly"]
     assert sum(op["noc_transaction_ids"].get("halo") == [11, 12, 13, 14] for op in convs[1:]) == 3
     assert convs[0]["block"] == [8, 64, 256]
     assert convs[0]["pool_halo_bytes"] == 14464

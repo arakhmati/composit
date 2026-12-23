@@ -46,10 +46,15 @@ extern "C" void block() {
     SramSpace space(io);
     BfpPort port(space, 0);
     port.select(0);
-    for (unsigned lane = 0; lane < 4; ++lane)
-      halo.read_samples(port, BfpShard(space, DeviceIO::sram_base), bank, grid.index,
-                      ResidualLayout(BATCH * halo.w * halo.w, halo.panels * 16), lane);
-    for (unsigned lane = 0; lane < 5; ++lane) halo.compact(bank, local, grid.index, lane);
+    const ResidualLayout layout(BATCH * halo.w * halo.w, halo.panels * 16);
+    const BfpShard input(space, DeviceIO::sram_base);
+    if (layout.teams) {
+      for (unsigned lane = 0; lane < 4; ++lane)
+        halo.local_samples(port, input, bank, local, grid.index, layout, lane);
+    } else {
+      for (unsigned lane = 0; lane < 4; ++lane) halo.read_samples(port, input, bank, grid.index, lane);
+      for (unsigned lane = 0; lane < 5; ++lane) halo.compact(bank, local, grid.index, lane);
+    }
     grid.barrier();
     const unsigned span = (halo.panel + grid.count - 1) / grid.count;
     const unsigned start = span * grid.index;

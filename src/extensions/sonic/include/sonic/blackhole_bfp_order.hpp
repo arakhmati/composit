@@ -35,6 +35,9 @@ struct ResidualLayout {
         members(teams ? folded_workers / teams : 0), panels(teams ? channels / 16 / teams : 0),
         blocks(pixels / 64), extra(teams ? blocks % members : 0) {}
 
+  constexpr unsigned first_block(unsigned rank) const {
+    return rank * 6 + (rank < extra ? rank : extra);
+  }
   constexpr unsigned owned(unsigned worker) const {
     return (6 + (worker % members < extra)) * panels * 8;
   }
@@ -71,6 +74,16 @@ constexpr unsigned folded_peer_blocks(unsigned batch, unsigned rows, unsigned kh
   const auto waves = folded_waves(batch, kh, stride, channels, outputs, 1);
   const auto step = folded_strip_step(rows / waves, kh, stride, channels, folded_workers, outputs);
   return rows / waves / (8 * step);
+}
+
+// The validated block has exactly one rectified 1x1 reduction
+// immediately before each 3x3. Paired batches can publish its
+// rounded panels directly to the padded spatial input banks.
+constexpr bool folded_handoff(unsigned batch, unsigned kh, unsigned stride, bool relu) {
+  return batch == 16 && kh == 1 && stride == 1 && relu;
+}
+constexpr bool folded_prepared(unsigned batch, unsigned kh) {
+  return batch == 16 && kh == 3;
 }
 
 // Number of 144-byte mean tiles served by one classifier SRAM owner.

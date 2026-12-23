@@ -343,13 +343,25 @@ their existing schedules.
   least one and doing so preserves the peak load. In the 28×28 projection
   from 512 to 256 channels, half stripes reduce the busiest worker's
   share from 32 to 28 eight-pixel strips.
-* For 1×1 projections that round the signed sum before bias, an idle
-  TRISC2 can capture each half of Dst as soon as TRISC1 publishes it.
-  This also works when the second reader can submit the entire input
-  in one bank. TRISC0 waits for both math and capture, sets its own
-  pack address modes and adds bias. It releases the signed buffer after
-  the final pack. Other projections keep the original serial epilogue.
-* Residuals use local BFP8_B shards. The 3×3 kernels use REPLAY to expand
+* For a signed BFP8_B result, TRISC2 can capture the low half of Dst
+  while TRISC1 computes the high half if it has finished submitting the
+  input. Otherwise the math hart handles the signed capture. For
+  ordinary output blocks TRISC0 prepares the bias and waits for the
+  signed capture or BF16 partials before adding it. TRISC1 packs the
+  result while TRISC0 can start the next input. Each hart retains its
+  REPLAY instructions between compatible blocks. A direct halo write
+  uses a separate sequence on TRISC0 and reloads the unpack instructions
+  before the next block.
+* Residuals use local BFP8_B shards. On paired batches the preceding
+  rectified 1×1 convolution packs each panel with a common header,
+  preserving one exponent per 16 values. TRISC0 expands those rounded
+  values to BF16 in two scratch slots at the top of the second input
+  bank. BRISC sends them directly to the padded 3×3 halo while the
+  next block runs. Three other harts help send the final block. The
+  compiler checks that live inputs, both scratch slots and the halo are
+  disjoint. The producer barrier covers the halo and its padding, saving
+  one packed exchange and one grid barrier per block.
+* For single eight-image tiles the 3×3 kernels use REPLAY to expand
   one half of a BF16 input bank at a time. Neighboring workers start at
   opposite ends. Each pair of chunks shares a pack barrier. The loop
   reuses Dst rows after at most 32 chunks, with a separate first chunk
@@ -357,7 +369,7 @@ their existing schedules.
   TRISC2 and TRISC1 send disjoint stripes to their padded row owners.
   BRISC fills the padding while these writes are in flight. A single
   grid barrier protects both the halo reads and input-bank reuse.
-  Stride-one kernels take seven 8-pixel strips at a time. The resulting
+* Stride-one kernels take seven 8-pixel strips at a time. The resulting
   56 pixels span complete rows at all four resolutions. The unpacker
   uses single-pixel reads until a four-row SrcB burst is aligned, then
   reads the rest of that row in one instruction. At 56×56 each worker
@@ -365,13 +377,16 @@ their existing schedules.
   One replay per tap supplies all four channel panels. At 14×14 the
   row burst also handles blocks starting 28 pixels into the image.
   The largest halo borrows 24 KiB from each 144 KiB input bank.
-* Four readers gather the stride-two shortcut input using NoC0 IDs
-  11–14. ID 15 stays reserved for grid multicast. At 56×56 and 28×28
-  they skip packed chunks entirely inside a discarded row. All five
-  RISC-V cores then compact disjoint chunks. They select four, two or
-  one pixel at a time for widths 56, 28 and 14. This preserves each
-  selected pixel’s exponent and mantissas and leaves the main branch
-  input intact.
+* Four harts prepare stride-two shortcuts using NoC0 IDs 11–14.
+  On paired passes at 56×56 and 28×28 each owner selects even rows and
+  columns from its own 64-pixel blocks. Seven blocks cover a whole
+  number of row pairs, so C++ can specialize the copies for the seven
+  possible starting positions. Each hart coalesces whole chunks into
+  bursts and sends just the required exponents and mantissas for
+  shared chunks. It reads back a final SRAM store before triggering
+  the NoC. All readers wait for the grid barrier before reprogramming
+  those ports. The other layouts gather the source first and then use
+  five harts for compaction. Both paths leave the main branch intact.
 * Filter prefetches use a second
   bank with a separate completion counter. For grouped reads, each
   worker fetches a disjoint piece of the next filter, waits on ID 6,
@@ -478,14 +493,15 @@ weights in SRAM and transfers the input and output through DRAM.
 | Sonic with overlapped packing and new spatial order | 1,477,814 | 10,827 | 1,265,032,536 |
 | Sonic with inlined block dispatch | 1,455,443 | 10,993 | 1,265,032,536 |
 | Sonic with column multicast | 1,437,865 | 11,128 | 1,265,032,536 |
+| Sonic with direct halo writes, local sampling and split bias | 1,365,437 | 11,718 | 1,224,754,648 |
 
-The warm batch took 1,437.865 µs at the assumed 1 GHz. At this
-clock 20,000 images/s requires 800 µs, leaving a gap of 637.865 µs.
-The 36 pointwise convolutions took 713.435 µs and the 16 spatial
-convolutions took 511.374 µs. Both batches took the same time.
-The compiler reserved 1,533,568 bytes per worker, leaving 39,296 bytes.
-Preparation loaded
-29,089,472 persistent bytes before timing. The warm forward
+The warm batch took 1,365.437 µs at the assumed 1 GHz. At this
+clock 20,000 images/s requires 800 µs, leaving a gap of 565.437 µs.
+The 36 pointwise convolutions took 718.764 µs including writing the
+padded input of the next spatial convolution where applicable. The 16
+spatial convolutions took 433.336 µs. Both batches took the same time.
+The compiler reserved 1,553,408 bytes per worker, leaving 19,456 bytes.
+Preparation loaded 29,089,472 bytes of weights before timing. The warm forward
 read 4,816,896 bytes from DRAM and wrote 32,000 bytes.
 The [NoC reconciliation](calibration.md#reproducing-the-reconciliation)
 explains the difference between the search estimate and the actual

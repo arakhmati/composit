@@ -24,7 +24,11 @@
 .endif
 .endif
 
-.macro bh_reduce_setup step
+.macro bh_reduce_setup step, resume=zero
+    beqz \resume, .Lnew_mma\@
+    .ttinsn 0x3700000f
+    j .Lreplay_ready\@
+.Lnew_mma\@:
     bh_math_setup
 .if \step == 2
     .ttinsn 0xb21d0800      # Restore Dst after face 0, retain fidelity
@@ -45,6 +49,7 @@
     bh_record_mma
 .endif
     bh_record_end
+.Lreplay_ready\@:
     bh_mop_config
     li t3, SONIC_FIDELITY_PHASES
     sw t3, 0(t2)
@@ -73,16 +78,22 @@
 .endm
 
 # a0 = total K tiles, a1 = columns, a2 = strips, a3 = K tiles per slice.
-.macro bh_bfp_reduce_math_function name, step
+.macro bh_bfp_reduce_math_function name, step, stream=0
 .global \name
 .type \name, @function
 \name:
+    li a4, 0
+.if \stream
+.global bh_bfp_reduce_stream
+.type bh_bfp_reduce_stream, @function
+bh_bfp_reduce_stream:
+.endif
     li t0, 0xffef0000
     bh_cfg 1, 0x0acc0000    # BF16 accumulator, implied source formats
     li t1, 0xffe00000
     li t2, 0xffb80000
     li a7, 0xffe80000
-    bh_reduce_setup \step
+    bh_reduce_setup \step, a4
     srli a1, a1, 4
     bh_group a1
     mv a6, t6
@@ -145,12 +156,15 @@
 .Lreduce_done\@:
     bh_wait 16, 1
     ret
+.if \stream
+.size bh_bfp_reduce_stream, .-bh_bfp_reduce_stream
+.endif
 .size \name, .-\name
 .endm
 
 bh_bfp_reduce_math_function bh_bfp_reduce_math, BH_REDUCE_STEP
 .ifdef SONIC_BFP8_FOLDED
-bh_bfp_reduce_math_function bh_bfp_reduce_math_k16, 1
+bh_bfp_reduce_math_function bh_bfp_reduce_math_k16, 1, 1
 .endif
 
 

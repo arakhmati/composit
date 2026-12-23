@@ -59,4 +59,9 @@ extern "C" void bh_bf16_grouped_unpack(const void* const* lhs, const void* rhs, 
                                        unsigned columns, unsigned strips, unsigned panel_pixels,
                                        unsigned width_step, unsigned start);
 
+// Consecutive blocks in one stream retain TRISC0's unpack REPLAY.
+// Pass block=0 after any other use of that thread's replay buffer.
+extern "C" void bh_bfp_dot_stream(const void* lhs, const void* rhs, unsigned tiles, unsigned columns,
+                                  unsigned strips, unsigned slice_tiles, unsigned block);
+
 }  // namespace sonic::blackhole

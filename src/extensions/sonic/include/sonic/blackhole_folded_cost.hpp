@@ -24,6 +24,8 @@ struct Convolution {
   Count peak_mma, channels, width, columns, partial_tiles, taps, stride, waves;
   Count source_chunks, replica_bytes;
   bool multicast, shared_input, planar;
+  Count handoff_chunks{};
+  bool prepared{}, local_samples{};
 
   constexpr Count cycles(Profile profile = Profile::original) const {
     const Count depth = channels / 16 * taps;
@@ -36,15 +38,22 @@ struct Convolution {
       // Fit the dispatch and pack work left exposed by the paired
       // epilogue. Charge the grouped seed here. The scheduler removes
       // that term when its producer overlaps the seed transfer.
-      cost += 4500 * waves + (8 + (planar ? 3 : 0)) * output + 13 * partials * output / 3;
+      // Splitting bias and final packing hides two cycles per output.
+      // A producer that owns the halo still packs on the unpack hart.
+      cost += 4500 * waves + (handoff_chunks ? 8 : 6) * output + 13 * partials * output / 3;
+      if (planar) cost += 3 * output;
+      if (handoff_chunks) cost += 1050 + 10 * handoff_chunks;
       if (multicast)
         cost += 2070 + 68 * round_up_div(replica_bytes, 4096 * 10) + 920 + replica_bytes / 64;
       if (taps == 9) {
-        cost += 10 * source_chunks + (3 + 18 * stride * stride) * input;
+        cost += (3 + 18 * stride * stride) * input;
+        // A ready halo saves its expansion and the grid rendezvous.
+        if (prepared) cost -= std::min(cost - 2 * peak_mma, 3080 + source_chunks);
+        else cost += 10 * source_chunks;
         if (bfp_reduction_step(3, stride, channels, partial_tiles) == 32) cost += 14 * peak_mma / 25;
       } else {
         if (shared_input) cost += 8 * input;
-        if (stride == 2) cost += 19 * source_chunks;
+        if (stride == 2) cost += local_samples ? 1700 + 9 * source_chunks : 19 * source_chunks;
       }
       return cost;
     }
@@ -116,10 +125,14 @@ consteval auto predict(const Plan& p, const Estimate* ops) {
       const unsigned width = p.width(i) / a.channel_teams;
       const auto waves = folded_waves(images, k.kh, k.sh, channels, width, a.channel_teams);
       const auto group = StreamLayout::replica_group(a.workers, a.channel_teams, a.replica_bytes);
+      const auto handoff = folded_handoff(images, k.kh, k.sh, p.nodes[i].kind == Op::relu);
+      const auto local = k.kh == 1 && k.sh == 2 && ResidualLayout(2 * p.volumes[src] / channels, channels).teams;
       cycles = Convolution{op.max_mma_per_core, channels, width, p.actions[a.args[1]].bfp_columns,
                            bfp_partial_tiles(p, i), unsigned(k.kh * k.kw), unsigned(k.sh), waves,
                            2 * p.volumes[src] / (128 * workers), a.replica_bytes,
-                           group > 1, a.channel_teams > 1, p.nodes[src].kind == Op::pool}.cycles(profile);
+                           group > 1, a.channel_teams > 1, p.nodes[src].kind == Op::pool,
+                           handoff ? 2 * p.volumes[i] / (128 * workers) : 0,
+                           folded_prepared(images, k.kh), local}.cycles(profile);
       if (filters.op[i].prefetched && group > 1) cycles -= seed_cycles(a.replica_bytes, group, profile);
     } else if (a.local_residual) {
       const ResidualLayout layout(2 * p.volumes[i] / p.width(i), p.width(i));

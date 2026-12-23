@@ -119,12 +119,22 @@ static_assert(spatial.cycles() < 42000);
 static_assert(spatial.cycles(Profile::pipeline) >= 2 * spatial.peak_mma);
 static_assert(spatial.cycles(Profile::pipeline) < spatial.cycles());
 static_assert(wide.cycles(Profile::pipeline) < narrow.cycles(Profile::pipeline));
+static_assert([] consteval {
+    auto ready = spatial;
+    ready.prepared = true;
+    auto producer = wide;
+    producer.handoff_chunks = ready.source_chunks;
+    const auto profile = Profile::pipeline;
+    return ready.cycles(profile) >= 2 * ready.peak_mma && ready.cycles(profile) < spatial.cycles(profile) &&
+           producer.cycles(profile) > wide.cycles(profile) &&
+           ready.cycles(profile) + producer.cycles(profile) < spatial.cycles(profile) + wide.cycles(profile);
+}());
 static_assert(residual(112, 139264, 8, Profile::pipeline) == 4240);
 static_assert(seed_cycles(69632, 10, Profile::pipeline) == 2206);
 static_assert(classifier(256, 2048, 1000, 2, Profile::pipeline) == 10807);
 
 // The packed stream shares one 8x16 input between two column blocks.
-// Sampling a shortcut reads the original packed rows before compaction.
+// Local sampling sends only the chosen pixels. Shared chunks omit padding bytes.
 using folded_noc::Stream;
 constexpr auto row = Stream{16,56,56,64,56,1,1,256,128,1,false}.traffic();
 constexpr auto sample = Stream{16,56,56,256,28,1,2,128,128,4,false}.traffic();
@@ -135,7 +145,9 @@ constexpr auto local = Stream{16,56,56,256,56,1,1,64,64,1,false}.traffic();
 static_assert(!local.activations && local.outputs == row.activations);
 constexpr auto tiny = Stream{8,56,56,256,56,1,1,64,64,1,false}.traffic();
 static_assert(tiny.activations == 2 * row.activations && tiny.outputs == row.activations / 2);
-static_assert(sample.assembly == 16 * 56 * 28 * 256 / 128 * 144 && sample.sync == 2 * folded_noc::barrier);
+static_assert(sample.assembly == 3608576 && sample.sync == 2 * folded_noc::barrier);
+static_assert(Stream{16,28,28,512,14,1,2,128,128,8,false}.traffic().assembly == 1803264);
+static_assert(Stream{16,14,14,1024,7,1,2,128,128,16,false}.traffic().assembly == 3622464);
 
 // A direct block must be readable at the same offset that the
 // producer packed. Check every owner and each uneven team boundary.
@@ -164,6 +176,25 @@ static_assert([] consteval {
 constexpr auto down = Stream{16,56,56,128,28,3,2,128,128,1,false}.traffic();
 static_assert(down.assembly == 13082176 && down.gathers == 19721216);
 static_assert(down.sync == 2 * folded_noc::barrier);
+static_assert(folded_handoff(16, 1, 1, true) && folded_prepared(16, 3));
+static_assert(!folded_handoff(8, 1, 1, true) && !folded_prepared(8, 3));
+static_assert(!folded_handoff(16, 1, 2, false) && !folded_handoff(16, 1, 1, false));
+static_assert([] consteval {
+    auto producer = Stream{16,56,56,256,56,1,1,128,128,1,false}.traffic();
+    auto consumer = down;
+    folded_noc::handoff(producer, consumer);
+    return !producer.outputs && producer.assembly == 13082176 && !consumer.assembly &&
+           consumer.sync == folded_noc::barrier && consumer.gathers == 19721216;
+}());
+static_assert([] consteval {
+    // The shared zero row and column separate images in a panel.
+    const BfpHalo halo(BfpHalo::Destination{7, 7, 16, 512}, 120);
+    for (unsigned i = 0; i < 16 * 7 * 7; ++i) {
+        const auto [x, y, pos] = halo.locate(i);
+        if (x != i % 7 || y != i / 7 % 7 || pos != i / 49 * 64 + (y + 1) * 8 + x + 1) return false;
+    }
+    return true;
+}());
 static_assert([] consteval {
     for (unsigned count : {0u, 1u, 8u, 17u, 216u, 422u}) {
         for (unsigned index : {0u, 1u}) {

@@ -60,40 +60,130 @@ struct BfpHalo {
     return true;
   }
 
-  // Two input rows span w/4 packed chunks at these resolutions.
-  // Read only those intersecting the first row, including its partial
-  // last chunk at width 28. Keep the original offsets for compaction.
-  constexpr unsigned sample_chunks(unsigned stop) const {
-    const unsigned pair = w / 4, used = (pair + 1) / 2;
-    return stop / pair * used + (stop % pair < used ? stop % pair : used);
+  // Each 64-pixel block starts at one of seven positions in a pair
+  // of rows. Count the even columns of even rows before a boundary.
+  static constexpr unsigned selected(unsigned w, unsigned block) {
+    const unsigned pixel = block * 64, x = pixel % (2 * w);
+    return pixel / (2 * w) * (w / 2) + (x < w ? x : w) / 2;
   }
 
-  // Borrow one input bank until all five harts finish sampling. Leave
+  // One owner holds at most seven consecutive blocks. These span 112
+  // samples plus at most one chunk from rounding the ends outwards.
+  static constexpr unsigned sample_words = 15 * chunk_words;
+  consteval bool scatter_fits(const ResidualLayout& layout, unsigned bank_words) const {
+    if (w != 56 && w != 28) return false;
+    if (layout.panels * sample_words > bank_words || layout.first_block(layout.members) != layout.blocks ||
+        selected(w, layout.blocks) != panel * 8) return false;
+    for (unsigned rank = 0; rank < layout.members; ++rank) {
+      const auto begin = selected(w, layout.first_block(rank)), end = selected(w, layout.first_block(rank + 1));
+      if (end - begin < 8 || ((end + 7) / 8 - begin / 8) * chunk_words > sample_words) return false;
+    }
+    return true;
+  }
+
+  constexpr unsigned sample_bytes(const ResidualLayout& layout) const {
+    unsigned bytes = 0;
+    for (unsigned rank = 0; rank < layout.members; ++rank) {
+      const unsigned begin = selected(w, layout.first_block(rank));
+      const unsigned end = selected(w, layout.first_block(rank + 1));
+      // A complete chunk includes eight padding bytes. End fragments
+      // carry just one shared exponent and 16 mantissas per pixel.
+      bytes += (end - begin) * 17 + (end / 8 - (begin + 7) / 8) * 8;
+    }
+    return bytes * panels;
+  }
+
+  template <unsigned W, unsigned Phase>
+  [[gnu::always_inline]] static void select_block(float* dst, const float* src) {
+    constexpr unsigned begin = selected(W, Phase), end = selected(W, Phase + 1);
+    static_assert(end > begin && end - begin <= 28);
+#pragma GCC unroll 28
+    for (unsigned pos = begin; pos < end; ++pos) {
+      const unsigned x = pos * 2 + pos / (W / 2) * W - Phase * 64;
+      const auto* from = src + x / 8 * chunk_words;
+      auto* to = dst + (pos / 8 - begin / 8) * chunk_words;
+      reinterpret_cast<unsigned char*>(to)[pos % 8] = reinterpret_cast<const unsigned char*>(from)[x % 8];
+#pragma GCC unroll 4
+      for (unsigned c = 0; c < 4; ++c) to[4 + pos % 8 * 4 + c] = from[4 + x % 8 * 4 + c];
+    }
+  }
+
+  // A receiver can share an edge chunk between two workers. Send
+  // disjoint exponent and mantissa ranges there. Interior chunks
+  // travel as one burst up to each destination shard boundary.
+  void publish_samples(BfpPort& port, const float* src, float* halo, unsigned base,
+                       unsigned begin, unsigned end) const {
+    const unsigned first = begin / 8;
+    auto send = [&](unsigned pos, unsigned offset, unsigned bytes) {
+      const unsigned owner = static_cast<unsigned long long>(base + pos) * reciprocal >> 32;
+      const auto remote = reinterpret_cast<__UINTPTR_TYPE__>(halo + (base + pos - owner * shard) * chunk_words);
+      const auto local = reinterpret_cast<__UINTPTR_TYPE__>(src + (pos - first) * chunk_words);
+      port.transfer<true>(grid::tile(owner), remote + offset, local + offset, bytes);
+      port.issue();
+    };
+    auto edge = [&](unsigned pos, unsigned at, unsigned n) {
+      send(pos, at, n);
+      send(pos, 16 + at * 16, n * 16);
+    };
+    if (begin % 8) edge(first, begin % 8, 8 - begin % 8);
+    for (unsigned pos = (begin + 7) / 8; pos < end / 8;) {
+      const unsigned owner = static_cast<unsigned long long>(base + pos) * reciprocal >> 32;
+      const unsigned stop = (owner + 1) * shard - base;
+      const unsigned count = (stop < end / 8 ? stop : end / 8) - pos;
+      send(pos, 0, count * chunk_words * sizeof(float));
+      pos += count;
+    }
+    if (end % 8) edge(end / 8, 0, end % 8);
+  }
+
+  template <unsigned W>
+  void scatter(BfpPort& port, const float* input, float* buffer, float* halo,
+               unsigned index, const ResidualLayout& layout, unsigned lane) const {
+    const unsigned team = index / layout.members, rank = index % layout.members;
+    const unsigned first = layout.first_block(rank), last = layout.first_block(rank + 1);
+    const unsigned begin = selected(W, first), end = selected(W, last);
+    for (unsigned p = lane; p < layout.panels; p += 4) {
+      auto* out = buffer + p * sample_words;
+      for (unsigned b = first; b < last; ++b) {
+        const auto* src = input + ((b - first) * layout.panels + p) * 8 * chunk_words;
+        auto* dst = out + (selected(W, b) / 8 - begin / 8) * chunk_words;
+        switch (b % 7) {
+          case 0: select_block<W, 0>(dst, src); break;
+          case 1: select_block<W, 1>(dst, src); break;
+          case 2: select_block<W, 2>(dst, src); break;
+          case 3: select_block<W, 3>(dst, src); break;
+          case 4: select_block<W, 4>(dst, src); break;
+          case 5: select_block<W, 5>(dst, src); break;
+          default: select_block<W, 6>(dst, src); break;
+        }
+      }
+      // Commit a final store in the exponent padding. A fence alone
+      // cannot ensure the NIU sees all preceding stores to L1.
+      auto& marker = reinterpret_cast<volatile unsigned*>(out)[3];
+      asm volatile("" ::: "memory");
+      marker = 0;
+      grid::Grid::commit(marker);
+      publish_samples(port, out, halo, (p + team * layout.panels) * panel, begin, end);
+    }
+    port.drain();
+  }
+
+  void local_samples(BfpPort& port, const BfpShard& input, float* buffer, float* halo,
+                     unsigned index, const ResidualLayout& layout, unsigned lane) const {
+    const auto* src = input.local(port.stream, index);
+    if (w == 56) scatter<56>(port, src, buffer, halo, index, layout, lane);
+    else scatter<28>(port, src, buffer, halo, index, layout, lane);
+  }
+
+  // Other layouts borrow an input bank until all five harts finish sampling. Leave
   // the original packed activation live for the main residual branch.
-  void read_samples(BfpPort& port, const BfpShard& input, float* bank, unsigned index,
-                    const ResidualLayout& layout, unsigned lane) const {
+  void read_samples(BfpPort& port, const BfpShard& input, float* bank, unsigned index, unsigned lane) const {
     if (index * shard >= panels * panel) return;
     const unsigned base = source_begin(index);
     const unsigned size = source_end(index) - base;
     const unsigned start = base + size * lane / 4, stop = base + size * (lane + 1) / 4;
     bank += (start - base) * chunk_words;
-    if (!layout.teams) port.span<false>(input, bank, start, stop - start);
-    else for (unsigned pos = start; pos < stop;) {
-      const unsigned pair = w / 4, used = (pair + 1) / 2, at = pos % pair;
-      if (at >= used) {
-        const auto skip = pair - at < stop - pos ? pair - at : stop - pos;
-        pos += skip;
-        bank += skip * chunk_words;
-        continue;
-      }
-      const auto stripe = pos / 8;
-      const auto a = layout.locate(stripe % layout.blocks, stripe / layout.blocks);
-      const auto left = stop - pos < used - at ? stop - pos : used - at;
-      const unsigned n = left < 8 - pos % 8 ? left : 8 - pos % 8;
-      port.read_chunks(input, a, pos % 8, bank, n);
-      pos += n;
-      bank += n * chunk_words;
-    }
+    port.span<false>(input, bank, start, stop - start);
     port.drain();
   }
 
@@ -165,6 +255,51 @@ struct BfpHalo {
     port.drain();
   }
 
+  // The padded destination depends on input dimensions only. Both
+  // spatial strides use the same layout and the same bank boundary.
+  struct Destination {
+    unsigned h, w, batch, channels;
+    static constexpr unsigned kh = 3, sh = 1;
+    unsigned oh{h};
+    constexpr unsigned rows() const { return batch * h * w; }
+  };
+
+  struct Position { unsigned x, y, offset; };
+  constexpr Position locate(unsigned pixel) const {
+    const unsigned row = static_cast<unsigned long long>(pixel) * width_reciprocal >> 32;
+    const unsigned image = static_cast<unsigned long long>(row) * width_reciprocal >> 32;
+    const unsigned x = pixel - row * w;
+    return {x, row - image * h, (row + image + 1) * pitch + x + 1};
+  }
+
+  // A row belongs to just one SRAM shard. Split at row and image
+  // boundaries, leaving the zero column and zero rows untouched.
+  void write_rows(BfpPort& port, float* local, const float* src, const Position& start,
+                  unsigned remain, unsigned panel_offset = 0) const {
+    auto* const regs = port.cmd;
+    unsigned x = start.x, y = start.y, pos = start.offset + panel_offset;
+    while (remain) {
+      const unsigned n = remain < w - x ? remain : w - x;
+      const unsigned owner = static_cast<unsigned long long>(pos) * reciprocal >> 32;
+      const auto* dst = local + (pos - owner * shard) * 8;
+      regs[0] = reinterpret_cast<__UINTPTR_TYPE__>(src);
+      regs[3] = reinterpret_cast<__UINTPTR_TYPE__>(dst);
+      regs[5] = grid::tile(owner);
+      regs[8] = n * 32;
+      regs[16] = 1;
+      while (regs[16]) {}
+      port.issue();
+      src += n * 8;
+      remain -= n;
+      x = 0;
+      pos += n + 1;
+      if (++y == h) {
+        y = 0;
+        pos += pitch;
+      }
+    }
+  }
+
   // Three senders divide the local stripes. Each BF16 vector goes to
   // the owner of its padded row, which never crosses an SRAM shard.
   // The halo scratch is independent of both active expansion halves.
@@ -184,35 +319,8 @@ struct BfpHalo {
       for (unsigned i = lane; i < stripes; i += 3) {
         const unsigned chunk = first + 8 * (i + start < stripes ? i + start : i + start - stripes);
         const unsigned pixel = (relative + chunk / 8 * folded_workers) * 64;
-        const unsigned row = static_cast<unsigned long long>(pixel) * width_reciprocal >> 32;
-        const unsigned batch = static_cast<unsigned long long>(row) * width_reciprocal >> 32;
-        unsigned x = pixel - row * w;
-        unsigned y = row - batch * h;
-        unsigned pos = (row + batch + 1) * pitch + x + 1;
-        auto* src = expanded + chunk * 64;
         const unsigned end = chunk + 8 < count ? chunk + 8 : count;
-        unsigned remain = (end - chunk) * 8;
-
-        while (remain) {
-          const unsigned n = remain < w - x ? remain : w - x;
-          const unsigned owner = static_cast<unsigned long long>(pos) * reciprocal >> 32;
-          const auto* dst = local + (pos - owner * shard) * 8;
-          regs[0] = reinterpret_cast<__UINTPTR_TYPE__>(src);
-          regs[3] = reinterpret_cast<__UINTPTR_TYPE__>(dst);
-          regs[5] = grid::tile(owner);
-          regs[8] = n * 32;
-          regs[16] = 1;
-          while (regs[16]) {}
-          port.issue();
-          src += n * 8;
-          remain -= n;
-          x = 0;
-          pos += n + 1;
-          if (++y == h) {
-            y = 0;
-            pos += pitch;
-          }
-        }
+        write_rows(port, local, expanded + chunk * 64, locate(pixel), (end - chunk) * 8);
       }
     }
     port.drain();

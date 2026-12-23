@@ -19,4 +19,11 @@ extern "C" void bh_partial_math(unsigned tiles, unsigned columns, unsigned strip
 extern "C" void bh_partial_math_k16(unsigned tiles, unsigned columns, unsigned strips, unsigned slice_tiles,
                                     unsigned partial_tiles, float* partial);
 
+// Like the standalone variants, but reuse TRISC1's instructions
+// and address modes within a sequence of blocks with the same K order.
+extern "C" void bh_partial_stream(unsigned tiles, unsigned columns, unsigned strips, unsigned slice_tiles,
+                                  unsigned partial_tiles, float* partial, unsigned block);
+extern "C" void bh_partial_stream_k16(unsigned tiles, unsigned columns, unsigned strips, unsigned slice_tiles,
+                                      unsigned partial_tiles, float* partial, unsigned block);
+
 }  // namespace sonic::blackhole

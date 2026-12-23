@@ -513,6 +513,7 @@ class Emitter {
     out << "asm(\".equ SONIC_BFP8_WEIGHTS, 1\");\n";
 #endif
 #ifdef SONIC_BFP8_FOLDED
+    if constexpr (tiles_per_pass == 1) out << "#define SONIC_BFP8_SINGLE_TILE 1\n";
     out << "asm(\".equ SONIC_BFP8_FOLDED, 1\");\n#include \"blackhole_bfp_stream.hpp\"\n";
 #else
     if constexpr (streaming) out << "#include \"blackhole_stream.hpp\"\n";

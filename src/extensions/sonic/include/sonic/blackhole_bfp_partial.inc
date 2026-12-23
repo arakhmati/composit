@@ -6,10 +6,14 @@
 # Include after blackhole_bfp_reduce.inc for the shared MOP macros.
 # a0 tiles, a1 columns, a2 strips, a3 physical slice width, a4 TTNN
 # partial width, a5 aligned output. Both widths count 16-channel faces.
-.macro bh_partial_math_function name, step
+.macro bh_partial_math_function name, step, stream
 .global \name
 .type \name, @function
 \name:
+    li a6, 0
+.global \stream
+.type \stream, @function
+\stream:
     addi sp, sp, -32
     sw s0, 0(sp)
     sw s1, 4(sp)
@@ -30,7 +34,7 @@
     .ttinsn 0x5e803c00       # PACR reads one 16-element row
     .ttinsn 0xb2260004       # Step Dst four rows
     .ttinsn 0xb2270020       # Reset Dst after the final PACR
-    bh_reduce_setup \step
+    bh_reduce_setup \step, a6
 
     # Each physical slice supplies the low 64 columns followed by any
     # remaining panels. Dst holds both halves across slice boundaries.
@@ -131,12 +135,13 @@
     lw s7, 28(sp)
     addi sp, sp, 32
     ret
+.size \stream, .-\stream
 .size \name, .-\name
 .endm
 
-bh_partial_math_function bh_partial_math, BH_REDUCE_STEP
+bh_partial_math_function bh_partial_math, BH_REDUCE_STEP, bh_partial_stream
 .ifdef SONIC_BFP8_FOLDED
-bh_partial_math_function bh_partial_math_k16, 1
+bh_partial_math_function bh_partial_math_k16, 1, bh_partial_stream_k16
 .endif
 
 .endif

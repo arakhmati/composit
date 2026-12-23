@@ -120,8 +120,8 @@ controller exit has no further transfers.
 | Phase | NoC0 | NoC1 | Total payload |
 | --- | ---: | ---: | ---: |
 | Prepare | 29,090,424 | 0 | 29,090,424 |
-| Warm forward | 726,080,856 | 538,951,680 | 1,265,032,536 |
-| Cold launch | 755,171,280 | 538,951,680 | 1,294,122,960 |
+| Warm forward | 685,802,968 | 538,951,680 | 1,224,754,648 |
+| Cold launch | 714,893,392 | 538,951,680 | 1,253,845,072 |
 
 Column multicast changed where filter copies are made. NoC1 injected
 260,702,208 bytes instead of 538,951,680. Of the new total, 42,614,784
@@ -129,7 +129,12 @@ multicast bytes reached 320,864,256 bytes of receiver storage. Including
 the 218,087,424 other bytes, delivery remained 538,951,680 bytes.
 These counters describe payload. They do not measure bytes per hop.
 
-The shared and independent warm NoC floors are 329.436 and 189.084 µs.
+The direct halo writes removed 34,335,616 bytes including 16 barriers.
+Local shortcut sampling saved another 5,942,272 bytes. The two local
+stages send 3,608,576 and 1,803,264 bytes. Complete chunks occupy 144
+bytes. Fragments send 17 bytes per pixel per 16-channel panel. The
+compiler charges the halo bytes to the producing 1×1 convolution.
+The shared and independent warm NoC floors are 318.947 and 178.595 µs.
 The matrix issue floor is 543.896 µs from 65,267,456 MVMUL instructions
 across 120 workers. Summing the busiest worker's matrix instructions in
 each operation raises the lower bound to 597.067 µs. A throughput of
@@ -368,32 +373,53 @@ multicast, the compiler estimated 1,473,389 cycles. Both batches took
 with a second pair of NoC counters matched the original run across
 all 96 snapshots, including every worker's timing counters.
 
-The last schedule change, enabling column multicast on selected
-filters, saved 17.578 µs over the same dispatch loop with individual
-and grouped reads. Source injection fell by 51.6% on NoC1. The
+Enabling column multicast on selected filters saved 17.578 µs over
+the same dispatch loop with individual and grouped reads. Source injection fell by 51.6% on NoC1. The
 throughput gain was only 1.2%, since many reads already overlapped
 with computation.
 
-The following breakdown uses intervals between grid releases. The
-first starts at launch and the final interval ends at controller exit.
+### Padded spatial inputs and local sampling
+
+An isolated run of the direct halo schedule measured the change in
+exposed time at 16 producer and consumer pairs. The rounded linear
+fit adds 1,050 + 10 A cycles to the producer and removes 3,080 + 11 A
+cycles from the consumer, bounded by its matrix issue floor. Here A
+counts the intermediate 8×16 chunks per worker. The local shortcut
+uses 1,700 + 9 A cycles in place of 19 A, with A counting the original
+input chunks per worker. The two isolated sampling intervals took
+9.237 and 5.533 µs. Other layouts retain the gather term.
+
+A separate run split bias addition and final packing on the earlier
+schedule. Across the 36 kernels that keep this path, it saved 20,853
+cycles for 9,564 peak output chunks. The pipeline model subtracts two
+cycles per output chunk for this path. Halo producers retain the
+original pack cost.
+
+The fit did not use the combined firmware’s timings. It predicted 1,410,659 cycles
+versus 1,365,437 in both simulated batches, a signed error of
++3.31% and operation WAPE of 7.21%. The independent NoC replay
+matched all 80 snapshots on all 120 workers. The 79 barrier intervals
+cover 72 operations. The final snapshot covers the controller exit.
 
 | Intervals with no MVMUL | Time at 1 GHz (µs) |
 | --- | ---: |
 | Stem setup | 17.915 |
-| Max pooling | 24.929 |
+| Max pooling | 24.927 |
 | Initial replica | 2.126 |
-| Preparing 3×3 windows | 78.240 |
-| Sampling shortcut inputs | 38.559 |
-| Residual additions and prefetch | 77.534 |
+| Sampling shortcut inputs | 22.199 |
+| Residual additions and prefetch | 77.489 |
 | Controller exit | 0.393 |
-| Total | 239.696 |
+| Total | 145.049 |
 
-Even if every interval containing MVMUL took only its busiest worker's
-matrix issue time, holding the other intervals unchanged would give
-597.067 + 239.696 = 836.763 µs, or 19,121 images/s.
-That leaves 36.763 µs to overlap or remove in those other intervals
-even under perfect execution of the matrix intervals. Changing the
-sharding, instruction count or placement of barriers changes this bound.
+The old schedule exposed 78.240 µs in separate window preparation
+intervals. Some of this work now overlaps the producer. The remainder
+falls inside its matrix interval. Holding the intervals without MVMUL
+fixed, the sum of their time and the busiest workers’ matrix floors is
+597.067 + 145.049 = 742.116 µs. This leaves 57.884 µs of
+the 800 µs budget for the remaining work in matrix intervals.
+That work currently takes 623.321 µs. The calculation assumes
+the same partition and barriers. It does not show that the issue
+floor is attainable.
 
 The timing profile may undercount some waits. It checks both operand
 ready times on MVMUL, while [ELWADD](https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/TensixCoprocessor/ELWADD.md)

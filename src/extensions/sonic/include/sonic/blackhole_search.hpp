@@ -620,6 +620,10 @@ struct Search {
           out << ",\"filter_multicast_senders\":" << columns.broadcasts << ",\"filter_multicast_tag\":15";
         }
         const auto& deliveries = traffic.operations[i];
+        const bool handoff = image.kh == 1 && image.sh == 1 && deliveries.assembly;
+        const bool prepared = image.kh == 3 && !deliveries.assembly;
+        if (handoff) out << ",\"halo_handoff\":true";
+        if (prepared) out << ",\"halo_prepared\":true";
         const auto readers = image.kh == 1 && !deliveries.activations ? 0 : bfp_readers(image.kh, plan.width(a.args[0]));
         const unsigned width = plan.width(i) / a.channel_teams;
         const unsigned columns = plan.actions[a.args[1]].bfp_columns;
@@ -632,7 +636,8 @@ struct Search {
             << ",\"noc_transaction_ids\":{\"activation\":" << (readers == 2 ? "[1,3,7,9]" : readers ? "[1,3]" : "[]")
             << ",\"filter\":" << tags
             << ",\"bias\":[10],\"output\":" << (deliveries.outputs ? "[4,5]" : "[]")
-            << (image.kh == 3 ? ",\"halo\":[11,13,14]}" : image.sh == 2 ? ",\"halo\":[11,12,13,14]}" : "}")
+            << (handoff ? ",\"halo\":[4,5,11,13,14]}" : image.kh == 3 && !prepared ? ",\"halo\":[11,13,14]}"
+                : image.kh == 1 && image.sh == 2 ? ",\"halo\":[11,12,13,14]}" : "}")
             << ",\"partial_format\":\"" << (partial ? "bf16" : "bfp8_b") << "\""
             << ",\"partial_channels\":" << (partial ? partial * 16 : plan.width(a.args[0]) * image.kh * image.kw)
             << ",\"resident_norm_bytes\":" << width + width / columns * 16

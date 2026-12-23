@@ -38,7 +38,10 @@ def _panels(x):
         for partial in ("dst", "bfp8", "bf16")
     ]
     + [(256, 5, True, "bfp8"), (256, 8, False, "bfp8")]
-    + [(64, 1, True, "split"), (128, 7, False, "split"), (256, 8, True, "split")],
+    + [(64, 1, True, "split"), (128, 7, False, "split"), (256, 8, True, "split")]
+    + [(64, 1, True, "bf16_stream"), (80, 5, True, "bfp8_stream"), (128, 7, False, "bf16_stream")]
+    + [(128, 7, True, "split_stream"), (256, 8, False, "split_stream")]
+    + [(64, 1, True, "bfp8_halo"), (128, 7, True, "split_halo"), (128, 8, True, "bf16_halo")],
 )
 def test_bfp_bias_and_pack(tmp_path, columns, strips, relu, partial):
     from mosaic.backends.sonic import blackhole_compiler, ttsim
@@ -46,6 +49,10 @@ def test_bfp_bias_and_pack(tmp_path, columns, strips, relu, partial):
 
     # The widest projection pairs two packed blocks and their bias
     # headers in a single K slice. All other cases use two K slices.
+    stream = partial.endswith("_stream")
+    partial = partial.removesuffix("_stream")
+    handoff = partial.endswith("_halo")
+    partial = partial.removesuffix("_halo")
     width = min(columns, 128)
     tiles = 2 if columns == 256 else 1
     rng = np.random.default_rng(635)
@@ -85,7 +92,14 @@ def test_bfp_bias_and_pack(tmp_path, columns, strips, relu, partial):
     if relu:
         y = np.maximum(y, 0)
     guard = bytes([0xA5]) * 64
-    expected = guard + _panels(y) + guard
+    packed = _panels(y)
+    if handoff:
+        # The shared panel header omits the eight padding bytes that
+        # otherwise occur every eight pixels. Keep a guard in that space.
+        panels = y.reshape(len(y), -1, 16).transpose(1, 0, 2)
+        grouped = b"".join(_pack_rows(panel) for panel in panels)
+        packed = grouped.ljust(len(packed), bytes([0xA5]))
+    expected = guard + packed + guard
     if partial in ("bfp8", "split"):
         # A single exponent prefix spans both halves of Dst. The signed
         # temporary ends on a 16-byte boundary even for odd chunk counts.
@@ -94,6 +108,12 @@ def test_bfp_bias_and_pack(tmp_path, columns, strips, relu, partial):
     elif partial == "bf16":
         panels = sums.reshape(len(sums), -1, 16).transpose(1, 0, 2)
         expected += (panels.view("<u4") >> 16).astype("<u2").tobytes() + guard
+
+    if handoff:
+        rows = y.reshape(len(y), -1, 16).transpose(1, 0, 2).reshape(-1, 16)
+        step = np.exp2(np.frexp(rows.max(axis=1))[1] - 7)[:, None]
+        rounded = (np.minimum(np.floor(rows / step + 0.5), 127) * step).astype("<f4")
+        expected += (rounded.view("<u4") >> 16).astype("<u2").tobytes() + guard
 
     packed_bias = b"".join(_pack_rows(block) for block in bias.reshape(-1, width))
     source = tmp_path / "bias.cpp"
@@ -105,7 +125,7 @@ def test_bfp_bias_and_pack(tmp_path, columns, strips, relu, partial):
 #include "blackhole_bfp_staged.hpp"
 #include "blackhole_harts.hpp"
 #include "blackhole_noc.hpp"
-#if COLUMNS == 256
+#if COLUMNS == 256 || STREAM_BIAS
 asm(".equ SONIC_BFP8_FOLDED, 1");
 #endif
 asm(".equ SONIC_SPLIT, 1");
@@ -117,7 +137,38 @@ auto* const finished = reinterpret_cast<volatile unsigned*>(0xf000);
 constexpr unsigned output_bytes = STRIPS * (COLUMNS / 16) * 144;
 extern "C" [[noreturn]] void bh_worker(unsigned role) {
   auto* partial = reinterpret_cast<float*>(0x40080 + output_bytes);
-  if (role == 0) {
+  if constexpr (STREAM_BIAS) {
+    // The checked result is the second block. A separate first output
+    // prevents stale data from hiding a missed or short final pack.
+    for (unsigned b = 0; b < 2; ++b) {
+      if (role == 0) {
+        bh_bfp_dot_stream(reinterpret_cast<void*>(0x10000), reinterpret_cast<void*>(0x20000),
+                          2, COLUMNS, STRIPS, TILES, b);
+        bh_bias_math(partial, reinterpret_cast<float*>(0x30000), COLUMNS, STRIPS,
+                     BF16_PARTIAL, finished + 4, b + 1, !b);
+      } else if (role == 1) {
+        if constexpr (BF16_PARTIAL) bh_partial_stream_k16(2, COLUMNS, STRIPS, 1, 1, partial, b);
+        else bh_bfp_reduce_stream(2, COLUMNS, STRIPS, TILES, b);
+        if constexpr (SPLIT_BIAS) {
+          while (finished[4] <= b) harts::pause();
+          harts::fence();
+        } else {
+          if constexpr (BFP8_PARTIAL) bh_staged_capture(partial, COLUMNS, STRIPS);
+          harts::fence();
+          finished[4] = b + 1;
+        }
+        bh_bias_pack(reinterpret_cast<float*>(b ? 0x40040 : 0x60000), COLUMNS, STRIPS, RELU, !b);
+        harts::fence();
+        finished[5] = b + 1;
+      } else if (role == 2 && SPLIT_BIAS) {
+        while (finished[5] < b) harts::pause();
+        harts::fence();
+        bh_staged_capture(partial, COLUMNS, STRIPS);
+        harts::fence();
+        finished[4] = b + 1;
+      }
+    }
+  } else if (role == 0) {
     auto* lhs = reinterpret_cast<const void*>(0x10000);
     auto* rhs = reinterpret_cast<const void*>(0x20000);
     auto* bias = reinterpret_cast<const float*>(0x30000);
@@ -132,6 +183,10 @@ extern "C" [[noreturn]] void bh_worker(unsigned role) {
     } else if constexpr (BFP8_PARTIAL) bh_staged_bias(output, bias, COLUMNS, RELU, STRIPS, partial);
     else if constexpr (BF16_PARTIAL) bh_partial_bias(output, bias, COLUMNS, RELU, STRIPS, partial);
     else bh_bias_bfp8(output, bias, COLUMNS, RELU, STRIPS);
+    if constexpr (HANDOFF) {
+      auto* expanded = reinterpret_cast<float*>(0x40000 + RESULT_BYTES - 64 - STRIPS * COLUMNS * 8 * 2);
+      bh_stage_expand(output, expanded, COLUMNS / 16, STRIPS);
+    }
   } else if (role == 1) {
     if constexpr (BF16_PARTIAL) bh_partial_math(2, COLUMNS, STRIPS, 1, 1, partial);
     else if constexpr (COLUMNS == 256) bh_bfp_reduce_math_k16(2, COLUMNS, STRIPS, TILES);
@@ -158,7 +213,7 @@ extern "C" void block() {
   noc::transfer<false>(dram, 0x20000, 0x20000, (COLUMNS / 16) * 32 * 17);
   noc::transfer<false>(dram, 0x30000, 0x30000, BIAS_BYTES);
   transfer_results<false>();
-  for (unsigned i = 0; i < 4; ++i) finished[i] = 0;
+  for (unsigned i = 0; i < 6; ++i) finished[i] = 0;
   bh_split_init();
   harts::start();
   for (unsigned i = 0; i < 4; ++i)
@@ -184,7 +239,9 @@ extern "C" void block() {
             f"TILES={tiles}",
             f"BIAS_BYTES={len(packed_bias)}",
             f"STRIPS={strips}",
-            f"RELU={int(relu)}",
+            f"RELU={3 if handoff else int(relu)}",
+            f"HANDOFF={int(handoff)}",
+            f"STREAM_BIAS={int(stream)}",
             f"SPLIT_BIAS={int(partial == 'split')}",
             f"BFP8_PARTIAL={int(partial == 'bfp8')}",
             f"BF16_PARTIAL={int(partial == 'bf16')}",

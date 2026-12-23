@@ -25,6 +25,10 @@ namespace sonic::blackhole {
 // BRISC drains the previous result into the sharded activation tensor.
 struct alignas(64) ConvStream {
   static constexpr unsigned bank_words = 36 * 1024;
+  static constexpr unsigned expanded_words = 8 * 8 * 64;  // Eight panels of eight BF16 strips.
+  static constexpr unsigned spatial_bank(const BfpHalo& halo) {
+    return halo.shard * 32 > BfpHalo::capacity ? 30 * 1024 : bank_words;
+  }
   struct Geometry {
     unsigned bias, relu, input, output, batch, h, w, channels, oh, ow, oc, kh, sh;
     unsigned block_columns, channel_teams, bfp_depth, planar;
@@ -41,7 +45,35 @@ struct alignas(64) ConvStream {
     // Lend 24 KiB from each bank to the largest spatial halo. Deep
     // pointwise inputs still have both full 144 KiB banks.
     constexpr unsigned bank() const {
-      return spatial() && window.shard * 32 > BfpHalo::capacity ? 30 * 1024 : bank_words;
+      return spatial() ? spatial_bank(window) : bank_words;
+    }
+    constexpr bool handoff() const { return folded_handoff(batch, kh, sh, relu); }
+    BfpHalo send{BfpHalo::Destination{oh, ow, batch, oc}, folded_workers};
+    constexpr unsigned boundary() const { return 2 * spatial_bank(send); }
+
+    // Borrow the top of the second input bank for two BF16 transfer
+    // slots. A wide projection can do so only if its single block
+    // fits in the first bank. Every channel team has one output block.
+    consteval bool handoff_fits() const {
+      if (!channel_teams || folded_workers % channel_teams || oc != block_columns * channel_teams ||
+          oc % 16 || block_columns % 16 || target.teams || waves != 1 || oh != ow ||
+          !send.reciprocal_fits() || static_cast<unsigned long long>(rows()) * ow > (1ull << 32) ||
+          send.shard * 32 + boundary() * 4 > 8 * bank_words + BfpHalo::capacity) return false;
+      const unsigned members = folded_workers / channel_teams;
+      const unsigned step = folded_strip_step(rows(), kh, sh, channels, members, oc);
+      const unsigned blocks = rows() / (8 * step);
+      const unsigned strips = (blocks + members - 1) / members * step;
+      const unsigned second = local_read() || strips <= 8 ? 0 : channels / 16 * 8 * (planar ? 64 : 36);
+      return bank_words + second + 2 * expanded_words <= boundary();
+    }
+    // A uniform eight-image pass has no local residual layout.
+    // Keep the unrolled shortcut selectors out of its firmware.
+    constexpr bool direct_samples() const {
+#ifdef SONIC_BFP8_SINGLE_TILE
+      return false;
+#else
+      return source.teams != 0;
+#endif
     }
     constexpr bool sample() const { return kh == 1 && sh == 2; }
 
@@ -54,8 +86,10 @@ struct alignas(64) ConvStream {
       if (spatial() && (w != h || w < 2 ||
           static_cast<unsigned long long>(pixels()) * (channels / 16) * w > (1ull << 32))) return false;
       if (sample() && (w != h || ow != oh || w != 2 * ow || !window.sample_fits(bank_words))) return false;
+      if (sample() && source.teams && (!direct_samples() || !window.scatter_fits(source, bank_words))) return false;
       if (target.teams && (target.teams != channel_teams || waves != 1 || partial_tiles)) return false;
       if (local_read() && (channel_teams != 1 || waves != 1)) return false;
+      if (handoff() && !handoff_fits()) return false;
       if (!spatial()) {
         // Two stripe fragments per panel fit the 8-bit NoC counter.
         return channels / 16 / readers() <= 64 && channels / 16 * 8 * (planar ? 64 : 36) <= bank_words;
@@ -155,6 +189,36 @@ struct alignas(64) ConvStream {
     }
   }
 
+  unsigned tail_b, tail_start;
+
+  float* widened(unsigned b) {
+    return inputs + shape->boundary() - 2 * expanded_words + (b % 2) * expanded_words;
+  }
+
+  void scatter(BfpPort& port, unsigned b, unsigned start, unsigned strips, unsigned lane, unsigned lanes) {
+    const auto& halo = shape->send;
+    port.cmd[2] = port.tile;
+    port.cmd[7] = 0x12;
+    const auto position = halo.locate(start * 8);
+    auto* src = widened(b);
+    auto* dst = inputs + shape->boundary();
+    for (unsigned p = lane; p < width / 16; p += lanes)
+      halo.write_rows(port, dst, src + p * strips * 64, position, strips * 8, (first_col / 16 + p) * halo.panel);
+  }
+
+  // The last block has no successor to hide its writes. Both
+  // readers and the math hart can share the tail with BRISC after they
+  // have finished their original jobs. Keep tag 12 for the filter.
+  void help_scatter(unsigned lane) {
+    SramSpace space(*device);
+    BfpPort port(space, lane);
+    port.select(lane == 1 ? 11 : 11 + lane);
+    ready.wait(1);
+    packed.wait(tail_b + 1);
+    scatter(port, tail_b, tail_start, last - tail_start, lane, 4);
+    port.drain();
+  }
+
   void expand() {
     const auto& s = *shape;
     SramSpace space(*device);
@@ -181,6 +245,9 @@ struct alignas(64) ConvStream {
     if (s.local_read()) return;
     const unsigned readers = s.readers();
     if (lane >= readers && !s.spatial()) return;
+    // The four sample senders own all command buffers until the
+    // grid barrier. Even selecting a new transaction ID must wait.
+    if (s.sample()) ready.wait(1);
     BfpPort port(space, 1 + lane);
     port.select(0);
     BfpShard input(space, s.input);
@@ -195,7 +262,7 @@ struct alignas(64) ConvStream {
       }
       if (lane) return;
       ready.wait(2);
-    } else if (s.sample()) ready.wait(1);
+    }
     unsigned slot = 0, filled = 0;
     const bool reuse = s.spatial() && s.window.reuse_rows() && first < last;
     const auto base = reuse ? s.window.offset(first * 8) : 0;
@@ -256,24 +323,40 @@ struct alignas(64) ConvStream {
     unsigned slot = 0;
     float* local_source = nullptr;
     float* local_target = nullptr;
-    if constexpr (!Math) {
-      if (s.local_read() || s.target.teams) {
+    if constexpr (Math) {
+      if (s.target.teams) {
         SramSpace space(*device);
-        if (s.local_read()) local_source = BfpShard(space, s.input).local(space, device->core_index);
-        if (s.target.teams) local_target = BfpShard(space, s.output).local(space, device->core_index);
+        local_target = BfpShard(space, s.output).local(space, device->core_index);
       }
+    } else if (s.local_read()) {
+      SramSpace space(*device);
+      local_source = BfpShard(space, s.input).local(space, device->core_index);
     }
     blocks([&](unsigned b, unsigned start, unsigned strips, unsigned col, unsigned nc, unsigned pitch) __attribute__((always_inline)) {
       if constexpr (Math) {
         if (!b && !s.local_read()) fetched[0].wait(1);
         const bool single = bfp_reduction_step(s.kh, s.sh, s.channels, s.partial_tiles) == 16;
-        if (single && s.partial_tiles) bh_partial_math_k16(tiles * taps, nc, strips, slice, s.partial_tiles, partial);
-        else if (single) bh_bfp_reduce_math_k16(tiles * taps, nc, strips, slice);
-        else if (s.partial_tiles) bh_partial_math(tiles * taps, nc, strips, slice, s.partial_tiles, partial);
+        if (single && s.partial_tiles) bh_partial_stream_k16(tiles * taps, nc, strips, slice, s.partial_tiles, partial, b);
+        else if (single) bh_bfp_reduce_stream(tiles * taps, nc, strips, slice, b);
+        else if (s.partial_tiles) bh_partial_stream(tiles * taps, nc, strips, slice, s.partial_tiles, partial, b);
         else bh_bfp_reduce_math(tiles * taps, nc, strips, slice);
         DeviceIO::mma(tiles * taps * strips * (nc / 16));
-        computed.publish(b + 1);
-        packed.wait(b + 1);
+        if (s.handoff()) {
+          // TRISC0 owns the grouped pack and the subsequent BF16 expansion.
+          computed.publish(b + 1);
+          packed.wait(b + 1);
+          return;
+        }
+        if (split_bias()) captured.wait(b + 1);
+        else {
+          if (!s.partial_tiles) bh_staged_capture(signed_buffer(nc), nc, strips);
+          computed.publish(b + 1);
+        }
+        if (b >= 2 && !s.target.teams) stored.wait(b - 1);
+        auto* dst = result(b, nc);
+        if (local_target) dst = local_target + ((start - first) * s.target.panels + col / 16 * strips) * 36;
+        bh_bias_pack(dst, nc, strips, s.relu, col + nc < width || start + strips < last);
+        packed.publish(b + 1);
       } else {
         auto* lhs = inputs + (slot % 2) * s.bank();
         const auto* rhs = filter + (col * tiles * taps / 4) * 17;
@@ -306,26 +389,28 @@ struct alignas(64) ConvStream {
               bh_bf16_window_unpack(bases, rhs, tiles, nc, strips, pitch, s.w | (s.sh << 16), position);
           }
         } else if (s.planar) bh_bf16_dot_unpack(lhs, rhs, tiles, nc, strips, slice);
-        else bh_bfp_dot_unpack(lhs, rhs, tiles, nc, strips, slice);
+        // A halo expansion records its own REPLAY on this thread.
+        else bh_bfp_dot_stream(lhs, rhs, tiles, nc, strips, slice, s.handoff() ? 0 : b);
         if (col + nc == width) consumed.publish(++slot);
-        computed.wait(b + 1);
-        if (b >= 2 && !s.target.teams) stored.wait(b - 1);
         if (!b) BfpPort::wait(bias_id);
         const float* bias = offsets;
         if (col) bias += (col / nc) * ((nc + 16) / 4);
-        if (s.partial_tiles) bh_partial_bias(sums[b % 2], bias, nc, s.relu, strips, partial);
-        else {
-          auto* dst = result(b, nc);
-          if (local_target) {
-            dst = local_target + ((start - first) * s.target.panels + col / 16 * strips) * 36;
-          }
-          auto* tmp = signed_buffer(nc);
-          if (split_bias()) {
+        if (s.handoff()) {
+          computed.wait(b + 1);
+          if (b >= 2) stored.wait(b - 1);
+          auto* dst = sums[b % 2];
+          if (s.partial_tiles) bh_partial_bias(dst, bias, nc, halo_pack, strips, partial);
+          else if (split_bias()) {
             captured.wait(b + 1);
-            bh_staged_finish(dst, bias, nc, s.relu, strips, tmp);
-          } else bh_staged_bias(dst, bias, nc, s.relu, strips, tmp);
+            bh_staged_finish(dst, bias, nc, halo_pack, strips, partial);
+          } else bh_staged_bias(dst, bias, nc, halo_pack, strips, partial);
+          bh_stage_expand(dst, widened(b), nc / 16, strips);
+          packed.publish(b + 1);
+          return;
         }
-        packed.publish(b + 1);
+        bh_bias_math(signed_buffer(nc), bias, nc, strips, s.partial_tiles,
+                     split_bias() ? &captured.value : &computed.value, b + 1,
+                     !s.spatial() && !s.planar && (col + nc < width || start + strips < last));
       }
     });
   }
@@ -407,19 +492,24 @@ struct alignas(64) ConvStream {
           // The grid multicast reserves NoC0 tag 15. Sample readers
           // use 11..14, independent of the peer filter tag on NoC1.
           fetch.select(12 + role);
-          shape->window.read_samples(fetch, BfpShard(space, shape->input), inputs,
-                                     device->core_index, shape->source, role + 1);
+          const BfpShard input(space, shape->input);
+          if (shape->direct_samples())
+            shape->window.local_samples(fetch, input, inputs, halo_data(), device->core_index, shape->source, role + 1);
+          else shape->window.read_samples(fetch, input, inputs, device->core_index, role + 1);
           sampled[role].publish(1);
         }
-        expanded.wait(1);
-        shape->window.compact(inputs, halo_data(), device->core_index, role);
-        sampled[role].publish(2);
+        if (!shape->direct_samples()) {
+          expanded.wait(1);
+          shape->window.compact(inputs, halo_data(), device->core_index, role);
+          sampled[role].publish(2);
+        }
       }
       if (role == 0) compute<false>();
       if (role == 1 && shape->spatial() && !reuse_halo) gather(2);
       if (role == 1) compute<true>();
       if (role >= 2) gather(3 - role);
       if (role == 2 && split_bias()) capture();
+      if (shape->handoff() && first < last && role > 0) help_scatter(4 - role);
       finished[role].publish(epoch);
     }
   }
@@ -435,7 +525,7 @@ struct alignas(64) ConvStream {
   template <class IO>
   [[gnu::noinline]] void run_wave(IO& io, const Geometry& job, unsigned worker, unsigned count,
                                   grid::Grid& grid, unsigned wave) {
-    reuse_halo = wave != 0;
+    reuse_halo = wave != 0 || folded_prepared(job.batch, job.kh);
     shape = &job;
     device = &io;
     filter = io.local_rhs;
@@ -477,12 +567,16 @@ struct alignas(64) ConvStream {
     port.select(0);
     if (!reuse_halo && job.sample()) {
       port.select(11);
-      job.window.read_samples(port, BfpShard(space, job.input), inputs, worker, job.source, 0);
+      const BfpShard input(space, job.input);
+      if (job.direct_samples()) job.window.local_samples(port, input, inputs, halo_data(), worker, job.source, 0);
+      else job.window.read_samples(port, input, inputs, worker, 0);
       port.select(0);
       for (unsigned lane = 0; lane < 3; ++lane) sampled[lane].wait(1);
-      expanded.publish(1);
-      job.window.compact(inputs, halo_data(), worker, 4);
-      for (auto& signal : sampled) signal.wait(2);
+      if (!job.direct_samples()) {
+        expanded.publish(1);
+        job.window.compact(inputs, halo_data(), worker, 4);
+        for (auto& signal : sampled) signal.wait(2);
+      }
       grid.barrier();
       ready.publish(1);
     } else if (!reuse_halo && job.spatial()) {
@@ -494,12 +588,23 @@ struct alignas(64) ConvStream {
       ready.publish(2);
     }
     issue_prefetch(io);
+    if (job.handoff()) job.send.pad(port, inputs + job.boundary(), worker);
     BfpShard output(space, job.output);
     if (!job.target.teams) blocks([&](unsigned b, unsigned start, unsigned strips, unsigned col, unsigned nc, unsigned) {
+      const bool tail = job.handoff() && start + strips == last;
+      if (tail) {
+        tail_b = b;
+        tail_start = start;
+        ready.publish(1);
+      }
       packed.wait(b + 1);
       port.select(StreamLayout::out_id(b));
-      for (unsigned p = 0; p < nc / 16; ++p)
-        port.span<true>(output, result(b, nc) + p * strips * 36, (first_col / 16 + col / 16 + p) * (job.rows() / 8) + start, strips);
+      if (job.handoff()) scatter(port, b, start, strips, 0, tail ? 4 : 1);
+      else {
+        for (unsigned p = 0; p < nc / 16; ++p)
+          port.span<true>(output, result(b, nc) + p * strips * 36,
+                          (first_col / 16 + col / 16 + p) * (job.rows() / 8) + start, strips);
+      }
       if (b) {
         BfpPort::wait(StreamLayout::out_id(b - 1));
         stored.publish(b);
