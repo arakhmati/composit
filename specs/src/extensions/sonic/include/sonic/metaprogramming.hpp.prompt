@@ -1,0 +1,12 @@
+Header: src/extensions/sonic/include/sonic/metaprogramming.hpp
+  Behavior:
+    Concatenate two value packs instantiated from the same template,
+    preserving order. Provide a dependent false constant and a static error
+    helper that fails when an unsupported case is instantiated.
+  Examples:
+    Given:
+      template: "stride_t"
+      first: [12]
+      second: [4, 1]
+    Expect:
+      values: [12, 4, 1]

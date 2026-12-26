@@ -1,0 +1,26 @@
+Header: src/extensions/sonic/include/sonic/projection.hpp
+  Behavior:
+    Compute row-major products over the full inner dimension in register
+    tiles. For frozen weights, pack K by N rows in consecutive K by Columns
+    panels with exact divisibility. For dynamic weights, optionally load each
+    column panel into worker scratch. Keep scalar tails for N modulo eight and
+    specialize the final partial row tile.
+
+    After accumulation add the optional column bias, apply the chosen
+    activation (none, ReLU or GELU), then store to caller memory using the
+    original row offset. The default layout preserves order. A head layout
+    maps a logical batch, row, head, width tensor into batch, head, row, width
+    order.
+  Examples:
+    Given:
+      source: [[2, -1]]
+      weights: [[1, 2], [4, 3]]
+      bias: [1, 2]
+      activation: "relu"
+    Expect:
+      output: [[0, 3]]
+    Given:
+      weights: [[1, 2, 3, 4], [5, 6, 7, 8]]
+      panel_columns: 2
+    Expect:
+      packed: [1, 2, 5, 6, 3, 4, 7, 8]

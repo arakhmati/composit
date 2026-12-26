@@ -1,0 +1,24 @@
+Test: tests/model_zoo/test_bert.py
+  Behavior:
+    Compare the last hidden state with Transformers BERT on four random
+    sequences with zero token types and no attention mask using converted
+    parameters. Use twelve encoders, twelve heads of size 64 and a vocabulary
+    of 30522. Separately compare accumulated chain rule gradients across two
+    batches with PyTorch autograd on three encoders of three heads of width
+    16, vocabulary 16. Seed the reverse pass with uniform values between
+    -0.001 and 0.001. Check embedding normalization parameters and sixteen
+    parameters per encoder after each batch, transposing non-embedding weight
+    gradients. Use absolute tolerance 1e-3.
+  Examples:
+    Given:
+      test: "forward"
+      input_shape: [1,128]
+    Expect:
+      last_hidden_shape: [1,128,768]
+      allclose: true
+    Given:
+      test: "autograd"
+      input_shape: [2,32]
+    Expect:
+      seed_shape: [2,32,48]
+      gradients_checked_per_batch: 50

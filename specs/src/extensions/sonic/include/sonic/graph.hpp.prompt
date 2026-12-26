@@ -1,0 +1,36 @@
+Header: src/extensions/sonic/include/sonic/graph.hpp
+  Behavior:
+    Build a static program from the fused graph and arena policy. Traverse
+    backwards to propagate actual last reads through deferred expressions and
+    views. Allocate four bytes per intermediate float, excluding inputs and
+    caller outputs. With fusion and reuse, allow same-shape final reads to be
+    overwritten by pointwise operations, softmax or the data operand of
+    normalization. Extend each reused lifetime through its last alias.
+
+    Take the maximum kernel workspace, align to 64 bytes and allocate one copy
+    per worker, or one copy for serial dispatch. For softmax and
+    normalization, require multiple threads, at least 65536 elements and more
+    than one row for parallelism. Diagnose scratch overflow and report
+    required bytes and the limit or lack of a matching capacity.
+
+    At each forward, resolve views, int64 IDs, input and weight bindings,
+    output pointers and scratch from the current arena. Evaluate scheduled
+    roots, dispatching projection, image, normalization, softmax, reduction,
+    embedding, transpose and pointwise operations. Evaluate a repeated
+    pointwise operand once. Vectorize complete final axes divisible by eight.
+    Split compile-time expansions above 128 entries. Copy only results not
+    already written into the requested buffer, including input passthroughs.
+  Examples:
+    Given:
+      kernel_scratch_bytes: [64, 80]
+      threads: 4
+      parallel: true
+    Expect:
+      stride: 128
+      extra_bytes: 512
+    Given:
+      method: "softmax"
+      shape: [128, 512]
+      threads: 2
+    Expect:
+      parallel: true

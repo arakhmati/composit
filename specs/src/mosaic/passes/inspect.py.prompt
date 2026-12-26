@@ -1,0 +1,17 @@
+Script: src/mosaic/passes/inspect.py
+  Behavior:
+    Compose output graphs and log a pandas table in topological order with
+    node name, operation class, shapes, dtypes, volume and bytes. For each
+    output add its shape product to running node volume, then add current
+    volume times that dtype size to node bytes. Log the total before reuse
+    and unique shape, type and dtype combinations sorted by operation. Divide
+    by 1024 while the value exceeds 1024 and format to three decimals with
+    units through TB.
+  Examples:
+    Given:
+      shapes: [[32,16]]
+      dtypes: ["float32"]
+    Expect:
+      volume: 512
+      memory_in_bytes: 2048
+      formatted: "2.000 KB"

@@ -1,0 +1,20 @@
+Test: tests/codegen/test_codegen.py
+  Behavior:
+    Assert exact C++ text for an auto declaration, array access function,
+    loop summing ten elements of a restricted const pointer and a complete
+    AVX matrix multiplication module. Match nested indentation, punctuation,
+    line breaks, type qualifiers and argument order. Include immintrin.h,
+    AVX_SIZE of eight, a static inline eight-lane horizontal sum and a kernel
+    looping over batch one and dimensions of 64. Require aligned pointer
+    loads, fused multiply-add and accumulation into the indexed output.
+  Examples:
+    Given:
+      declaration: ["auto","index",0]
+    Expect:
+      text: "auto index = 0;"
+    Given:
+      loop_variable: "k"
+      bound: 64
+      increment: "AVX_SIZE"
+    Expect:
+      text: "for (auto k = 0; (k < 64); k += AVX_SIZE)"

@@ -1,0 +1,2 @@
+# PromptC v0.2.0 is a development tool. Keep it out of the runtime package.
+promptc @ git+https://github.com/arakhmati/promptc.git@a335756b5b7b29de943a19126a245cd135cbf877

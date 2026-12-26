@@ -1,0 +1,14 @@
+Script: src/mosaic/backends/x86/kernels/untilize.py
+  Behavior:
+    Emit nested loops traversing the tile hierarchy. At each level accumulate
+    the flat tile index times the child tile volume. At leaves reconstruct
+    each original axis by summing scaled tile coordinates and the local
+    index. Copy from the tiled position into the reconstructed contiguous
+    offset.
+  Examples:
+    Given:
+      shape: [2,4]
+      tile: [2,2]
+      flat_input: [0,1,4,5,2,3,6,7]
+    Expect:
+      flat_output: [0,1,2,3,4,5,6,7]

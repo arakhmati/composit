@@ -1,0 +1,26 @@
+Header: src/extensions/sonic/include/sonic/tensor.hpp
+  Behavior:
+    Represent a statically shaped tensor with explicit strides and either
+    32-byte aligned array storage or a pointer. Support flat and tuple
+    indexing, arithmetic scalar access and eight-lane float loads and stores.
+    Use unaligned instructions for pointer storage. Provide deferred add,
+    sqrt, exp, abs and view expressions. Materialize in logical row-major
+    order into a tensor or caller buffer. Require the final dimension to be
+    divisible by the chosen lane count.
+
+    Compare exact values by coordinates. For float allclose accept absolute
+    error up to atol + rtol * abs(reference), defaulting to 1e-5 and 1e-6
+    respectively. Compare size_t exactly.
+  Examples:
+    Given:
+      shape: [2, 3]
+      stride: [3, 1]
+      coordinates: [1, 2]
+    Expect:
+      offset: 5
+    Given:
+      values: [1.000005]
+      reference: [1.0]
+    Expect:
+      equal: false
+      allclose: true

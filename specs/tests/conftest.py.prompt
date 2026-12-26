@@ -1,0 +1,11 @@
+Script: tests/conftest.py
+  Behavior:
+    Supply the pytest_make_parametrize_id hook. Join the argument name,
+    an equals sign and the value formatted as a Python string so test
+    reports identify the actual parameter.
+  Examples:
+    Given:
+      argname: "shape"
+      val: [2,3]
+    Expect:
+      id: "shape=[2, 3]"

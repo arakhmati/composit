@@ -1,0 +1,13 @@
+Header: src/extensions/sonic/include/sonic/thread_safe_queue.hpp
+  Behavior:
+    Guard all accesses to the FIFO with a mutex, including const size and
+    empty queries. Append values at the back. Pop the oldest value atomically,
+    returning an empty optional immediately if the queue has no elements.
+  Examples:
+    Given:
+      push: [2, 7]
+      pop_count: 3
+    Expect:
+      results: [2, 7, null]
+      empty: true
+      size: 0

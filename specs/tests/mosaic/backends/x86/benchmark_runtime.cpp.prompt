@@ -1,0 +1,17 @@
+Script: tests/mosaic/backends/x86/benchmark_runtime.cpp
+  Behavior:
+    Provide a Torch library operator loading a CPU TorchScript model in
+    evaluation and inference mode, and a C entry point calling a Sonic model
+    with supplied arena, pointer tables and workers. Time only each native
+    forward with a steady clock in milliseconds. Skip warmups before saving
+    timings or outputs. Copy single results after timing, stack two QA logits
+    along the final axis and reject unexpected tuple lengths.
+  Examples:
+    Given:
+      warmups: 3
+      repeats: 17
+      tuple_shapes: [[1,128],[1,128]]
+    Expect:
+      forwards: 20
+      timing_count: 17
+      snapshot_shape: [1,128,2]

@@ -1,0 +1,14 @@
+Test: tests/extensions/sonic/module_tests/unary/test_module.py
+  Behavior:
+    Render the C++ template for the input shape. Compile a shared Sonic
+    library and pass aligned float32 arrays to run through ctypes. Check
+    sqrt(exp(abs(x))) against PyTorch using NumPy allclose defaults on a batch
+    of one 128 by 128 matrix. Benchmark PyTorch, NumPy and Sonic on batches of
+    four 1024 by 1024 matrices including random input generation.
+  Examples:
+    Given:
+      shape: [1, 128, 128]
+      first_value: 0
+    Expect:
+      output_shape: [1, 128, 128]
+      first_value: 1.0

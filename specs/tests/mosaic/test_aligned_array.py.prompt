@@ -1,0 +1,23 @@
+Test: tests/mosaic/test_aligned_array.py
+  Behavior:
+    Force a byte-buffer remainder of eight and exercise direct allocation,
+    like allocation and alignment at 32, 64 and 1024 bytes for float32,
+    float64 and int64. Check pointer remainder, shape, dtype and copied data.
+    Cover scalar allocation and identity reuse of an aligned array.
+  Examples:
+    Given:
+      shape: [2,3]
+      alignment: 64
+      base_remainder: 8
+      dtype: "float64"
+    Expect:
+      pointer_remainder: 0
+      shape: [2,3]
+      dtype: "float64"
+    Given:
+      alignment: 64
+      shape: []
+      dtype: "float32"
+    Expect:
+      shape: []
+      pointer_remainder: 0

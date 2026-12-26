@@ -1,0 +1,13 @@
+Header: tests/extensions/sonic/doctest/doctest.hpp
+  Behavior:
+    Keep the generated single-header doctest v2.4.11 distribution from
+    github.com/doctest/doctest with its MIT license and attribution intact.
+    Use the checked-in CRLF bytes for the digest. Support standalone test
+    executables with DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN, TEST_CASE
+    registration and CHECK assertions. Do not edit the vendor header by hand.
+  Examples:
+    Given:
+      header: "doctest.hpp"
+      version: "2.4.11"
+    Expect:
+      sha256: "9b49fe6ddc9e327e21899e23242a16419248d7edb3076a26ac0ad1c0a4ab337c"

@@ -1,0 +1,16 @@
+Header: src/extensions/sonic/include/sonic/thread_pool.hpp
+  Behavior:
+    Spawn a fixed number of workers, each with an index and an atomic run
+    flag. Increment the outstanding count before submitting a callable to the
+    shared queue. Workers yield on empty polls, pass their own index to a task
+    and decrement the count after it returns. Synchronize by waiting for zero
+    outstanding work. On destruction synchronize before clearing the run flags
+    and joining all workers.
+  Examples:
+    Given:
+      workers: 2
+      submitted: 5
+      operation: "synchronize"
+    Expect:
+      completed: 5
+      outstanding: 0

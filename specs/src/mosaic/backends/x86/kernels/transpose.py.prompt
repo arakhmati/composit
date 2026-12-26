@@ -1,0 +1,13 @@
+Script: src/mosaic/backends/x86/kernels/transpose.py
+  Behavior:
+    Generate a float32 kernel mapping coordinates into the requested axis
+    order. For contiguous atomic layouts detect swaps of adjacent axis groups
+    and preserve complete inner blocks when traversing rows and columns. Fall
+    back to recursive paired input and output tile offsets for unsupported
+    permutations or narrow scalar blocks.
+  Examples:
+    Given:
+      axes: [1,0]
+      input: [[1,2,3],[4,5,6]]
+    Expect:
+      result: [[1,4],[2,5],[3,6]]

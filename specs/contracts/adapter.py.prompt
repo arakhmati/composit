@@ -1,0 +1,32 @@
+Script: contracts/adapter.py
+  Behavior:
+    Read one PromptC request from stdin. Dispatch only known scenarios
+    and performance cases. Run this checkout's actual float32 Composit
+    operators, returning only observed data in one finite JSON object.
+    Use cnp.evaluate for both requested projection outputs, and evaluate
+    chain_rule gradients in input order, including an input used twice.
+    Use nn.softmax along the requested axis. For compiled_projection
+    compile matmul with the requested Mosaic CPU backend in a temporary
+    directory, freeze weight and call twice. Negate the input and clear
+    the original weight before the second call. Read the first result
+    only after the second call to catch unwanted aliasing.
+    For evaluate_matmul construct named all-ones matrices, warm up the
+    existing graph, measure each cnp.evaluate call in milliseconds with
+    a monotonic clock and report samples, actual dimensions and final
+    sum. Leave expected values and percentile calculations to PromptC.
+    Let failures exit nonzero. Never substitute precomputed answers.
+  Examples:
+    Given:
+      kind: "scenario"
+      name: "shared_gradient"
+      given: {"x":[-2,0.5],"incoming":[3,4]}
+    Expect:
+      dx: [-12,4]
+    Given:
+      kind: "performance"
+      name: "evaluate_matmul"
+      given: {"rows":2,"inner":3,"columns":4,"warmup":1,"repeats":5}
+    Expect:
+      shape: [2,4]
+      sum: 24
+      samples_ms_length: 5

@@ -1,0 +1,9 @@
+Script: tests/__init__.py
+  Behavior:
+    Mark tests as an importable package without running fixtures or
+    importing Composit or native dependencies at package import time.
+  Examples:
+    Given:
+      import_name: "tests"
+    Expect:
+      fixtures_registered: []

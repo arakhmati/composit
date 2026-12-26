@@ -1,0 +1,32 @@
+Script: src/codegen/codegen.py
+  Behavior:
+    Build printable C++ fragments as dataclasses. Give literals, variables,
+    subscripts, calls and binary expressions a value form. Use identifiers
+    for variable operands and parenthesize each binary operation. Chain type
+    modifiers by returning copies. Spell constexpr then const before the
+    name, with pointer, reference, restrict and GNU alignment after it.
+    Generate declarations, assignment, comparisons, returns and additive
+    updates. Use postfix increment for adding literal one. A Statement
+    appends a semicolon. Join block statements on new lines with four spaces
+    per level and braces on separate lines. Propagate levels through nested
+    blocks, conditionals, functions and for loops. Support inline, static and
+    C linkage qualifiers, function calls, literal text and lambdas. Combine
+    modules by deduplicating includes and appending members in order. End the
+    file with a newline and save the rendered text.
+  Examples:
+    Given:
+      type: "float"
+      pointer: true
+      const: true
+      restrict: true
+    Expect:
+      rendered: "const float* __restrict__"
+    Given:
+      index: "i"
+      increment: 1
+    Expect:
+      rendered: "i++"
+    Given:
+      declaration: ["auto","index",0]
+    Expect:
+      rendered: "auto index = 0;"

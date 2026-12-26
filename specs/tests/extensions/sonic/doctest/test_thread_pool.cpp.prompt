@@ -1,0 +1,14 @@
+Test: tests/extensions/sonic/doctest/test_thread_pool.cpp
+  Behavior:
+    Start a 12-worker pool and queue one computation per element of a
+    thousand-element array initialized with zero values and worker sentinel
+    -1. Each task adds its index and records the executing worker. After the
+    pool leaves scope assert every value and check that each sentinel was
+    replaced.
+  Examples:
+    Given:
+      tasks: 1000
+      element: 999
+    Expect:
+      value: 999
+      worker_recorded: true

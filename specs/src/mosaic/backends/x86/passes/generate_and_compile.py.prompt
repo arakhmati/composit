@@ -1,0 +1,22 @@
+Script: src/mosaic/backends/x86/passes/generate_and_compile.py
+  Behavior:
+    Lower supported operations to x86 kernels with no executable kernel for
+    input or reshape. Require float32 arithmetic and int64 indices for
+    float32 embeddings. Restore singleton axes before generating
+    rank-dropping reductions on contiguous tiles. Deduplicate generated
+    modules by name. Select large matmul and convolution kernels for parallel
+    work and size aligned scratch for the maximum requirement. Cache up to 16
+    compiled libraries, using unique source filenames on misses and the Sonic
+    include path for Sonic. Bind per-node kernels or one topologically
+    ordered run_model using sorted buffer indices. Provide a separate lazily
+    refreshed native pool per process when parallel nodes exist.
+  Examples:
+    Given:
+      operation: "embedding"
+      operand_dtypes: ["float32","float32"]
+    Expect:
+      error: "NotImplementedError"
+    Given:
+      parallel_scratch_bytes: [4096,8192]
+    Expect:
+      scratch_per_worker: 8192

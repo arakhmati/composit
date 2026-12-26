@@ -1,0 +1,25 @@
+Test: tests/mosaic/backends/x86/test_native_model.py
+  Behavior:
+    Compare traced shared-weight projections against Torch. Exercise fused
+    and unfused reruns with and without reuse, alias protection, smallest-fit
+    allocation and distinct callables sharing a directory. Reject invalid ID
+    snapshots, wrong shapes or dtypes, duplicate input bindings and invalid
+    thread counts. Check concurrent odd-height convolution and projection
+    against Composit with private pools and a five-head batched product using
+    six threads.
+  Examples:
+    Given:
+      num_threads: true
+    Expect:
+      error: "TypeError"
+    Given:
+      num_threads: 2147483648
+    Expect:
+      error: "ValueError"
+    Given:
+      left: [5,64,64]
+      right: [5,64,64]
+      threads: 6
+    Expect:
+      shape: [5,64,64]
+      idle_workers: 1

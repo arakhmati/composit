@@ -1,0 +1,15 @@
+Test: tests/model_zoo/test_resnet.py
+  Behavior:
+    Load torchvision ResNet-50 with ImageNet V1 weights in eval mode and
+    fetch the PyTorch dog image. Resize to 256, center crop to 224 and
+    normalize the tensor with means [0.485,0.456,0.406] and deviations
+    [0.229,0.224,0.225]. Compare the channels-last Composit graph with
+    converted parameters to Torch output using absolute tolerance 1e-4.
+  Examples:
+    Given:
+      image: "dog.jpg"
+      channels_last: true
+    Expect:
+      prepared_shape: [1,3,224,224]
+      logits_shape: [1,1000]
+      allclose: true

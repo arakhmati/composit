@@ -1,0 +1,9 @@
+Script: src/mosaic/__init__.py
+  Behavior:
+    Export the x86 evaluate and compile entry points together with Sonic
+    compile_graph from the top-level Mosaic package.
+  Examples:
+    Given:
+      module: "mosaic"
+    Expect:
+      exports: ["compile","compile_graph","evaluate"]

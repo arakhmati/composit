@@ -1,0 +1,9 @@
+Script: src/mosaic/backends/x86/passes/__init__.py
+  Behavior:
+    Mark mosaic.backends.x86.passes as a Python package. Keep the initializer
+    empty so importing the package adds no explicit exports or startup work.
+  Examples:
+    Given:
+      module: "mosaic.backends.x86.passes"
+    Expect:
+      declared_exports: []

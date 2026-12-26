@@ -1,0 +1,17 @@
+Test: tests/mosaic/backends/sonic/test_normalization.py
+  Behavior:
+    Check affine layer and group normalization, channel-first and
+    channel-last layouts, vector tails and optional SiLU. Vary inputs and
+    epsilon and compare three-thread execution against both serial and
+    Composit. Disable fusion for shared intermediates, mismatched or dropped
+    axes and repeated affine operands. Restrict scratch reuse to dead data.
+  Examples:
+    Given:
+      shape: [2,7,5,27]
+      groups: 3
+      axis: -1
+      silu: true
+    Expect:
+      step: "normalization"
+      noninline_nodes: 5
+      serial_arena_bytes: 0

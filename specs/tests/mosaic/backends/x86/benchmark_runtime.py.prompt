@@ -1,0 +1,17 @@
+Script: tests/mosaic/backends/x86/benchmark_runtime.py
+  Behavior:
+    Build the native benchmarking library, trace and freeze the Torch
+    reference and compare repeated LibTorch and Sonic CPU calls with matching
+    thread counts. Run three warmups and 17 samples except for full VAE with
+    one and three. Compare every sample both to eager Torch and to the other
+    backend with strict dtype and shape, rtol 1e-5 and atol 1e-4, rejecting
+    NaNs. Report maximum absolute error, median times, LibTorch-to-Sonic
+    ratio and arena usage.
+  Examples:
+    Given:
+      model: "qa"
+      libtorch_median_ms: 9
+      sonic_median_ms: 3
+    Expect:
+      runs: 17
+      sonic_speedup: 3

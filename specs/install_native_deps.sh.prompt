@@ -1,0 +1,21 @@
+Script: install_native_deps.sh
+  Behavior:
+    Use apt to install build tools, Git and Graphviz. Install g++-14
+    separately when explicitly selected or needed for C++26. Clone
+    arximboldi/immer into vendor/immer if absent, then check out
+    9dad616455aee3cf847ec349c6b5d98ca90b403b even in a reused clone.
+    Only -o requests the OpenCL development loader. Only -m dev brings
+    in the Tracy profiler dependencies, clones Tracy if needed and
+    builds its Unix profiler with LEGACY=1. Fail on invalid flags.
+  Examples:
+    Given:
+      args: ["-o"]
+      default_gcc: 14
+    Expect:
+      opencl_development_files: true
+      tracy_build: false
+      immer_revision: "9dad616455aee3cf847ec349c6b5d98ca90b403b"
+    Given:
+      args: ["-z"]
+    Expect:
+      exit_status: 2

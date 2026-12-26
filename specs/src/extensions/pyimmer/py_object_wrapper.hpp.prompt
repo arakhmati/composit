@@ -1,0 +1,14 @@
+Header: src/extensions/pyimmer/py_object_wrapper.hpp
+  Behavior:
+    Wrap a supplied Python object for use as an Immer key or value. Acquire a
+    reference on construction from a pointer and provide a new reference to
+    that object from get. Delegate less-than and equality to Python rich
+    comparison and use PyObject_Hash for the C++ hash specialization.
+  Examples:
+    Given:
+      left: 4
+      right: 6
+    Expect:
+      less: true
+      equal: false
+      left_hash: 4

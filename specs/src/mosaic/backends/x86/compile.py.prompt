@@ -1,0 +1,25 @@
+Script: src/mosaic/backends/x86/compile.py
+  Behavior:
+    Compile with CXX or g++ using C++26, native optimization, AVX2 and FMA.
+    Expand checked include paths, remove stale artifacts and optionally emit
+    verbose assembly and compile Tracy. For threads enable exceptions and add
+    pthread at compilation and link. Link a PIC shared object on Unix or a
+    stack-realigned DLL with static MinGW runtime and exported symbols on
+    Windows. Turn Sonic memory budget diagnostics and explicit overflow
+    errors into MemoryError with available byte counts. Preserve other
+    subprocess failures.
+  Examples:
+    Given:
+      platform: "Windows"
+      source: "model.cpp"
+      threaded: true
+    Expect:
+      library: "model.dll"
+      pthread: true
+      stack_realign: true
+    Given:
+      diagnostic: "SONIC_MEMORY_BUDGET_EXCEEDED required=65600 limit=65536"
+    Expect:
+      error: "MemoryError"
+      required: 65600
+      limit: 65536

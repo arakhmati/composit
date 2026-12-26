@@ -1,0 +1,23 @@
+Script: src/mosaic/backends/x86/kernels/reduce.py
+  Behavior:
+    Generate sum, mean and maximum over the axes collapsed in the output. For
+    contiguous suffix reductions copy width one, otherwise accumulate sums in
+    double with 16 partials at widths of at least 32 and divide once for
+    mean. Track NaNs in vector maximum lanes and scalar tails, starting at
+    negative infinity. Handle five-dimensional grouped NHWC means with at
+    most 1024 channels by accumulating channels over pixels first. Fall back
+    to recursive tile offsets and initialized accumulators for general
+    reductions.
+  Examples:
+    Given:
+      operation: "mean"
+      input: [[1,2,6],[3,5,7]]
+      axis: -1
+      keepdims: true
+    Expect:
+      result: [[3],[5]]
+    Given:
+      operation: "max"
+      input: [-5,-3,-2]
+    Expect:
+      result: -2

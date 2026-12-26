@@ -1,0 +1,17 @@
+Test: tests/mosaic/backends/x86/bert/test_bert.py
+  Behavior:
+    Build matching BERT graphs and Transformers references with converted
+    weights, token IDs and type IDs. Compare three encoders with buffer reuse
+    enabled and disabled, fusion off, and benchmark a twelve-encoder model
+    over ten iterations. Check numerical agreement with absolute tolerance
+    1e-4 and relative tolerance 1e-5.
+  Examples:
+    Given:
+      batch: 1
+      sequence: 32
+      heads: 4
+      head_size: 32
+      encoders: 3
+    Expect:
+      hidden_width: 128
+      reuse_modes: [false,true]

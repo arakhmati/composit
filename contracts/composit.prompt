@@ -1,0 +1,72 @@
+Contract: composit
+  Adapter: ["{python}","-B","contracts/adapter.py"]
+  Formula: multiply_accumulates
+    Behavior:
+      Multiplying a rows by inner matrix by an inner by columns matrix
+      uses one dot product of length inner for each output element.
+    Expression: rows * inner * columns
+    Given:
+      rows: 2
+      inner: 3
+      columns: 2
+    Expect:
+      result: 12
+  Scenario: shared_projection
+    Behavior:
+      Return both the raw product and its row-wise bias addition from
+      a single lazy graph. Preserve float32 and the order of the outputs.
+    Given:
+      x: [[1,2,3],[-1,0,2]]
+      weight: [[1,-1],[2,0],[0,3]]
+      bias: [0.5,-1]
+    Expect:
+      product: [[5,8],[-1,7]]
+      output: {"allclose":[[5.5,7],[-0.5,6]],"atol":1e-6,"rtol":1e-5}
+      shape: [2,2]
+      dtype: "float32"
+  Scenario: matmul_gradients
+    Behavior:
+      For Y = X @ W with incoming gradient D, return D @ W.T and
+      X.T @ D in the requested input order. Use a nonuniform seed.
+    Given:
+      x: [[1,2,3],[-1,0,2]]
+      weight: [[1,-1],[2,0],[0,3]]
+      incoming: [[1,2],[3,-1]]
+    Expect:
+      dx: [[-1,2,6],[4,6,-3]]
+      dw: [[-2,3],[2,4],[9,4]]
+  Scenario: shared_gradient
+    Behavior:
+      Both edges from X to X * X contribute. Accumulate them before
+      propagating the gradient back to the single input.
+    Given:
+      x: [1,-2,0.5]
+      incoming: [2,3,-4]
+    Expect:
+      dx: [4,-12,-4]
+  Scenario: stable_softmax
+    Behavior:
+      Subtract each row maximum before exponentiation. Adding the same
+      constant to every logit in a row must preserve probabilities.
+    Given:
+      logits: [[0,1],[1000,1001],[-1000,-1000]]
+      axis: -1
+    Expect:
+      probabilities: {"allclose":[[0.26894142,0.73105858],[0.26894142,0.73105858],[0.5,0.5]],"atol":1e-6,"rtol":1e-5}
+      dtype: "float32"
+  Performance: evaluate_matmul
+    Behavior:
+      Build the graph once and time repeated evaluations after warmup.
+      Check output and sample count alongside a CPU regression budget.
+      The timing excludes graph construction and interpreter startup.
+    Given:
+      rows: 32
+      inner: 64
+      columns: 16
+      warmup: 3
+      repeats: 20
+    Expect:
+      shape: [32,16]
+      sum: {"formula":"multiply_accumulates","inputs":{"rows":"rows","inner":"inner","columns":"columns"}}
+      sample_count: 20
+      p95_ms: 10

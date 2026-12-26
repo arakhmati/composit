@@ -1,0 +1,9 @@
+Script: src/codegen/__init__.py
+  Behavior:
+    Re-export the C++ source construction API selected by
+    codegen.codegen.__all__ at package scope.
+  Examples:
+    Given:
+      import_module: "codegen"
+    Expect:
+      exports: ["Type","Function","Module","variable","literal"]

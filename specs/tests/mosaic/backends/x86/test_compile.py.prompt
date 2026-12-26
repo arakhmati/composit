@@ -1,0 +1,18 @@
+Test: tests/mosaic/backends/x86/test_compile.py
+  Behavior:
+    Compile a C++26 shared library, load an exported add function and verify
+    assembly output, platform suffix and caller flags. An unrelated static
+    assertion compile error mentioning arena overflow in quoted source must
+    remain a subprocess failure. Check persistent worker identities including
+    caller partition zero across uneven and underfilled jobs.
+  Examples:
+    Given:
+      a: 19
+      b: 23
+    Expect:
+      result: 42
+    Given:
+      threads: 4
+      count: 9
+    Expect:
+      partition_sizes: [3,2,2,2]

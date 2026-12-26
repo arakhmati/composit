@@ -1,0 +1,24 @@
+Script: build.py
+  Behavior:
+    Build the experimental pyimmer extension from the C++ sources under
+    src/extensions/pyimmer with vendor/immer headers. Read COMPOSIT_BUILD_PYIMMER,
+    defaulting to disabled on Windows and enabled elsewhere. A value of 0
+    skips the build. Otherwise require vendor/immer/immer before invoking
+    setuptools build_ext. Use optimized C++26 on Unix and MSVC latest with
+    correct __cplusplus on Windows. Copy each output from build_lib to a
+    temporary directory on its destination filesystem, then atomically
+    replace its relative path to preserve existing mapped libraries.
+  Examples:
+    Given:
+      platform: "linux"
+      COMPOSIT_BUILD_PYIMMER: "0"
+      vendor_present: false
+    Expect:
+      compiled: false
+      raises: false
+    Given:
+      platform: "linux"
+      vendor_present: false
+    Expect:
+      error: "RuntimeError"
+      mentions: "vendor/immer"

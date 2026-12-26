@@ -1,0 +1,17 @@
+Test: tests/mosaic/backends/x86/kernels/test_binary_operation.py
+  Behavior:
+    Compile and run add, subtract, multiply and divide kernels against NumPy
+    using equal shapes, scalar-like, singleton-axis and trailing-vector
+    broadcasts. Derive matching right L1 tiles, exercise group-normalization
+    pointwise layouts and benchmark the generated kernel with optional Torch
+    comparison.
+  Examples:
+    Given:
+      left: [2,128,128]
+      right: [128]
+      operation: "subtract"
+    Expect:
+      output: [2,128,128]
+      iterations: 1000
+      atol: 0.00001
+      rtol: 0.000001

@@ -1,0 +1,15 @@
+Header: src/extensions/pyimmer/map_key_iterator.hpp
+  Behavior:
+    Implement py_immer_map_key_iterator as a self-iterating CPython object.
+    Hold the supplied persistent map, start at its first entry and capture its
+    size. On each next call return the key from the first member of the
+    current entry and advance the cursor and index together. Once the index
+    reaches the captured size, signal exhaustion on every subsequent call.
+  Examples:
+    Given:
+      mapping: {"x": 7}
+      method: "keys"
+    Expect:
+      first: "x"
+      second: "StopIteration"
+      third: "StopIteration"

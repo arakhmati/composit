@@ -1,0 +1,17 @@
+Test: tests/extensions/sonic/module_tests/linear/test_module.py
+  Behavior:
+    Render and compile the Sonic linear template for K by N weights. Send
+    aligned float32 activations and ordered weight and bias pointers through
+    ctypes. Compare with PyTorch computing input times the stored weights plus
+    bias. Require absolute tolerance 1e-4 and relative tolerance 1e-5 for one
+    64 by 128 input with 96 outputs. Profile 100 iterations and benchmark
+    Torch and Sonic on 128 by 128 matrices.
+  Examples:
+    Given:
+      input_shape: [1, 64, 128]
+      weight_shape: [128, 96]
+      bias_shape: [96]
+    Expect:
+      output_shape: [1, 64, 96]
+      atol: 0.0001
+      rtol: 1e-05

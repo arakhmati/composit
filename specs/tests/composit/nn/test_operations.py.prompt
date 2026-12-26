@@ -1,0 +1,30 @@
+Test: tests/composit/nn/test_operations.py
+  Behavior:
+    Match shapes and values to Torch functional embedding, GELU, ReLU,
+    sigmoid, SiLU, 1D and 2D convolution and average and max pooling. Cover
+    both channel orders by transposing filters and inputs to channels last
+    when requested and restoring the result. Vary convolution stride between
+    one and two and padding between zero and three. Exercise pooling kernels
+    two and three with strides one and two and padding zero and one. Replace
+    both channels-last image kernels with failing stubs to prove that
+    metadata inference calculates convolution and max pool output dimensions
+    and dtype without numerical evaluation.
+  Examples:
+    Given:
+      image: [2,15,11,3]
+      filters: [7,3,2,3]
+      strides: [2,1]
+      padding: [1,0]
+      pool_kernel: [2,3]
+      pool_stride: [2,2]
+    Expect:
+      features: [2,8,10,7]
+      pooled: [2,4,4,7]
+      dtype: "float32"
+      kernel_calls: 0
+    Given:
+      ids: [5,25]
+      weights: [25,10]
+    Expect:
+      embedding_shape: [5,25,10]
+      matches_torch: true

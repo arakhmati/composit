@@ -1,0 +1,17 @@
+Test: tests/composit/nn/test_evaluate.py
+  Behavior:
+    Use four identically initialized inputs in Torch and Composit. Reuse one
+    batched matrix product in two branches. Add the third input to one
+    branch, add the shared product again and subtract the last-axis sum of
+    the fourth input with dimensions retained. Compare evaluated values to
+    the detached Torch reference with NumPy allclose.
+  Examples:
+    Given:
+      left: [5,25,15]
+      right: [15,30]
+      third: [5,25,30]
+      fourth: [5,25,30]
+    Expect:
+      reduced_shape: [5,25,1]
+      result_shape: [5,25,30]
+      matches_torch: true

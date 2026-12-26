@@ -1,0 +1,26 @@
+Script: src/model_zoo/resnet.py
+  Behavior:
+    Detach ResNet state to NumPy, transpose classifier weights and move input
+    channels last on convolution and downsample filters for channels-last
+    inference. Optionally transpose NCHW input to NHWC. Apply the initial
+    stride-two convolution with padding three, batch normalization, ReLU and
+    3 by 3 max pooling with stride two and padding one. Build stages of 3, 4,
+    6 and 3 residual bottlenecks using their named statistics, weights and
+    optional downsample projections. Stride by two on the first block of each
+    stage after stage one. Restore NCHW, average both spatial axes and apply
+    classifier weight and bias.
+  Examples:
+    Given:
+      input_shape: [1,3,224,224]
+      channels_last: true
+      classes: 1000
+    Expect:
+      blocks: 16
+      pre_pool_shape: [1,2048,7,7]
+      logits_shape: [1,1000]
+    Given:
+      weight: "conv1.weight"
+      shape: [64,3,7,7]
+      channels_last: true
+    Expect:
+      converted_shape: [64,7,7,3]

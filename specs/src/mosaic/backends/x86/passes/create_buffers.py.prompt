@@ -1,0 +1,22 @@
+Script: src/mosaic/backends/x86/passes/create_buffers.py
+  Behavior:
+    Traverse the graph in dependency order. Reshapes alias their input. Keep
+    inputs, requested values and leaves live. Track all uses per descriptor,
+    including alias edges, and release only after the final read. For reuse
+    select the smallest free slot of matching dtype that fits, or grow the
+    largest undersized slot. Group nodes by descriptor and allocate
+    zero-filled, 64-byte aligned flat storage sized for the largest element
+    count per slot.
+  Examples:
+    Given:
+      free_float32_elements: [8,32,64]
+      needed: 23
+    Expect:
+      chosen_capacity: 32
+      allocated_bytes: 128
+    Given:
+      free_float32_elements: [8,16]
+      needed: 24
+    Expect:
+      chosen_capacity: 16
+      grown_capacity: 24

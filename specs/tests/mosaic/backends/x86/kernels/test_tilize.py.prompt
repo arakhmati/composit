@@ -1,0 +1,13 @@
+Test: tests/mosaic/backends/x86/kernels/test_tilize.py
+  Behavior:
+    Compile and time the native contiguous-to-tiled permutation. Recover its
+    flat output using the Python from_tilized_array helper and compare
+    against the original at atol 1e-5 and rtol 1e-6.
+  Examples:
+    Given:
+      shape: [1,128,128]
+      tile: [1,64,64]
+    Expect:
+      flat_elements: 16384
+      roundtrip_allclose: true
+      iterations: 1000

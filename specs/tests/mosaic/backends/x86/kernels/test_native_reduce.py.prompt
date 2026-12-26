@@ -1,0 +1,22 @@
+Test: tests/mosaic/backends/x86/kernels/test_native_reduce.py
+  Behavior:
+    Compare native sum, mean and max to NumPy across suffix, singleton,
+    grouped and noncontiguous axes with or without retained dimensions.
+    Require NaNs to survive vector and tail maxima. Compare
+    cancellation-sensitive row sums and means to double precision rounded to
+    float32. Verify multilevel tile order.
+  Examples:
+    Given:
+      operation: "sum"
+      row_length: 129
+      first: 100000000
+      middle: 1
+      last: -100000000
+    Expect:
+      result: 127
+    Given:
+      shape: [2,5,3,32,3]
+      axes: [1,2,4]
+      keepdims: true
+    Expect:
+      shape: [2,1,1,32,1]

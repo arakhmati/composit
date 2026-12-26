@@ -1,0 +1,14 @@
+Test: tests/mosaic/backends/x86/kernels/test_reduce.py
+  Behavior:
+    Generate and time tiled sum, mean and maximum kernels for a single axis,
+    two trailing axes and all axes. Compare restored outputs to NumPy with
+    keepdims enabled, atol 1e-4 and rtol 1e-5. Support optional Torch timing.
+  Examples:
+    Given:
+      shape: [2,128,128]
+      tile: [1,64,64]
+      axis: [1,2]
+      operation: "max"
+    Expect:
+      shape: [2,1,1]
+      iterations: 1000

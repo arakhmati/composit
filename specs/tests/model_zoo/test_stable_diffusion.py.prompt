@@ -1,0 +1,23 @@
+Test: tests/model_zoo/test_stable_diffusion.py
+  Behavior:
+    Exercise a seeded PyTorch reference with a local tiny CLIP tokenizer and
+    text encoder, conditional UNet and VAE. Add the pretrained Stable
+    Diffusion v1-4 case only when COMPOSIT_TEST_PRETRAINED equals 1.
+    Concatenate empty and conditional embeddings, use an LMS scheduler and
+    start from scaled random latents at one eighth spatial resolution.
+    Combine residuals as unconditional plus 7.5 times the conditional
+    difference for two steps. Decode latents divided by 0.18215, map from
+    signed range to [0,1], clamp, scale and round to RGB bytes. Assert size,
+    mode and a nonconstant range in every channel.
+  Examples:
+    Given:
+      pretrained: false
+      prompt: "a"
+      seed: 0
+      height: 64
+      width: 64
+    Expect:
+      latent_spatial: [8,8]
+      image_size: [64,64]
+      mode: "RGB"
+      varying_channels: 3

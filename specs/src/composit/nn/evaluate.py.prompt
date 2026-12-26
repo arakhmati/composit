@@ -1,0 +1,19 @@
+Script: src/composit/nn/evaluate.py
+  Behavior:
+    Compose requested graphs and evaluate in topological order with ordered
+    operands. Convert scalar results to arrays, enumerate list or tuple
+    outputs by index and cache a single array at index zero. Raise
+    RuntimeError for unsupported results. Freeze the mapping in Cache,
+    indexed by tensor node and output index. Return a list in request order,
+    unwrapping a single result unless always_return_tuple is set. When
+    return_cache is set, return the result paired with the full cache.
+  Examples:
+    Given:
+      x: [1,2]
+      expression: "x + x"
+      always_return_tuple: true
+      return_cache: true
+    Expect:
+      result: [[2,4]]
+      cached_x: [1,2]
+      cached_output: [2,4]

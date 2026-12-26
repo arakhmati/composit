@@ -1,0 +1,14 @@
+Test: tests/mosaic/backends/x86/kernels/test_untilize.py
+  Behavior:
+    Prepare flat tiled input with the Python to_tilized_array helper. Compile
+    and time the native tiled-to-contiguous kernel and verify reconstructed
+    values match the initial tensor with atol 1e-5 and rtol 1e-6.
+  Examples:
+    Given:
+      elements: 16384
+      shape: [1,128,128]
+      tile: [1,64,64]
+    Expect:
+      shape: [1,128,128]
+      roundtrip_allclose: true
+      iterations: 1000

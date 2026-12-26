@@ -1,0 +1,14 @@
+Script: src/mosaic/backends/x86/types.py
+  Behavior:
+    Define persistent buffer descriptors hashed and ordered by name. For
+    constants also require elementwise NumPy allclose for equality. Wrap
+    arrays with a typed ctypes data pointer. Store graph and
+    descriptor-to-buffer mapping with either per-node runners or a fused
+    run_model callable.
+  Examples:
+    Given:
+      constant_a: {"name":"w","array":[1,2]}
+      constant_b: {"name":"w","array":[1,3]}
+    Expect:
+      equal: false
+      same_hash: true

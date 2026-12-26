@@ -1,0 +1,8 @@
+Script: tests/composit/__init__.py
+  Behavior:
+    Mark the core graph and tensor test package. Keep the initializer empty.
+  Examples:
+    Given:
+      import_module: "tests.composit"
+    Expect:
+      defined_symbols: []

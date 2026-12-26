@@ -1,0 +1,9 @@
+Script: src/flashlight/__init__.py
+  Behavior:
+    Expose trace and its UnsupportedOperation exception from the tracer as
+    the two public names of Flashlight.
+  Examples:
+    Given:
+      import_module: "flashlight"
+    Expect:
+      public_names: ["trace","UnsupportedOperation"]

@@ -1,0 +1,18 @@
+Test: tests/extensions/sonic/doctest/opencl/test_matmul.cpp
+  Behavior:
+    Compare Sonic float matrix multiplication against an OpenCL tiled kernel
+    on square matrices. Assign one work item per output element. Load shared
+    16 by 16 panels, synchronize before using them and before overwriting
+    them, and sum products over all complete inner tiles. Time the two
+    implementations and compare all read-back elements exactly.
+  Examples:
+    Given:
+      m: 4096
+      k: 4096
+      n: 4096
+      left_fill: 3
+      right_fill: 5
+    Expect:
+      inner_tiles: 256
+      each_output: 61440
+      equal: true

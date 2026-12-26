@@ -1,0 +1,8 @@
+Script: tests/composit/numpy/__init__.py
+  Behavior:
+    Mark the lazy NumPy operation tests. Keep the initializer empty.
+  Examples:
+    Given:
+      import_module: "tests.composit.numpy"
+    Expect:
+      defined_symbols: []

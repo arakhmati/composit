@@ -1,0 +1,17 @@
+Test: tests/mosaic/backends/sonic/test_pointwise.py
+  Behavior:
+    Compare broadcast arithmetic and unary activation results with references
+    across full vector and odd widths. Exercise exponential, SiLU and GELU
+    accuracy near numerical limits. Bound exponential error in ULPs and
+    compare fused projection GELU for vector blocks and the remaining tail.
+  Examples:
+    Given:
+      operation: "exp"
+      comparison: "vector_float32"
+    Expect:
+      maximum_ulp: 2
+    Given:
+      operation: "projection_gelu"
+    Expect:
+      rtol: 2e-7
+      atol: 1e-7

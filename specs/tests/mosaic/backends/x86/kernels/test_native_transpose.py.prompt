@@ -1,0 +1,13 @@
+Test: tests/mosaic/backends/x86/kernels/test_native_transpose.py
+  Behavior:
+    Compile multiple contiguous float32 transpose kernels in one library and
+    fill aligned inputs with increasing values. Initialize destinations to
+    NaN and compare exactly with NumPy through attention tails, whole-head
+    block moves, NCHW and NHWC conversions and general permutations.
+  Examples:
+    Given:
+      shape: [2,3,9,11]
+      axes: [0,2,3,1]
+    Expect:
+      shape: [2,9,11,3]
+      unwritten_elements: 0

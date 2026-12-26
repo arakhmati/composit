@@ -1,0 +1,14 @@
+Script: src/mosaic/backends/x86/passes/insert_tilize_and_untilize_operations.py
+  Behavior:
+    Rebuild the graph topologically. Insert a tilize node after each Input
+    and redirect its consumers through it. Attach an untilize node to each
+    selected non-input output, defaulting to leaves. Preserve input slot
+    ordering, shapes, dtypes and tile configurations. Both placeholder
+    operations return their argument when interpreted directly.
+  Examples:
+    Given:
+      edge: ["x","y"]
+      input: "x"
+      outputs: ["y"]
+    Expect:
+      path: ["x","tilize_x","y","untilize_y"]

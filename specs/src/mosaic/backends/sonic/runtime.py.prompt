@@ -1,0 +1,29 @@
+Script: src/mosaic/backends/sonic/runtime.py
+  Behavior:
+    Compile at least one output for Sonic, validate thread count and
+    nonnegative pointer-sized byte capacities excluding booleans, and freeze
+    only inputs. Compose and validate the graph, mark eligible filters and
+    panels, compile and expose the plan and arena metrics. Prepare frozen
+    storage once. Give each binding its own inputs, lock and optional worker
+    pool renewed after fork. Allocate native storage or retain a writable
+    contiguous 64-byte aligned uint8 arena of sufficient size. On each
+    serialized run refresh inputs, enforce embedding bounds and populate
+    fresh or caller-provided outputs of exact count, shape and dtype. Require
+    writable aligned contiguous outputs disjoint from each other and the
+    supplied arena. Return one array or an ordered list. Finalize owned
+    storage and same-process workers safely.
+  Examples:
+    Given:
+      arena_bytes: 256
+      provided_uint8_bytes: 128
+    Expect:
+      error: "MemoryError"
+    Given:
+      output_count: 2
+      output_buffers_overlap: true
+    Expect:
+      error: "ValueError"
+    Given:
+      memory_limit_bytes: true
+    Expect:
+      error: "ValueError"

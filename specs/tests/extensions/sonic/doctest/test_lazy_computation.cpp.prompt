@@ -1,0 +1,20 @@
+Test: tests/extensions/sonic/doctest/test_lazy_computation.cpp
+  Behavior:
+    Use doctest to check row-major tuple indexing on a 3 by 4 by 8 lazy float
+    range, exponentiation of a deterministic random 1 by 4 by 8 tensor against
+    32 golden values, and a transpose swapping the two middle axes. Verify
+    shape, volume and input and output strides at compile time. Compare
+    materialized results with allclose.
+  Examples:
+    Given:
+      shape: [3, 4, 8]
+      index: [2, 3, 1]
+    Expect:
+      value: 89
+    Given:
+      shape: [1, 3, 2, 4]
+      order: [0, 2, 1, 3]
+    Expect:
+      shape: [1, 2, 3, 4]
+      strides: [24, 4, 8, 1]
+      first_eight: [0, 1, 2, 3, 8, 9, 10, 11]

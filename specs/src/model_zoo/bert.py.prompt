@@ -1,0 +1,30 @@
+Script: src/model_zoo/bert.py
+  Behavior:
+    Configure BERT with hidden width equal to head count times head size and
+    intermediate width four times hidden width. Disable dropout and position
+    embeddings. Supply uniform float64 and int64 helpers, create named
+    float32 parameter arrays with zero token-type weights and optional QA
+    parameters, and transpose two-dimensional non-embedding weights when
+    converting Torch parameters. Add word and token-type embeddings then
+    apply layer normalization. Each encoder uses its own parameters for
+    masked multi-head attention, residual addition and normalization,
+    followed by a GELU feedforward block with another residual and
+    normalization. Return the last encoder output and use an affine
+    projection for token-level question answering.
+  Examples:
+    Given:
+      heads: 3
+      head_size: 16
+      num_encoders: 3
+      input_shape: [2,32]
+      labels: 2
+    Expect:
+      hidden_width: 48
+      intermediate_width: 192
+      output_shape: [2,32,48]
+      qa_logits_shape: [2,32,2]
+    Given:
+      parameter: "embeddings.word_embeddings.weight"
+      torch_shape: [16,48]
+    Expect:
+      converted_shape: [16,48]

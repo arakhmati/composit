@@ -1,0 +1,17 @@
+Header: src/extensions/sonic/include/sonic/softmax.hpp
+  Behavior:
+    Normalize the last dimension within a half-open range of rows. Find each
+    row maximum, subtract it before exponentiating, store exponentials in the
+    destination and divide by their sum. Accumulate the sum in double
+    precision then round the denominator to float before division. NaNs
+    propagate through the sum. Use unaligned groups of eight and scalar
+    leftovers. For a lazy producer, reconstruct all outer coordinates for
+    broadcast masking and cache each score in the destination during the
+    maximum pass so it is evaluated once.
+  Examples:
+    Given:
+      scores: [[1000, 1000], [-1000, -1000]]
+      begin: 0
+      end: 2
+    Expect:
+      output: [[0.5, 0.5], [0.5, 0.5]]

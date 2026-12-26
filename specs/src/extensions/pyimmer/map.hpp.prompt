@@ -1,0 +1,28 @@
+Header: src/extensions/pyimmer/map.hpp
+  Behavior:
+    Expose the immutable PMap mapping and pmap factory to CPython. Start with
+    an empty Immer map. Initialize from a dict or another PMap by inserting
+    its pairs. Implement set and update by sharing the prior contents in a new
+    instance then inserting the supplied pairs. Leave the old mapping intact.
+
+    Support length, key membership, key iteration and explicit keys, values
+    and items iterators. Missing subscripts raise KeyError. For get, return
+    the stored value if present, otherwise return the supplied default or
+    None. Omit subscript assignment.
+  Examples:
+    Given:
+      original: {"x": 1}
+      update: {"y": 2}
+    Expect:
+      original_length: 1
+      updated_length: 2
+      updated_items: {"x": 1, "y": 2}
+    Given:
+      mapping: {}
+      key: "k"
+      default: 7
+    Expect:
+      contains: false
+      subscript_error: "KeyError"
+      get_with_default: 7
+      get_without_default: null

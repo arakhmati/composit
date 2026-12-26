@@ -1,0 +1,9 @@
+Script: src/model_zoo/stable_diffusion/__init__.py
+  Behavior:
+    Mark the Stable Diffusion model package without importing Torch. Keep the
+    initializer empty.
+  Examples:
+    Given:
+      import_module: "model_zoo.stable_diffusion"
+    Expect:
+      defined_symbols: []

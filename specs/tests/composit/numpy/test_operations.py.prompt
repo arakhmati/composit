@@ -1,0 +1,32 @@
+Test: tests/composit/numpy/test_operations.py
+  Behavior:
+    Compare lazy shapes and evaluated values with NumPy using matching calls.
+    Check named ndarray metadata and single-node construction for float64 and
+    int32 and shape for uint8 constructors. Cover typed matrix
+    multiplication, broadcast and scalar arithmetic, reshape, transpose with
+    positional and keyword axes, exp, log, sin, cos, tanh, sum and integer
+    indexing. Compare persistent slice replacement with NumPy assignment.
+    Split and exponentiate two pieces, comparing separate and joint
+    evaluation, and concatenate arrays along axis one.
+  Examples:
+    Given:
+      operation: "matmul"
+      left_ones: [5,10]
+      right_ones: [10,3]
+      dtype: "int8"
+    Expect:
+      shape: [5,3]
+      declared_dtype: "int8"
+      each_entry: 10
+    Given:
+      operation: "transpose"
+      input_shape: [5,25,15]
+      axes: [2,0,1]
+    Expect:
+      shape: [15,5,25]
+    Given:
+      operation: "concatenate"
+      shapes: [[5,10],[5,15]]
+      axis: 1
+    Expect:
+      shape: [5,25]

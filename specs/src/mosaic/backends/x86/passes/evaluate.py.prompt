@@ -1,0 +1,30 @@
+Script: src/mosaic/backends/x86/passes/evaluate.py
+  Behavior:
+    Compile fixed-shape outputs to independent callable models. Default to
+    x86 and bind Sonic graphs for the sonic backend. Reject unknown backends,
+    missing outputs, x86 arena options, non-input constants and thread counts
+    outside 1 through 2147483647 or boolean counts. Copy constants once.
+    Under a process-local lock copy current inputs with exact shape and
+    dtype, then check embedding IDs against the smallest table using each
+    source, tracing tilize and reshape aliases. Dispatch a fused function
+    with sorted buffer pointers or call kernels topologically. Copy ordered
+    results, unwrapping a single output. Cache only the most recent evaluate
+    compilation.
+  Examples:
+    Given:
+      operation: "embedding"
+      shared_table_rows: [8,3]
+      ids: [0,3]
+    Expect:
+      error: "IndexError"
+    Given:
+      backend: "x86"
+      memory_limit_bytes: 0
+    Expect:
+      error: "ValueError"
+    Given:
+      operation: "add"
+      dynamic_calls: [1,3]
+      frozen: 2
+    Expect:
+      results: [3,5]

@@ -1,0 +1,9 @@
+Script: src/model_zoo/__init__.py
+  Behavior:
+    Mark the model zoo without loading heavyweight model dependencies. Keep
+    the initializer empty.
+  Examples:
+    Given:
+      import_module: "model_zoo"
+    Expect:
+      defined_symbols: []

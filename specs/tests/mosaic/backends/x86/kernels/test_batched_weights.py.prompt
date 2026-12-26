@@ -1,0 +1,14 @@
+Test: tests/mosaic/backends/x86/kernels/test_batched_weights.py
+  Behavior:
+    Compile direct matmul kernels for shared, fully batched and
+    singleton-broadcast weights, odd and two-column tails, transposed and
+    tiled layouts and manual AVX choices. Compare to NumPy, require exactness
+    for integer-valued projection and attention panels, preserve NaN guards
+    past output and reject invalid dimensions.
+  Examples:
+    Given:
+      left: [2,3,5,8]
+      right: [2,1,8,16]
+    Expect:
+      output: [2,3,5,16]
+      guard_unchanged: true

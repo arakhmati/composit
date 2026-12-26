@@ -1,0 +1,21 @@
+Test: tests/extensions/sonic/doctest/test_sonic.py
+  Behavior:
+    Collect sorted test_*.cpp files recursively for pytest. Compile each
+    executable in a temporary directory with CXX or g++, C++26, optimization,
+    native AVX2, SSE4, FMA, AES, pthreads, no exceptions, and both the Sonic
+    and doctest include roots. Require successful compilation and execution.
+    For OpenCL sources, skip when SONIC_USE_OPENCL is zero and otherwise link
+    OpenCL. Enable those tests by default.
+  Examples:
+    Given:
+      source: "opencl/test_add.cpp"
+      SONIC_USE_OPENCL: 0
+    Expect:
+      skipped: true
+    Given:
+      source: "test_tensor.cpp"
+      SONIC_USE_OPENCL: 0
+    Expect:
+      executable: "test_tensor"
+      link_opencl: false
+      expected_exit: 0

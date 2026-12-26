@@ -1,0 +1,35 @@
+Header: src/extensions/sonic/include/sonic/graph_projection.hpp
+  Behavior:
+    Specialize projection by shapes, packing, bias, activation, output layout
+    and thread count. Flatten all left axes except K to rows. Map the right
+    batch by right-aligned coordinates, dropping singleton broadcast axes. Do
+    not let row blocks cross distinct weight batches. Parallelize when there
+    are multiple threads and rows and the saturating row times K times N
+    product reaches 1048576.
+
+    For a parallel shared rank-two right matrix, split 8 through 256 rows by
+    32-column panels if N is at least 256 and divisible by 32. Otherwise
+    choose the first block size among 32, 16, 8, 4 and 2 dividing batch rows
+    with at least four blocks overall, falling back to one row. Serial and
+    column-split calls cover full batch rows. Allocate dynamic panels only for
+    unpacked weights, at least eight rows per block, N at least 256 and K
+    between 192 and 4096 inclusive. Forward the activation and optional head
+    transpose to the store layout.
+  Examples:
+    Given:
+      left: [16, 256]
+      right: [256, 256]
+      threads: 4
+      packed: false
+    Expect:
+      work: 1048576
+      parallel: true
+      split_columns: true
+      dispatch_count: 8
+      pack: true
+    Given:
+      left: [2, 3, 8, 4]
+      right: [2, 1, 4, 5]
+      batch: 4
+    Expect:
+      weight_batch: 1

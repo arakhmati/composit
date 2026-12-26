@@ -1,0 +1,8 @@
+Script: tests/codegen/__init__.py
+  Behavior:
+    Mark the C++ rendering test package. Keep the initializer empty.
+  Examples:
+    Given:
+      import_module: "tests.codegen"
+    Expect:
+      defined_symbols: []

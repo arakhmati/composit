@@ -1,0 +1,16 @@
+Script: tests/mosaic/backends/x86/sonic_runtime.py
+  Behavior:
+    Compile a single-output Sonic graph with frozen parameter values, run
+    once into 64-byte aligned output, and retain all pointer owners through
+    the native measurement. Pass entry point, binding arguments, byte count,
+    snapshot storage and timing buffers via ctypes. Return ordered snapshot
+    and elapsed-time lists plus arena bytes.
+  Examples:
+    Given:
+      output_shape: [3,4]
+      dtype: "float32"
+      repeats: 17
+    Expect:
+      output_bytes: 48
+      snapshots_shape: [17,3,4]
+      timings: 17

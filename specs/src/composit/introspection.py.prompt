@@ -1,0 +1,23 @@
+Script: src/composit/introspection.py
+  Behavior:
+    Build an operation label from its name, positional values formatted as
+    strings and keyword pairs in insertion order. Separate values with a
+    comma and space, retaining the separator before any keywords even with no
+    positional values. Resolve class_name to the concrete type name.
+  Examples:
+    Given:
+      function: "ones"
+      args: [[2,3]]
+      kwargs: {"dtype":"float32"}
+    Expect:
+      result: "ones([2, 3], dtype=float32)"
+    Given:
+      function: "x"
+      args: []
+      kwargs: {"axis":1}
+    Expect:
+      result: "x(, axis=1)"
+    Given:
+      instance: 3
+    Expect:
+      class_name: "int"

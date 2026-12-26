@@ -1,0 +1,15 @@
+Test: tests/extensions/sonic/doctest/opencl/test_add.cpp
+  Behavior:
+    Compare a Sonic eight-lane lazy float addition with an OpenCL kernel
+    assigning one global work item per element. Select kernel source at
+    compile time for float or int32. Fill two aligned buffers, time both
+    implementations, wait for the device queue, read back and check exact
+    equality at every position. Print the first mismatch.
+  Examples:
+    Given:
+      size: 1048576
+      left_fill: 3
+      right_fill: 5
+    Expect:
+      each_sum: 8
+      equal: true

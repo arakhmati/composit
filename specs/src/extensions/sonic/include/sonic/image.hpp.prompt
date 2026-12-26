@@ -1,0 +1,31 @@
+Header: src/extensions/sonic/include/sonic/image.hpp
+  Behavior:
+    Operate on caller-owned NHWC float tensors. Nearest-neighbor 2x repeats
+    each pixel across two rows and columns. For each window dimension compute
+    floor((extent + 2 * padding - kernel) / stride) + 1. Max pooling starts at
+    negative infinity, skips padding and propagates NaNs independently per
+    channel.
+
+    Convolve over assigned batch and output row ranges. Use zeros outside the
+    image, transpose blocks of OHWI filters into scratch or read prepared
+    immutable panels, then accumulate products in height, width, channel
+    order. Add bias after the dot product. Choose blocks of twice the maximum
+    SIMD width when the number of output channels is divisible by 32,
+    otherwise 16, 8 or one according to divisibility. For 16 lanes, at least
+    4096 output pixels, a stride-one 3 by 3 window and channel counts
+    divisible by 128, use the dynamic tiled kernel with 128-channel chunks,
+    six pixels and four vectors per microkernel.
+  Examples:
+    Given:
+      operation: "max_pool"
+      single_channel: [[-5, -1], [-2, -4]]
+      window: [2, 2]
+      stride: [1, 1]
+      padding: [1, 1]
+    Expect:
+      output: [[-5, -1, -1], [-2, -1, -1], [-2, -2, -4]]
+    Given:
+      operation: "nearest_2x"
+      single_channel: [[3, 4]]
+    Expect:
+      output: [[3, 3, 4, 4], [3, 3, 4, 4]]

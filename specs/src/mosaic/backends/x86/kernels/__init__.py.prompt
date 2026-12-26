@@ -1,0 +1,10 @@
+Script: src/mosaic/backends/x86/kernels/__init__.py
+  Behavior:
+    Mark mosaic.backends.x86.kernels as a Python package. Keep the
+    initializer empty so importing the package adds no explicit exports or
+    startup work.
+  Examples:
+    Given:
+      module: "mosaic.backends.x86.kernels"
+    Expect:
+      declared_exports: []

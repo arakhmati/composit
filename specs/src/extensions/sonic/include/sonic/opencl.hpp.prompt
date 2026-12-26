@@ -1,0 +1,16 @@
+Header: src/extensions/sonic/include/sonic/opencl.hpp
+  Behavior:
+    Select the first platform and its first device of any type. Exit with
+    status 1 if either list is empty. Build a program from kernel source in
+    the supplied context. On build failure, report the build status and log
+    for the first context device when stream diagnostics are enabled, then
+    exit with status 1.
+  Examples:
+    Given:
+      platforms: [["CPU", "GPU"], ["GPU"]]
+    Expect:
+      device: "CPU"
+    Given:
+      platforms: [[], ["GPU"]]
+    Expect:
+      exit_status: 1

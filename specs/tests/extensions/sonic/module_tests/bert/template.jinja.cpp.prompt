@@ -1,0 +1,26 @@
+Script: tests/extensions/sonic/module_tests/bert/template.jinja.cpp
+  Behavior:
+    Render the dimensions and encoder count into a C-linkage run entry point.
+    Hidden size is heads times head width. Per encoder, bind twelve float
+    pointers in weight and bias pairs for query, key, value, attention output
+    and two feedforward layers. Split each projection into heads, putting key
+    sequence last. Divide query times transposed key by the square root of
+    head width and apply last-axis softmax. Multiply probabilities by values,
+    swap heads and sequence back and flatten the heads.
+
+    Apply the attention output projection, then two consecutive affine layers
+    expanding to four times hidden size and contracting to hidden size. Pass
+    this result directly into the next encoder. Materialize the final batch by
+    sequence by hidden tensor into caller storage.
+  Examples:
+    Given:
+      encoders: 2
+      batch: 1
+      sequence: 128
+      heads: 12
+      head_size: 64
+    Expect:
+      parameter_pointers: 24
+      score_divisor: 8
+      feedforward_width: 3072
+      output_shape: [1, 128, 768]

@@ -1,0 +1,20 @@
+Script: tests/mosaic/backends/x86/benchmark_model_zoo.py
+  Behavior:
+    Build seeded BERT, QA, ResNet50 and VAE decoder cases for eager PyTorch
+    and a compiled Mosaic backend. Compare at sorted unique positive CPU
+    thread counts with one interop thread, freezing parameters and optionally
+    measuring unfused kernels. Discard three warmups and time 17 forwards, or
+    one warmup and three forwards for full VAE. Check each output against
+    Torch and available serial baseline with rtol 1e-5, atol 1e-4 and no
+    matching NaNs. Report median milliseconds, Torch median divided by native
+    median and maximum absolute error.
+  Examples:
+    Given:
+      model: "vae"
+      small: false
+      torch_ms: 12
+      native_ms: 8
+    Expect:
+      warmups: 1
+      runs: 3
+      mosaic_speedup: 1.5

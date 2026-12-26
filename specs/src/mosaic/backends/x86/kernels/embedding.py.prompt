@@ -1,0 +1,13 @@
+Script: src/mosaic/backends/x86/kernels/embedding.py
+  Behavior:
+    Emit an x86 embedding lookup taking int64 IDs and a float32 weight table.
+    For contiguous outputs copy hidden_size floats starting at each ID times
+    hidden_size into consecutive rows. For tiled outputs index the batch,
+    sequence tile and hidden tile before the sequence and hidden remainders.
+    Expect validated IDs from the caller.
+  Examples:
+    Given:
+      ids: [[1,0]]
+      table: [[1,2],[3,4]]
+    Expect:
+      result: [[[3,4],[1,2]]]

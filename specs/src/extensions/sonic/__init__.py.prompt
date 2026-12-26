@@ -1,0 +1,10 @@
+Script: src/extensions/sonic/__init__.py
+  Behavior:
+    Expose INCLUDE_DIR as a pathlib path to the include directory next to the
+    resolved package initializer. Resolve from the source location
+    independently of the working directory.
+  Examples:
+    Given:
+      initializer: "/src/extensions/sonic/__init__.py"
+    Expect:
+      include_dir: "/src/extensions/sonic/include"

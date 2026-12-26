@@ -1,0 +1,15 @@
+Script: src/composit/numpy/random/__init__.py
+  Behavior:
+    Name the lazy random input from the size argument. Declare float32
+    metadata and defer the call to numpy.random.random(size) until the
+    initializer runs. Preserve the generator’s returned array without a cast.
+  Examples:
+    Given:
+      size: [2,3]
+      evaluations: 2
+    Expect:
+      declared_dtype: "float32"
+      shape: [2,3]
+      generator_calls: 2
+      minimum_inclusive: 0
+      maximum_exclusive: 1

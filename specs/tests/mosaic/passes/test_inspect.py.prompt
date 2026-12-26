@@ -1,0 +1,16 @@
+Test: tests/mosaic/passes/test_inspect.py
+  Behavior:
+    Build a three-encoder BERT graph with a Transformers parameter set, four
+    heads of width 48 and a vocabulary of 16. Supply uint64 token and type
+    placeholders and smoke-test graph inspection without evaluating the
+    model.
+  Examples:
+    Given:
+      batch: 1
+      sequence: 32
+      heads: 4
+      head_size: 48
+    Expect:
+      input_shape: [1,32]
+      hidden_size: 192
+      inspection_completes: true

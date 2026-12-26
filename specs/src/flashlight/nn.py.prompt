@@ -1,0 +1,34 @@
+Script: src/flashlight/nn.py
+  Behavior:
+    Map supported PyTorch ATen neural network overloads to lazy Composit
+    operations. Linear uses x times transposed weight plus optional bias.
+    Provide ReLU, exact GELU, sigmoid, SiLU, embedding with rank-two indices
+    and unmasked attention with default scaling and no dropout. Map layer
+    norm to trailing axes and reshape channel parameters to broadcast over
+    batches and spatial axes for group and inference batch normalization.
+    Return the inference result as a singleton tuple. For batched 1D and 2D
+    convolutions transpose channels to the end for both input and weights,
+    add any bias before restoring layout and require one group and unit
+    dilation. Use floor-mode 2D pooling with kernel size as default stride.
+    Require unit max pool dilation. Average pooling requires no padding or
+    divisor override. Permit adaptive average only for a 1 by 1 output using
+    the spatial mean. Raise NotImplementedError on unsupported options.
+  Examples:
+    Given:
+      operation: "linear"
+      x: [[1,2]]
+      weight: [[3,4]]
+      bias: [1]
+    Expect:
+      result: [[12]]
+    Given:
+      operation: "adaptive_avg_pool2d"
+      input: [[[[1.0,2.0],[3.0,4.0]]]]
+      output_size: [1,1]
+    Expect:
+      result: [[[[2.5]]]]
+    Given:
+      operation: "gelu"
+      approximate: "tanh"
+    Expect:
+      error: "NotImplementedError"

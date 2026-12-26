@@ -1,0 +1,43 @@
+Script: src/composit/numpy/core.py
+  Behavior:
+    Build persistent lazy graphs. Inputs carry an initializer and one shape
+    and dtype. Convert numeric right operands to zero-dimensional inputs in
+    the first tensor's dtype. Merge operand graphs. Identify operations by
+    concrete class name and named attributes, and compute node hashes with
+    the ordered operand names and output indices. Record source output and
+    sink input indices on every edge, including repeated inputs. Read
+    operands in sink input order. Return a tensor per result indexed from
+    zero and unwrap one result. Memoize shape and dtype by operation identity
+    and input metadata. Prefer an explicit infer_output rule, otherwise apply
+    the operation to zero arrays with invalid and divide warnings suppressed.
+    Normalize scalars to arrays, unpack arrays or lists and tuples of arrays
+    and reject unsupported result types. Respect dtype overrides. Create
+    immutable NumPy operations with saved options, specializing binary and
+    concatenate wrappers. Cache signatures using tensor positions in place of
+    tensor instances to avoid retaining graphs. Allow wrap_as_operation to
+    bind keyword parameters to both computation and optional inference.
+  Examples:
+    Given:
+      operation: "add"
+      operands: ["x","x"]
+      shape: [3]
+      dtype: "float32"
+    Expect:
+      sink_indices: [0,1]
+      source_indices: [0,0]
+      output_shape: [3]
+      output_dtype: "float32"
+    Given:
+      operation: "split"
+      shape: [4]
+      indices_or_sections: 2
+    Expect:
+      shapes: [[2],[2]]
+      output_indices: [0,1]
+    Given:
+      inputs: [{"shape":[3,5],"dtype":"float64"}]
+      infer_output: [[3],"int32"]
+    Expect:
+      dummy_calls: 0
+      shape: [3]
+      dtype: "int32"

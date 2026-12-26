@@ -1,0 +1,23 @@
+Script: src/composit/nn/chain_rule.py
+  Behavior:
+    Compose the forward graphs and retain nodes in both the inputs and their
+    descendants and the outputs and their ancestors. Seed incoming gradients
+    by output index. Traverse the reversed subgraph in topological order,
+    skipping terminal nodes. Fill unseeded result slots with zeros of the
+    matching shape. Dispatch to the forward operation class name plus
+    _jacobian with all original operands in order. Add contributions for
+    shared operands by node and output index. Return the gradient of slot
+    zero for each requested input in request order.
+  Examples:
+    Given:
+      expression: "x * x + x"
+      x: [2,3]
+      seed: [1,2]
+    Expect:
+      gradient: [5,14]
+    Given:
+      expression: "split(x, 2)[1]"
+      x: [1,2,3,4]
+      seed: [3,4]
+    Expect:
+      gradient: [0,0,3,4]

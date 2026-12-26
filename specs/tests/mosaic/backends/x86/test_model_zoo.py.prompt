@@ -1,0 +1,17 @@
+Test: tests/mosaic/backends/x86/test_model_zoo.py
+  Behavior:
+    Compare generated one-encoder BERT QA parameters against Composit and run
+    all small model-zoo cases against PyTorch on both CPU backends. Freeze
+    parameters. Fail on Python operation fallback or Sonic invoking an x86
+    kernel. Benchmark three warmup rounds and 17 measured rounds, checking
+    exact shape and dtype, finite agreement at rtol 1e-5 and atol 1e-4.
+  Examples:
+    Given:
+      backend: "sonic"
+      model: "resnet50"
+      small: true
+    Expect:
+      warmups: 3
+      rounds: 17
+      x86_kernel_calls: 0
+      python_compute_calls: 0

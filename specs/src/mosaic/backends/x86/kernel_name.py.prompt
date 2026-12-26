@@ -1,0 +1,12 @@
+Script: src/mosaic/backends/x86/kernel_name.py
+  Behavior:
+    Construct names by recursively normalizing tile configs to shape and
+    hierarchy and tile levels to name, shape and layout. Keep strings intact
+    and join iterable items with underscores. Join arguments with double
+    underscores, then replace spaces, hyphens, parentheses, equals signs and
+    commas individually with underscores.
+  Examples:
+    Given:
+      arguments: ["row-sum",[2,4],-1]
+    Expect:
+      name: "row_sum__2_4___1"

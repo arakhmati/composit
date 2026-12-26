@@ -1,0 +1,26 @@
+Test: tests/networkx_compatibility_tests/test_multidigraph.py
+  Behavior:
+    Compare directed multigraph views on a NetworkX fixture and its Composit
+    conversion. Check keyed parallel edges, data, restricted incoming and
+    outgoing views, missing-node errors, predecessors, successors, degrees,
+    weighted size, reciprocal conversion and reversal. Verify that removing
+    an edge from a persistent result leaves existing views unchanged. Confirm
+    that reverse without copying swaps the immutable maps and permits
+    deriving an updated graph while the NetworkX reverse view rejects
+    mutation. Retain NetworkX tests of mutating operations, edge subgraphs
+    and custom dictionary subclasses.
+  Examples:
+    Given:
+      fixture: "bidirectional triangle"
+      extra_edge: [0,1,{"weight":0.3}]
+    Expect:
+      weighted_size: 6.3
+      weighted_degrees: [4.3,4.3,4]
+    Given:
+      original_edges: [[0,1],[0,1]]
+      copy: false
+      remove_after_reversing: [1,0]
+    Expect:
+      persistent_result: [[1,0]]
+      original_edges: [[0,1],[0,1]]
+      maps_shared_before_removal: true

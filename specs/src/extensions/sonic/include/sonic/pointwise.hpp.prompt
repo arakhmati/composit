@@ -1,0 +1,27 @@
+Header: src/extensions/sonic/include/sonic/pointwise.hpp
+  Behavior:
+    Build lazy elementwise maps over float inputs. Require each padded input
+    axis to match the output extent or be one. Give singleton axes zero stride
+    and broadcast a scalar across a vector when the last axis is one. Preserve
+    tuple coordinates when descending into nested same-shape maps. Support
+    arithmetic, ReLU, absolute value, square root, exponential, SiLU and GELU.
+
+    Use x / (1 + exp(-x)) for SiLU and x times the standard normal CDF for
+    GELU. Use the scalar standard library for exp and erf. For vector
+    exponentials clamp to [-104,89], split x into the nearest multiple of
+    log(2) and a residual, approximate exp on that residual with a
+    seventh-degree polynomial then scale by the corresponding power of two.
+    For vector GELU approximate the normal upper tail at min(abs(x),6) by a
+    rational function times (6-t) cubed, taking its complement for positive x.
+  Examples:
+    Given:
+      operation: "add"
+      left: [[1], [2]]
+      right: [[3, 4, 5]]
+    Expect:
+      output: [[4, 5, 6], [5, 6, 7]]
+    Given:
+      operation: "relu"
+      values: [-2, 0, 3]
+    Expect:
+      output: [0, 0, 3]

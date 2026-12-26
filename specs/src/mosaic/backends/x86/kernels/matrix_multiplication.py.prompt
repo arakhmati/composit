@@ -1,0 +1,26 @@
+Script: src/mosaic/backends/x86/kernels/matrix_multiplication.py
+  Behavior:
+    Generate batched matrix products with matching K dimensions and output
+    shaped like the left input with final width N. Broadcast right batch axes
+    and accumulate over K. Block contiguous default layouts with multiple
+    rows, positive K and N equal to two or divisible by eight. Reuse vector
+    weights across rows and handle two-column outputs without overreads.
+    Parallelize eligible products from 131072 multiply-accumulates for two
+    columns or 1048576 otherwise, giving one worker each complete reduction.
+    In the general path initialize outputs, recurse through compatible tile
+    shapes, account for transposed right tiles and use aligned manual AVX dot
+    products only for complete groups of eight.
+  Examples:
+    Given:
+      left: [[1,2,3]]
+      right: [[1,0],[2,1],[3,2]]
+    Expect:
+      result: [[14,8]]
+      blocked: false
+    Given:
+      left_shape: [64,128]
+      right_shape: [128,128]
+      layout: "contiguous"
+    Expect:
+      blocked: true
+      parallel_eligible: true

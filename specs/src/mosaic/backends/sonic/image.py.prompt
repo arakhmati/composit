@@ -1,0 +1,32 @@
+Script: src/mosaic/backends/sonic/image.py
+  Behavior:
+    Require rank-four NHWC inputs. Validate nearest 2x interpolation or
+    derive convolution and max pool metadata. For OHWI filters match
+    channels. Compute each output extent as floor((input + 2*padding -
+    kernel)/stride) + 1 using positive kernels and strides and nonnegative
+    padding. Only pack non-output frozen filters used solely as NHWC
+    convolution weights. Select Winograd for 3x3, channel counts divisible by
+    128 through 512, unit stride and padding, even spatial outputs of at
+    least 4096 pixels and batch times pixels times larger channel count below
+    2^31 for every use. Store 16 transformed planes. Otherwise use panels for
+    output channels divisible by eight with 1x1 or all outputs under 4096
+    pixels. Emit the matching native prepare wrapper.
+  Examples:
+    Given:
+      input: [1,64,64,128]
+      filter: [256,3,3,128]
+      strides: [1,1]
+      padding: [1,1]
+      frozen_exclusive: true
+    Expect:
+      output: [1,64,64,256]
+      packing: "winograd"
+      storage_shape: [16,256,128]
+    Given:
+      operation: "pool"
+      input: [1,8,8,4]
+      kernel: [2,2]
+      strides: [2,2]
+      function: "max"
+    Expect:
+      output: [1,4,4,4]

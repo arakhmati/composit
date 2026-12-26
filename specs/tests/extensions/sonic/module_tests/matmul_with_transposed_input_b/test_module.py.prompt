@@ -1,0 +1,16 @@
+Test: tests/extensions/sonic/module_tests/matmul_with_transposed_input_b/test_module.py
+  Behavior:
+    Render and compile the Sonic transposed-right matmul template and invoke
+    run through ctypes with a zeroed output array. Compare with PyTorch
+    multiplying by the transpose of the supplied N by K matrix. Check 16 rows
+    and 32 output columns with K of 48 and 3 to cover vector and scalar dot
+    products. Set absolute and relative tolerance to 1e-5. Benchmark Torch,
+    NumPy and Sonic on square size 128.
+  Examples:
+    Given:
+      input_shape: [1, 16, 3]
+      weight_shape: [32, 3]
+    Expect:
+      output_shape: [1, 16, 32]
+      atol: 1e-05
+      rtol: 1e-05

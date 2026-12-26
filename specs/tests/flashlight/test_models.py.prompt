@@ -1,0 +1,23 @@
+Test: tests/flashlight/test_models.py
+  Behavior:
+    Seed Torch with zero in a scoped RNG context. Compare lazy evaluation
+    with inference in eval mode, checking dtype and shape strictly with
+    relative tolerance 1e-5 and absolute tolerance 1e-6. Cover a batch-first
+    width-eight transformer encoder with two heads, GELU and no dropout using
+    static and dynamic batch and length, a three-channel residual convolution
+    with explicit running statistics, and a convolution, group norm, SiLU,
+    pooling, flatten and linear pipeline.
+  Examples:
+    Given:
+      model: "transformer"
+      example: [2,5,8]
+      actual: [4,3,8]
+    Expect:
+      shape: [4,3,8]
+      matches_torch: true
+    Given:
+      model: "convolution_and_pooling"
+      shape: [2,3,8,12]
+    Expect:
+      shape: [2,2]
+      matches_torch: true

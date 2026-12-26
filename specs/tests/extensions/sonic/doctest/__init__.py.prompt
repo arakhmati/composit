@@ -1,0 +1,10 @@
+Script: tests/extensions/sonic/doctest/__init__.py
+  Behavior:
+    Mark tests.extensions.sonic.doctest as a Python test package. Keep imports
+    free of setup, compilation and test execution.
+  Examples:
+    Given:
+      import_module: "tests.extensions.sonic.doctest"
+    Expect:
+      package: "tests.extensions.sonic.doctest"
+      tests_run: 0

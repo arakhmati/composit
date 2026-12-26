@@ -1,0 +1,21 @@
+Header: src/mosaic/backends/x86/thread_pool.hpp
+  Behavior:
+    Keep one persistent pool per serialized model. Start count minus one
+    workers and optionally allocate scratch per partition. Partition positive
+    work contiguously among min(count, pool size), giving one extra item to
+    each of the first remainder partitions. Let the caller handle partition
+    zero. Wake workers on generation changes and block until all acknowledge
+    completion before reusing memory. Join workers on teardown even after
+    partial startup. Map creation exceptions to a null C handle.
+  Examples:
+    Given:
+      threads: 3
+      count: 8
+    Expect:
+      ranges: [[0,3],[3,6],[6,8]]
+      background_workers: 2
+    Given:
+      threads: 4
+      count: 0
+    Expect:
+      callback_count: 0

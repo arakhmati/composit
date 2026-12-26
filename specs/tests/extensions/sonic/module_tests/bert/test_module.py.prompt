@@ -1,0 +1,22 @@
+Test: tests/extensions/sonic/module_tests/bert/test_module.py
+  Behavior:
+    Compare one and two Sonic encoder layers with a PyTorch float32 reference
+    using the same random parameters scaled to the range from -0.1 to 0.1.
+    Compute scaled dot-product attention, the attention output projection and
+    two affine feedforward stages per encoder. Compile the rendered C++
+    template as a shared library, align NumPy views and preserve the parameter
+    pointer order across layers. Require allclose with absolute tolerance 1e-4
+    and relative tolerance 1e-5. Use batch one, sequence length 128 and twelve
+    heads of width 64 for correctness. Profile 2000 calls and benchmark Torch
+    and Sonic with a single two-head encoder.
+  Examples:
+    Given:
+      batch: 1
+      sequence: 128
+      encoders: 2
+      heads: 12
+      head_size: 64
+    Expect:
+      output_shape: [1, 128, 768]
+      atol: 0.0001
+      rtol: 1e-05

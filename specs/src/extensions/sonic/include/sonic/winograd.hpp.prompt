@@ -1,0 +1,30 @@
+Header: src/extensions/sonic/include/sonic/winograd.hpp
+  Behavior:
+    Use separable Winograd F(2x2,3x3) transforms on NHWC tensors with even
+    spatial dimensions and input and output channels divisible by 32. Apply
+    transforms vertically then horizontally. Pack each OHWI triplet [a,b,c] as
+    [a,(a+b+c)/2,(a-b+c)/2,c] in 16 planes with consecutive input-channel by
+    32 output-channel panels.
+
+    Read zero-padded patches and transform [a,b,c,d] to [a-c,b+c,c-b,b-d].
+    Multiply per plane over input channels in blocks of up to 96 tiles.
+    Recover each pair from [a+b+c,b-c-d]. For direct 2x nearest upsampling,
+    transform the smaller image with [a-b,2b,b-c], omit the zero row and
+    column, select the corresponding nine filter planes and invert with
+    [a+b,b-c]. Add optional bias and write only valid tiles.
+  Examples:
+    Given:
+      batch: 1
+      height: 16
+      width: 32
+      input_channels: 32
+      output_channels: 64
+      upsample: true
+    Expect:
+      tiles: 128
+      blocks: 2
+      filter_planes: [0, 1, 3, 4, 5, 7, 12, 13, 15]
+    Given:
+      filter_triplet: [2, 4, 6]
+    Expect:
+      transformed: [2, 6, 2, 6]

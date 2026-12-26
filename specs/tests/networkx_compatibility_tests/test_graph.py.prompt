@@ -1,0 +1,23 @@
+Test: tests/networkx_compatibility_tests/test_graph.py
+  Behavior:
+    Supply shared NetworkX reference tests for an undirected triangle and
+    graph attributes. Verify membership, invalid nodes and node bunches,
+    adjacency, edges, degrees, self-loops, weights, size, view caching and
+    invalidation. Exercise copy, conversion, pickle, graph and subgraph
+    attributes, mutation, update, removal and failure behavior. Distinguish
+    shared attribute dictionaries in edge subgraphs from independent
+    structures in copies. Preserve the base tester classes for reuse by
+    multigraph tests.
+  Examples:
+    Given:
+      nodes: [0,1,2]
+      undirected_edges: [[0,1],[0,2],[1,2]]
+    Expect:
+      order: 3
+      neighbors_of_zero: [1,2]
+      degree_of_zero: 2
+      size: 3
+    Given:
+      add_node: null
+    Expect:
+      error: "ValueError"
