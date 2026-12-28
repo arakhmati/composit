@@ -1,6 +1,7 @@
 #pragma once
 
 #include "arena.hpp"
+#include "graph_op.hpp"
 
 #include <algorithm>
 #include <initializer_list>
@@ -21,11 +22,6 @@ constexpr T saturating_mul(T x, T y) noexcept {
 #endif
 
 // Use typed opcodes for constant evaluation. Only the inspection API needs names.
-enum class Op : unsigned char {
-  none, Input, reshape, transpose, matmul, embedding, convolution, pool, interpolate,
-  sum, mean, max, abs, exp, sqrt, relu, silu, gelu, add, subtract, multiply, divide
-};
-
 enum class Packing : unsigned char { plain, projection, winograd, panels };
 
 enum class Method : unsigned char {
@@ -96,7 +92,7 @@ constexpr Method method(Op op) {
     case sum: case mean: case max: return Method::reduction;
     case abs: case exp: case sqrt: case relu: case silu: case gelu:
     case add: case subtract: case multiply: case divide: return Method::pointwise;
-    case transpose: case embedding: case pool: case interpolate: return Method::kernel;
+    case causal_mask: case transpose: case embedding: case pool: case interpolate: return Method::kernel;
     case none: std::unreachable();
   }
   std::unreachable();
@@ -307,13 +303,15 @@ struct model {
   }
 
  public:
-  consteval model(const Node (&expressions)[N], int workers, bool fuse)
+  consteval model(const Node (&expressions)[N], int workers, bool fuse, bool portable_only = false)
       : nodes(expressions), threads(workers), fused(fuse) {
     for (int i = 0; i < N; ++i) replace(i, method(nodes[i].kind), nodes[i].inputs);
     if (fuse) {
       count_consumers();
-      for (int i = 0; i < N; ++i) normalization(i);
+      if (!portable_only) for (int i = 0; i < N; ++i) normalization(i);
       for (int i = 0; i < N; ++i) softmax(i);
+    }
+    if (fuse && !portable_only) {
       for (int i = 0; i < N; ++i) with_bias(i);
       for (int i = 0; i < N; ++i) transpose_projection(i);
       for (int i = 0; i < N; ++i) fuse_upsampling(i);

@@ -10,14 +10,14 @@ _POINTWISE = {"abs", "exp", "sqrt", "relu", "silu", "gelu", "add", "subtract", "
 _SUPPORTED = _IMAGE | _POINTWISE | {"Input", "reshape", "transpose", "matmul", "embedding", "sum", "mean", "max"}
 
 
-def validate_graph(graph, input_var_to_scheme):
+def validate_graph(graph, input_var_to_scheme, *, blackhole=False):
     """Check the entire graph before allocating storage or invoking the compiler."""
     if input_var_to_scheme:
         raise NotImplementedError("Sonic requires contiguous tensors without custom tile schemes")
     for node, data in graph.nodes(data=True):
         op = data["operation"]
         kind = class_name(op)
-        if kind not in _SUPPORTED:
+        if kind not in _SUPPORTED and not (blackhole and kind == "causal_mask"):
             raise NotImplementedError(f"Sonic does not support {kind}")
         if kind == "reshape" and op.order != "C":
             raise NotImplementedError("Sonic reshape requires C order")

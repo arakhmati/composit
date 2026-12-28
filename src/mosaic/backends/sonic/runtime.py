@@ -16,6 +16,7 @@ from mosaic.backends.x86.passes.generate_and_compile import _compile
 from composit.numpy.core import Input
 from . import image, matmul, validate_graph
 from .program import generate
+from .blackhole_performance import rates, validate_fidelity
 
 
 def _capacity(value):
@@ -166,6 +167,11 @@ def compile_graph(
     *output_vars,
     output_path,
     backend="sonic",
+    target="cpu",
+    autotune=False,
+    performance_model=None,
+    fidelity_phases=4,
+    precision="fp32",
     constants=(),
     num_threads=1,
     reuse_buffers=True,
@@ -177,19 +183,73 @@ def compile_graph(
     """Compile a Sonic graph without allocating its intermediate tensor storage."""
     if backend != "sonic":
         raise ValueError("Separate arena binding requires backend='sonic'")
+    if target not in ("cpu", "blackhole", "quietbox", "galaxy"):
+        raise ValueError(f"Unknown Sonic target {target!r}")
     if not output_vars:
         raise ValueError("Expected at least one output")
     threads = _thread_count(num_threads)
     limit = np.iinfo(np.intp).max if memory_limit_bytes is None else _capacity(memory_limit_bytes)
     options = (limit, *map(_capacity, arena_sizes))
+    if type(autotune) is not bool:
+        raise TypeError("autotune must be a bool")
+    validate_fidelity(fidelity_phases)
+    if precision not in ("fp32", "bfp8_b_weights", "bfp8_b", "bfp8_b_folded"):
+        raise ValueError("precision must be 'fp32', 'bfp8_b_weights', 'bfp8_b' or 'bfp8_b_folded'")
+    if precision != "fp32" and (target != "blackhole" or not autotune or not fuse_kernels):
+        raise ValueError("Reduced precision requires a fused, autotuned single Blackhole graph")
+    if precision == "bfp8_b_folded" and (fidelity_phases != 2 or not constants):
+        raise ValueError("Folded inference requires frozen parameters and fidelity_phases=2")
+    if target == "cpu" and fidelity_phases != 4:
+        raise ValueError("fidelity_phases requires a Sonic Blackhole target")
+    if target == "cpu" and (autotune or performance_model is not None):
+        raise ValueError("Performance tuning requires a Sonic Blackhole target")
+    if target != "cpu":
+        from model_zoo.deepseek_v4 import DecoderLayer
+
+        performance_model = rates(performance_model, fidelity_phases)
+
+        if threads != 1 or len(options) != 1:
+            raise ValueError("Blackhole selects cores automatically. Only memory_limit_bytes applies")
+        if any(isinstance(var, DecoderLayer) for var in output_vars):
+            if precision != "fp32":
+                raise ValueError("Reduced precision requires a convolution graph")
+            if len(output_vars) != 1 or constants or input_var_to_scheme or not reuse_buffers or not fuse_kernels:
+                raise ValueError("V4 requires a standalone fused decoder. Bind its weights with session()")
+            from .blackhole_v4 import DecoderBlock
+
+            return DecoderBlock(
+                output_path,
+                target=target,
+                memory_limit_bytes=limit,
+                autotune=autotune,
+                performance_model=performance_model,
+                fidelity_phases=fidelity_phases,
+            )
     frozen = set()
     for var in constants:
         if not isinstance(var.graph.nodes[var.node]["operation"], Input):
             raise ValueError(f"Expected an input tensor for constant {var.node.name}")
         frozen.add(var.node)
     graph = compose_outputs(output_vars)
-    validate_graph(graph, input_var_to_scheme)
+    validate_graph(graph, input_var_to_scheme, blackhole=target != "cpu")
     outputs = [var.node for var in output_vars]
+    if target != "cpu":
+        from .blackhole_program import compile_program
+
+        return compile_program(
+            graph,
+            outputs,
+            frozen,
+            Path(output_path),
+            limit,
+            reuse_buffers,
+            fuse_kernels,
+            target,
+            autotune=autotune,
+            performance_model=performance_model,
+            fidelity_phases=fidelity_phases,
+            precision=precision,
+        )
     requested = set(outputs)
     graph = matmul.mark_frozen_panels(graph, frozen, requested)
     graph = image.mark_frozen_filters(graph, frozen, requested)

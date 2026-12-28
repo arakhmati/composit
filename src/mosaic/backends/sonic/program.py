@@ -58,7 +58,7 @@ extern "C" MosaicPool* sonic_start() noexcept {
 }"""
 
 
-def generate(graph, outputs, frozen, threads, reuse, fuse, options):
+def expressions(graph, outputs, frozen):
     order = list(topological_traversal(graph))
     position = {node: i for i, node in enumerate(order)}
     external = {node: i for i, node in reversed(list(enumerate(outputs)))}
@@ -98,6 +98,11 @@ def generate(graph, outputs, frozen, threads, reuse, fuse, options):
 
     node_table = ",\n    ".join(nodes)
     results = _values(position[node] for node in outputs)
+    return node_table, results, initializers, inputs, weights, order
+
+
+def generate(graph, outputs, frozen, threads, reuse, fuse, options):
+    node_table, results, initializers, inputs, weights, order = expressions(graph, outputs, frozen)
     capacities = ", ".join(f"{value}ULL" for value in options)
     helpers = "\n".join(initializers.values())
     source = f"""
