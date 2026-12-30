@@ -1,13 +1,13 @@
 Script: src/composit/nn/chain_rule.py
+  Import: workspace:specs/gradients.section.prompt
   Behavior:
-    Compose the forward graphs and retain nodes in both the inputs and their
+    In chain_rule compose the forward graphs and retain nodes in both the inputs and their
     descendants and the outputs and their ancestors. Seed incoming gradients
     by output index. Traverse the reversed subgraph in topological order,
     skipping terminal nodes. Fill unseeded result slots with zeros of the
     matching shape. Dispatch to the forward operation class name plus
-    _jacobian with all original operands in order. Add contributions for
-    shared operands by node and output index. Return the gradient of slot
-    zero for each requested input in request order.
+    _jacobian with all original operands in order. Return slot zero for
+    each input according to gradient_order.
   Examples:
     Given:
       expression: "x * x + x"
@@ -21,3 +21,9 @@ Script: src/composit/nn/chain_rule.py
       seed: [3,4]
     Expect:
       gradient: [0,0,3,4]
+  Run: shared_gradient
+    Given:
+      x: [1,-2,0.5]
+      incoming: [2,3,-4]
+    Expect:
+      dx: [4,-12,-4]

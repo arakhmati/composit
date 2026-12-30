@@ -1,0 +1,10 @@
+Section: gradients
+  Type: cotangent
+    Each incoming gradient has the shape of its output. The adapter supplies
+    float32 tensors and reports evaluated values as nested JSON arrays.
+  Invariant: gradient_order
+    Sum contributions for each shared operand by node and output index.
+    Return one gradient per requested input in request order.
+  Requirement: repeated_input
+    For x multiplied by itself, both edges contribute x times the incoming
+    gradient elementwise, including negative and zero coordinates.

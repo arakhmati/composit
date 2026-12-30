@@ -1,10 +1,11 @@
 Script: contracts/adapter.py
+  Import: workspace:specs/gradients.section.prompt
   Behavior:
     Read one PromptC request from stdin. Dispatch only known scenarios
     and performance cases. Run this checkout's actual float32 Composit
     operators, returning only observed data in one finite JSON object.
     Use cnp.evaluate for both requested projection outputs, and evaluate
-    chain_rule gradients in input order, including an input used twice.
+    chain_rule gradients according to gradient_order and repeated_input.
     Use nn.softmax along the requested axis. For compiled_projection
     compile matmul with the requested Mosaic CPU backend in a temporary
     directory, freeze weight and call twice. Negate the input and clear
@@ -30,3 +31,11 @@ Script: contracts/adapter.py
       shape: [2,4]
       sum: 24
       samples_ms_length: 5
+  Run: matmul_gradients
+    Given:
+      x: [[1,2,3],[-1,0,2]]
+      weight: [[1,-1],[2,0],[0,3]]
+      incoming: [[1,2],[3,-1]]
+    Expect:
+      dx: [[-1,2,6],[4,6,-3]]
+      dw: {"allclose":[[-2,3],[2,4],[9,4]],"atol":1e-6}
