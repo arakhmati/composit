@@ -1,3 +1,7 @@
 [workspace]
 # Only optional checkouts and local environments live in these directories.
 exclude_directories = ["vendor/immer", "vendor/tracy", "wvenv"]
+
+[examples.adapters]
+shared_gradient = ["{python}", "-B", "contracts/adapter.py"]
+matmul_gradients = ["{python}", "-B", "contracts/adapter.py"]

@@ -1,0 +1,28 @@
+Test: contracts/check_promptc.py
+  Behavior:
+    Exercise the installed PromptC CLI on the current Composit Git commit.
+    Clone HEAD locally into a temporary directory, never changing the
+    original checkout. Use JSON output and require the expected process
+    status at each step. Confirm shared gradient rules reach both the
+    adapter and chain rule prompts. Edit one shared invariant in isolation
+    and require drift to name both consumers. Reject a duplicate name.
+    Restore the original shared bytes, then simulate an undocumented
+    signature change and incorrect gradient accumulation by subtraction
+    in the temporary copy. Require a missing parameter, an unreviewed
+    source and changed signature, and a failing repeated-input example.
+    Restore the source bytes. Verify that the extra diagnostic disappears,
+    drift is clean and both gradient examples pass. Include meaningful
+    failure output. Do not require zero unrelated semantic suggestions.
+  Examples:
+    Given:
+      change: "subtract a repeated input contribution"
+      expression: "x*x"
+      x: [1,-2,0.5]
+      incoming: [2,3,-4]
+    Expect:
+      failed: "shared_gradient"
+      corrected_dx: [4,-12,-4]
+    Given:
+      changed: "specs/gradients.section.prompt"
+    Expect:
+      affected: ["contracts/adapter.py","src/composit/nn/chain_rule.py"]

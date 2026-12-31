@@ -22,6 +22,9 @@ jobs:
       SONIC_USE_OPENCL: '0'
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.15'
@@ -56,11 +59,19 @@ jobs:
         if: runner.os == 'Linux'
         env:
           OPENBLAS_NUM_THREADS: '1'
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD' }}
         run: |
           python -m pip install -r requirements-promptc.txt
           promptc coverage
+          promptc coverage --semantic --json > "$RUNNER_TEMP/semantic.json"
+          python -c 'import json,sys; print(json.load(open(sys.argv[1]))["counts"])' "$RUNNER_TEMP/semantic.json"
+          promptc examples --all
+          if [[ "$BASE" =~ ^0+$ ]]; then BASE=HEAD; fi
+          git diff --check "$BASE" HEAD
+          promptc drift --since "$BASE"
           promptc audit contracts/composit.prompt
           promptc audit contracts/native.prompt
+          python -B contracts/check_promptc.py
       - name: Test core
         run: >-
           python -m pytest tests/composit tests/flashlight tests/networkx_compatibility_tests
