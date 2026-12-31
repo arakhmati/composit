@@ -86,7 +86,7 @@ Stable Diffusion check used in CI, which downloads weights from Hugging Face.
 
 ## PromptC contracts
 
-Composit uses [PromptC 0.3.0](https://github.com/arakhmati/promptc/tree/3bb410b1d454c629575de31d33b5674206ae17ee)
+Composit uses [PromptC 0.3.0](https://github.com/arakhmati/promptc/tree/a8a8fd25a4f708536ad3b8e5188aa957a56898e9)
 for development. The Python package and native backends run independently
 of PromptC. In a Python 3.15 environment with Git, run these commands
 from the repository root. The coverage check needs only PromptC.
